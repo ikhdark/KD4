@@ -103,6 +103,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path) -> Result<()> {
         unsupported("ThreadStartParams", &["ephemeral", "disabledPluginIds"])?,
     );
     let thread_fork = format!("{{ {} }}", unsupported("ThreadForkParams", &["ephemeral"])?);
+    let thread_resume = format!("{{ {} }}", unsupported("ThreadResumeParams", &["history"])?);
     let turn_start = format!(
         "{{ {} }}",
         unsupported("TurnStartParams", &["toolOutput", "disabledPluginIds", "collaborationMode"])?,
@@ -126,7 +127,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path) -> Result<()> {
         ("ThreadCommandOutputReadResponse", output_read.as_str()),
         ("ThreadStartParams", thread_start.as_str()),
         ("ThreadForkParams", thread_fork.as_str()),
-        ("ThreadResumeParams", r#"{ history?: Array<Exclude<ResponseItem, { type: "other" }>> | null }"#),
+        ("ThreadResumeParams", thread_resume.as_str()),
         ("TurnStartParams", turn_start.as_str()),
         ("ThreadMetadataUpdateParams", thread_metadata.as_str()),
         ("McpResourceReadParams", mcp_resource.as_str()),
@@ -161,10 +162,6 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path) -> Result<()> {
         ("HookCompletedNotification", hook_scope.as_str()),
         ("PluginReadParams", marketplace),
         ("PluginInstallParams", marketplace),
-        (
-            "PluginShareSaveParams",
-            "({ remotePluginId?: null } | { remotePluginId: string, discoverability?: null, shareTargets?: null })",
-        ),
         ("CommandExecWriteParams", stdin),
         (
             "McpServerStatus",

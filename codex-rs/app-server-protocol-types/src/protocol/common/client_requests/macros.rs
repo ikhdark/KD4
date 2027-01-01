@@ -58,13 +58,7 @@ macro_rules! serialization_scope_expr {
             })
         }
     };
-    ($actual_params:ident, resume_source($params:ident . $thread_field:ident, $params2:ident . $path_field:ident, $params3:ident . $history_field:ident)) => {
-        if $actual_params.$history_field.is_some() {
-            serialization_scope_expr!($actual_params, thread_id($params.$thread_field))
-        } else {
-            serialization_scope_expr!($actual_params, rollout_source($params.$thread_field, $params2.$path_field))
-        }
-    };
+
     ($actual_params:ident, optional_command_process_id($params:ident . $field:ident)) => {
         $actual_params
             .$field

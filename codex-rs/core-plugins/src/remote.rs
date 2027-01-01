@@ -10,7 +10,6 @@ use codex_app_server_protocol_types::PluginInterface;
 use codex_http_client::RouteAwareClientPool;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -38,7 +37,6 @@ pub(crate) use crate::remote::marketplace_names::is_remote_marketplace;
 use crate::remote::installed_inventory::sort_remote_installed_plugins_by_marketplace;
 pub use plugin::fetch_remote_plugin_detail;
 pub use plugin::fetch_remote_plugin_detail_with_download_urls;
-pub use plugin::fetch_remote_plugin_share_context;
 pub use crate::remote::plugin_mutations::install_remote_plugin;
 pub use crate::remote::plugin_mutations::resolve_remote_plugin_uninstall_target;
 pub use crate::remote::plugin_mutations::uninstall_remote_plugin;
@@ -46,14 +44,10 @@ pub(crate) use transport::before_download_stall;
 pub(crate) use transport::DOWNLOAD_TOTAL_TIMEOUT;
 pub(crate) use transport::MAX_PLUGIN_JSON_BYTES;
 pub(crate) use transport::PluginHttpResponseError;
-use transport::authenticated_request;
 pub(crate) use transport::decode_plugin_json;
 use transport::ensure_chatgpt_auth;
-use transport::fetch_installed_plugins_for_scope_with_client;
 use transport::fetch_installed_plugins_for_scope_with_download_url;
 pub(crate) use transport::read_plugin_http_response;
-use transport::remote_plugin_service_url;
-use transport::send_and_decode;
 
 /// Names the files of this module in the error for one that is too large.
 const REMOTE_PLUGIN_CACHE_LABEL: &str = "remote plugin cache";
@@ -69,21 +63,10 @@ pub(crate) use remote_installed_plugin_sync::SyncListeners;
 pub(crate) use remote_installed_plugin_sync::invalidate_remote_installed_plugin_bundle_sync;
 pub use remote_installed_plugin_sync::mark_remote_plugin_cache_mutation_in_flight;
 pub(crate) use remote_installed_plugin_sync::maybe_start_remote_installed_plugin_bundle_sync;
-pub use share::RemotePluginShareAccessPolicy;
 pub use share::RemotePluginShareDiscoverability;
 pub use share::RemotePluginSharePrincipal;
 pub use share::RemotePluginSharePrincipalRole;
 pub use share::RemotePluginSharePrincipalType;
-pub use share::RemotePluginShareSaveResult;
-pub use share::RemotePluginShareTarget;
-pub use share::RemotePluginShareTargetRole;
-pub use share::RemotePluginShareUpdateDiscoverability;
-pub use share::RemotePluginShareUpdateTargetsResult;
-pub use share::delete_remote_plugin_share;
-pub use share::list_remote_plugin_shares;
-pub use share::load_plugin_share_remote_ids_by_local_path;
-pub use share::save_remote_plugin_share;
-pub use share::update_remote_plugin_share_targets;
 pub use catalog_error::RemotePluginCatalogError;
 pub use marketplace_names::REMOTE_CREATED_BY_ME_MARKETPLACE_DISPLAY_NAME;
 pub use marketplace_names::REMOTE_CREATED_BY_ME_MARKETPLACE_NAME;
@@ -108,7 +91,6 @@ use marketplace_names::workspace_plugin_discoverability;
 use plugin_summary::build_remote_plugin_summary;
 use plugin_summary::non_empty_string;
 use plugin_summary::remote_installed_plugin_to_cache_entry;
-use plugin_summary::remote_plugin_share_context;
 use plugin_summary::sort_remote_plugin_summaries_by_display_name;
 
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
@@ -213,12 +195,6 @@ pub struct RemotePluginShareContext {
     pub creator_account_user_id: Option<String>,
     pub creator_name: Option<String>,
     pub share_principals: Option<Vec<RemotePluginSharePrincipal>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RemotePluginShareSummary {
-    pub summary: RemotePluginSummary,
-    pub local_plugin_path: Option<AbsolutePathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

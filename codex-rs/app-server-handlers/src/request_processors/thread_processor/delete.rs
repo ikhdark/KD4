@@ -4,6 +4,9 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use tracing::Instrument;
 use super::SUBTREE_PREFLIGHT_CONCURRENCY;
+use super::removal::STOPPING_THREAD_LIMIT;
+use crate::request_processors::Arc;
+use crate::request_processors::CodexThread;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::JSONRPCErrorError;
@@ -26,6 +29,18 @@ fn deletion_not_fenced(err: &impl std::fmt::Display) -> String {
     format!("failed to fence subtree deletion: {err}")
 }
 
+enum DeleteFailure {
+    /// Nothing was deleted, because this thread has not stopped yet.
+    StillStopping(ThreadId, Arc<CodexThread>),
+    Refused(JSONRPCErrorError),
+}
+
+impl From<JSONRPCErrorError> for DeleteFailure {
+    fn from(error: JSONRPCErrorError) -> Self {
+        Self::Refused(error)
+    }
+}
+
 impl ThreadRequestProcessor {
     #[expect(
         clippy::await_holding_invalid_type,
@@ -43,28 +58,47 @@ impl ThreadRequestProcessor {
             .spawn(
                 async move {
                     let thread_id = parse_thread_id_for_request(&params.thread_id)?;
-                    processor
-                        .thread_manager
-                        .await_agent_subtree_removal_coverage()
-                        .await
-                        .map_err(|err| internal_error(deletion_not_fenced(&err)))?;
-                    let delivery = processor
-                        .thread_list_state_permit
-                        .acquire_mutation_delivery()
-                        .await;
-                    let mut deleted_thread_ids = Vec::new();
-                    let mut related_thread_ids = Vec::new();
-                    let result = {
-                        let _thread_list_state_permit =
-                            processor.acquire_thread_list_state_permit().await;
+                    let deadline = tokio::time::Instant::now() + STOPPING_THREAD_LIMIT;
+                    let (delivery, deleted_thread_ids, related_thread_ids, result) = loop {
                         processor
-                            .thread_delete_response(
-                                thread_id,
-                                params.archived_only,
-                                &mut deleted_thread_ids,
-                                &mut related_thread_ids,
-                            )
+                            .thread_manager
+                            .await_agent_subtree_removal_coverage()
                             .await
+                            .map_err(|err| internal_error(deletion_not_fenced(&err)))?;
+                        let delivery = processor
+                            .thread_list_state_permit
+                            .acquire_mutation_delivery()
+                            .await;
+                        let mut deleted_thread_ids = Vec::new();
+                        let mut related_thread_ids = Vec::new();
+                        let result = {
+                            let _thread_list_state_permit =
+                                processor.acquire_thread_list_state_permit().await;
+                            processor
+                                .thread_delete_response(
+                                    thread_id,
+                                    params.archived_only,
+                                    &mut deleted_thread_ids,
+                                    &mut related_thread_ids,
+                                )
+                                .await
+                        };
+                        let result = match result {
+                            Ok(response) => Ok(response),
+                            Err(DeleteFailure::Refused(error)) => Err(error),
+                            Err(DeleteFailure::StillStopping(stopping_id, thread)) => {
+                                // Nothing is deleted yet. Others can use the thread list while
+                                // this one stops.
+                                drop(delivery);
+                                if processor.wait_for_stopping_thread(&thread, deadline).await {
+                                    continue;
+                                }
+                                return Err(internal_error(format!(
+                                    "thread {stopping_id} shutdown or persistence retirement is unconfirmed; deletion was not performed"
+                                )));
+                            }
+                        };
+                        break (delivery, deleted_thread_ids, related_thread_ids, result);
                     };
                     let _delivery = processor.thread_list_state_permit.finish_subtree_delivery(
                         delivery,
@@ -137,7 +171,7 @@ impl ThreadRequestProcessor {
         archived_only: bool,
         deleted_thread_ids: &mut Vec<ThreadId>,
         related_thread_ids: &mut Vec<ThreadId>,
-    ) -> Result<ThreadDeleteResponse, JSONRPCErrorError> {
+    ) -> Result<ThreadDeleteResponse, DeleteFailure> {
         let (mut removal_guard, mut levels) = self
             .thread_manager
             .begin_agent_subtree_removal_levels_if_covered(thread_id)
@@ -148,7 +182,7 @@ impl ThreadRequestProcessor {
         // Keep depth boundaries only for the runtime quiescence barrier.
         if archived_only {
             if self.state_db.is_none() {
-                return Err(internal_error("cannot verify archive state without the thread index"));
+                return Err(internal_error("cannot verify archive state without the thread index").into());
             }
         } else {
             self.validate_root_thread_delete(thread_id, levels.len() > 1)
@@ -194,7 +228,7 @@ impl ThreadRequestProcessor {
                 match result {
                     Ok(()) => {}
                     Err(ThreadStoreError::ThreadNotFound { .. }) if !archived_only => {}
-                    Err(err) => return Err(thread_store_delete_error(err)),
+                    Err(err) => return Err(thread_store_delete_error(err).into()),
                 }
             }
         }
@@ -207,7 +241,7 @@ impl ThreadRequestProcessor {
         // No durable deletion (including staging) precedes the full barrier.
         for level in levels {
             let retire = |(index, id)| async move {
-                (index, self.quiesce_thread_for_removal(id).await)
+                (index, self.quiesce_thread_for_removal(id).await.map_err(|thread| (id, thread)))
             };
             let mut remaining = level.into_iter().enumerate();
             let mut running: FuturesUnordered<_> = remaining
@@ -217,9 +251,9 @@ impl ThreadRequestProcessor {
                 .collect();
             let mut failure = None;
             while let Some((index, outcome)) = running.next().await {
-                if let Err(error) = outcome {
+                if let Err(stopping) = outcome {
                     if failure.as_ref().is_none_or(|(first, _)| index < *first) {
-                        failure = Some((index, error));
+                        failure = Some((index, stopping));
                     }
                 } else if failure.is_none()
                     && let Some(next) = remaining.next()
@@ -227,8 +261,8 @@ impl ThreadRequestProcessor {
                     running.push(retire(next));
                 }
             }
-            if let Some((_, error)) = failure {
-                return Err(error);
+            if let Some((_, (id, thread))) = failure {
+                return Err(DeleteFailure::StillStopping(id, thread));
             }
         }
 
@@ -239,7 +273,7 @@ impl ThreadRequestProcessor {
             .map_err(thread_store_delete_error)?;
         if archived_only && let Err(err) = staged_delete.verify_archived_only().await {
             staged_delete.rollback().await;
-            return Err(thread_store_delete_error(err));
+            return Err(thread_store_delete_error(err).into());
         }
         if let Some(state_db) = self.state_db.as_ref()
             && let Err(err) = staged_delete
@@ -255,7 +289,8 @@ impl ThreadRequestProcessor {
             staged_delete.rollback().await;
             return Err(internal_error(format!(
                 "failed to delete app-server state for {thread_id}: {err}"
-            )));
+            ))
+            .into());
         }
         let database_committed = self.state_db.is_some();
         if database_committed {

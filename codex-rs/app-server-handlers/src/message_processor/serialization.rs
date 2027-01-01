@@ -48,15 +48,12 @@ fn request_retains_settlement(request: &ClientRequest) -> bool {
     matches!(request,
             ClientRequest::ConfigValueWrite { .. } | ClientRequest::ConfigBatchWrite { .. }
             | ClientRequest::PluginInstall { .. } | ClientRequest::PluginUninstall { .. }
-            | ClientRequest::PluginShareSave { .. }
-            | ClientRequest::PluginShareDelete { .. }
             | ClientRequest::MarketplaceAdd { .. } | ClientRequest::MarketplaceRemove { .. }
             | ClientRequest::ThreadStart { .. } | ClientRequest::ThreadFork { .. }
-            | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. })
-            // Durable enable must settle live publication after committing.
-            // Durable disable can retire this very connection before saving.
-            || matches!(request, ClientRequest::RemoteControlEnable { .. }
-                | ClientRequest::RemoteControlDisable { .. })
+            | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. }
+            // Enable must settle live publication after committing.
+            // Disable can retire this very connection before saving.
+            | ClientRequest::RemoteControlEnable { .. } | ClientRequest::RemoteControlDisable { .. })
 }
 
 async fn observe_request_until_disconnect<T>(
@@ -151,7 +148,6 @@ impl MessageProcessor {
                     | ClientRequest::ThreadResume { .. }
                     | ClientRequest::ThreadFork { .. }
                     | ClientRequest::ThreadQueueStart { .. }
-                    | ClientRequest::ThreadQueueAdd { .. }
                     | ClientRequest::ThreadShellCommand { .. }
             )
         {
@@ -258,6 +254,12 @@ impl MessageProcessor {
             }
             _ => None,
         };
+        let fork_thread_id = match &codex_request {
+            ClientRequest::ThreadFork { params, .. } => {
+                ThreadId::from_string(&params.thread_id).ok()
+            }
+            _ => None,
+        };
         let client_metadata = InitializedClientMetadata {
             app_server_client_name: session.app_server_client_name().map(str::to_string),
             client_version: session.client_version().map(str::to_string),
@@ -326,15 +328,19 @@ impl MessageProcessor {
             // A loaded explicit resume ID already owns the handler's live path.
             // Probe without waiting on the thread map: a cold or contended
             // lookup must keep its ordered path ticket and resolve as before.
-            let (scope, prepared_thread_id) = if !control
-                && !steering
-                && matches!(&scope, ClientRequestSerializationScope::ThreadPath { .. })
-                && let Some(thread_id) = resume_thread_id
-                && self
-                    .thread_manager
-                    .get_thread(thread_id)
-                    .now_or_never()
-                    .is_some_and(|result| result.is_ok())
+            // So does an ID that the file name repeats, which needs no disk at
+            // all. The handler still refuses a file of another thread.
+            let (scope, prepared_thread_id) = if let ClientRequestSerializationScope::ThreadPath {
+                path,
+            } = &scope
+                && let Some(thread_id) = resume_thread_id.or(fork_thread_id)
+                && (codex_rollout::rollout_path_names_thread(path, thread_id)
+                    || resume_thread_id.is_some()
+                        && self
+                            .thread_manager
+                            .get_thread(thread_id)
+                            .now_or_never()
+                            .is_some_and(|result| result.is_ok()))
             {
                 (
                     ClientRequestSerializationScope::Thread { thread_id: thread_id.to_string() },

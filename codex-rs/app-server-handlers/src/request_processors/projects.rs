@@ -320,7 +320,7 @@ impl ProjectRequestProcessor {
         idempotency_key: String,
     ) -> Result<StoreCreateProjectParams, JSONRPCErrorError> {
         let idempotency_key = validate_idempotency_key(idempotency_key)?;
-        let thread_ids = validate_thread_ids(thread_ids)?;
+        let thread_ids = unique_thread_ids(thread_ids);
         let name = validate_name(name)?;
         let roots = validate_roots_off_thread(roots).await?;
         Ok(StoreCreateProjectParams {
@@ -421,33 +421,24 @@ fn validate_idempotency_key(key: String) -> Result<String, JSONRPCErrorError> {
 fn validate_roots(roots: Vec<ProjectRoot>) -> Result<Vec<StoredProjectRoot>, JSONRPCErrorError> {
     let mut logical = HashSet::new();
     let mut canonical = HashSet::new();
-    roots
-        .into_iter()
-        .map(|root| {
-            let path = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(
-                root.path.into_path_buf(),
-            )
-            .map_err(|error| invalid_params(format!("invalid project root: {error}")))?
-            .into_path_buf();
-            if !logical.insert(path.clone()) {
-                return Err(invalid_params(format!(
-                    "duplicate project root: {}",
-                    path.display()
-                )));
-            }
-            if let Ok(resolved) = std::fs::canonicalize(&path)
-                && !canonical.insert(resolved)
-            {
-                return Err(invalid_params(format!(
-                    "duplicate resolved project root: {}",
-                    path.display()
-                )));
-            }
-            Ok(StoredProjectRoot {
+    let mut kept = Vec::with_capacity(roots.len());
+    for root in roots {
+        let path = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(
+            root.path.into_path_buf(),
+        )
+        .map_err(|error| invalid_params(format!("invalid project root: {error}")))?
+        .into_path_buf();
+        // The same folder twice has one meaning, so the first one stands.
+        let first_spelling = logical.insert(path.clone());
+        let first_folder =
+            std::fs::canonicalize(&path).map_or(true, |resolved| canonical.insert(resolved));
+        if first_spelling && first_folder {
+            kept.push(StoredProjectRoot {
                 path: path.display().to_string(),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(kept)
 }
 
 async fn validate_roots_off_thread(
@@ -461,14 +452,10 @@ async fn validate_roots_off_thread(
         .map_err(|error| internal_error(format!("project root validation worker failed: {error}")))?
 }
 
-fn validate_thread_ids(thread_ids: Vec<String>) -> Result<Vec<String>, JSONRPCErrorError> {
+fn unique_thread_ids(mut thread_ids: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    for thread_id in &thread_ids {
-        if !seen.insert(thread_id.clone()) {
-            return Err(invalid_params(format!("duplicate thread id: {thread_id}")));
-        }
-    }
-    Ok(thread_ids)
+    thread_ids.retain(|thread_id| seen.insert(thread_id.clone()));
+    thread_ids
 }
 
 fn api_project(project: StoredProject) -> Result<Project, JSONRPCErrorError> {

@@ -10,11 +10,10 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PermissionProfileListParams {
-    /// Opaque pagination cursor returned by a previous call.
+    /// Accepted and ignored: one answer holds every profile.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Page size. Omitted or null means 100, zero means one, and larger values
-    /// are capped at 1,000. Follow `nextCursor` for additional pages.
+    /// Accepted and ignored: one answer holds every profile.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional working directory to resolve project config layers.

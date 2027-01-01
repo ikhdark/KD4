@@ -19,14 +19,6 @@ pub use marketplace::MarketplaceRemoveResponse;
 pub use marketplace::MarketplaceUpgradeErrorInfo;
 pub use marketplace::MarketplaceUpgradeParams;
 pub use marketplace::MarketplaceUpgradeResponse;
-pub use sharing::PluginShareDeleteParams;
-pub use sharing::PluginShareDeleteResponse;
-pub use sharing::PluginShareListParams;
-pub use sharing::PluginShareListResponse;
-pub use sharing::PluginShareSaveParams;
-pub use sharing::PluginShareSaveResponse;
-pub use sharing::PluginShareUpdateTargetsParams;
-pub use sharing::PluginShareUpdateTargetsResponse;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

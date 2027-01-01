@@ -30,7 +30,7 @@ const MATCH_LIMIT_NONZERO: &str = "MATCH_LIMIT should be a valid non-zero usize"
 const MATCH_LIMIT: usize = 50;
 const MAX_THREADS: usize = 12;
 
-/// One-shot and session fuzzy searches alive in this server.
+/// Fuzzy searches alive in this server.
 static LIVE_SEARCHES: AtomicUsize = AtomicUsize::new(0);
 
 /// One search's share of the server-wide matcher thread budget. Each search
@@ -60,51 +60,6 @@ impl Drop for SearchThreadShare {
     fn drop(&mut self) {
         LIVE_SEARCHES.fetch_sub(1, Ordering::Relaxed);
     }
-}
-
-pub(crate) async fn run_fuzzy_file_search(
-    query: String,
-    roots: Vec<String>,
-    cancellation_flag: Arc<AtomicBool>,
-    replaces_live_search: bool,
-) -> anyhow::Result<FuzzyFileSearchResponse> {
-    if roots.is_empty() || query.is_empty() {
-        return Ok(FuzzyFileSearchResponse {
-            walk_complete: roots.is_empty(),
-            incompleteness_reasons: (!roots.is_empty())
-                .then(|| vec![FuzzyFileSearchIncompletenessReason::SkippedEmptyQuery]),
-            ..Default::default()
-        });
-    }
-
-    #[expect(clippy::expect_used)]
-    let limit = NonZero::new(MATCH_LIMIT).expect(MATCH_LIMIT_NONZERO);
-
-    let (thread_share, threads) = SearchThreadShare::acquire(replaces_live_search);
-    let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-
-    let result = tokio::task::spawn_blocking(move || {
-        // Held until the search returns, including after its request is dropped.
-        let _thread_share = thread_share;
-        file_search::run(
-            query.as_str(),
-            search_dirs,
-            file_search::FileSearchOptions {
-                limit,
-                threads,
-            },
-            Some(cancellation_flag),
-        )
-    })
-    .await??;
-    Ok(FuzzyFileSearchResponse {
-        files: collect_files(&result.matches),
-        total_match_count: result.total_match_count,
-        scanned_file_count: result.scanned_file_count,
-        walk_complete: result.walk_complete,
-        incompleteness_reasons: collect_incompleteness_reasons(&result.incompleteness_reasons),
-        incompleteness_details: collect_incompleteness_details(&result.incompleteness_details),
-    })
 }
 
 pub(crate) struct FuzzyFileSearchSession {

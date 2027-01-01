@@ -21,8 +21,10 @@ mod resume_source;
 mod resume_view;
 mod rollback;
 mod start;
+mod subtree_follow_up;
 mod terminals;
 mod thread_identity;
+mod unarchive;
 
 pub(crate) use self::pages::normalize_thread_turns_status;
 pub(crate) use self::projection::thread_from_stored_thread;
@@ -30,7 +32,6 @@ pub(super) use self::pages::build_thread_resume_initial_turns_page;
 pub(super) use self::pages::finish_indexed_turns_page;
 pub(super) use self::pages::omit_initial_turn_timing;
 pub(crate) use self::projection::apply_live_subagent_model;
-pub(super) use self::projection::preview_from_rollout_items;
 
 use self::projection::set_thread_name_from_title;
 
@@ -308,28 +309,6 @@ pub(super) fn core_thread_write_error(operation: &str, err: CodexErr) -> JSONRPC
         ),
         CodexErr::InvalidRequest(message) => invalid_request(message),
         CodexErr::UnsupportedOperation(message) => method_not_found(message),
-        CodexErr::GitCompatibilityPending {
-            thread_id,
-            intent_id,
-            outcome_unknown,
-        } => {
-            let message = if outcome_unknown {
-                "Thread metadata committed; Git compatibility write outcome is unknown."
-            } else {
-                "Thread metadata committed; Git compatibility write is pending."
-            };
-            let mut error = internal_error(message);
-            error.data = Some(serde_json::json!({
-                "reason": "gitCompatibilityPending",
-                "threadId": thread_id.to_string(),
-                // Keep the full SQLite i64 exact even for JavaScript clients.
-                "intentId": intent_id.to_string(),
-                "outcomeUnknown": outcome_unknown,
-                "metadataCommitted": true,
-                "retryable": false,
-            }));
-            error
-        }
         err => internal_error(format!("failed to {operation}: {err}")),
     }
 }

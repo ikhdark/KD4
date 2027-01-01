@@ -1,6 +1,8 @@
 use super::ThreadRequestProcessor;
 use super::history_store::history_not_loaded;
+use super::history_store::MAX_HISTORY_READS;
 use super::history_store::history_projection_failed;
+use super::history_store::history_read_pause;
 use super::projection::apply_live_subagent_model;
 use super::projection::build_thread_from_loaded_snapshot;
 use super::projection::is_spawned_subagent;
@@ -212,9 +214,23 @@ impl ThreadRequestProcessor {
             // Keep a single persisted metadata snapshot when one was loaded.
             self.attach_thread_name(thread_id, &mut thread).await;
         }
-        self.apply_thread_read_store_fields(thread_id, &mut thread, include_turns, loaded_thread)
-            .await?;
-        Ok(thread)
+        let mut reads = 1;
+        loop {
+            match self
+                .apply_thread_read_store_fields(thread_id, &mut thread, include_turns, loaded_thread)
+                .await
+            {
+                // The store never knew this live thread, so nothing was recorded yet.
+                Err(ThreadReadViewError::ClassifiedInvalidRequest {
+                    reason: ThreadErrorReason::NotMaterialized, ..
+                }) if !has_persisted_metadata => return Ok(thread),
+                Err(ThreadReadViewError::HistoryChanged) if reads < MAX_HISTORY_READS => {
+                    tokio::time::sleep(history_read_pause(reads)).await;
+                    reads += 1;
+                }
+                result => return result.map(|()| thread),
+            }
+        }
     }
 
     async fn apply_thread_read_store_fields(
@@ -253,9 +269,7 @@ impl ThreadRequestProcessor {
                         Ok(None)
                     }
                 }).await.map_err(|error| ThreadReadViewError::Internal(history_projection_failed(&error)))??;
-                let changed = || ThreadReadViewError::InvalidRequest(
-                    "thread history changed during read; retry the request".to_string(),
-                );
+                let changed = || ThreadReadViewError::HistoryChanged;
                 let mut state = listener.lock().await;
                 if !state.owns_live_history(loaded_thread)
                     || state.listener_generation != generation
@@ -278,6 +292,8 @@ impl ThreadRequestProcessor {
 }
 
 pub(super) enum ThreadReadViewError {
+    /// The listener was replaced or a rollback happened during the read.
+    HistoryChanged,
     InvalidRequest(String),
     ClassifiedInvalidRequest {
         message: String,
@@ -298,6 +314,9 @@ async fn project_thread_read_turns(items: Vec<RolloutItem>) -> Result<Vec<Turn>,
 
 pub(super) fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorError {
     match err {
+        ThreadReadViewError::HistoryChanged => {
+            invalid_request("thread history changed during read; retry the request")
+        }
         ThreadReadViewError::InvalidRequest(message) => invalid_request(message),
         ThreadReadViewError::ClassifiedInvalidRequest { message, reason } => {
             thread_invalid_request(message, reason)

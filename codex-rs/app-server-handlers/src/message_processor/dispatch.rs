@@ -2,7 +2,6 @@ use super::InitializedClientMetadata;
 use super::MessageProcessor;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientResponsePayload;
-use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetResponse;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::TurnStartCancelResponse;
 use codex_app_server_protocol_types::TurnStartCancelStatus;
@@ -66,11 +65,6 @@ impl MessageProcessor {
                     }
                     ClientRequest::ConfigBatchWrite { params, .. } => {
                         self.config_processor.batch_write(params).await.map(Some)
-                    }
-                    // Only config.toml and managed requirements decide features. Older
-                    // clients still send this, so tell them that nothing was changed.
-                    ClientRequest::ExperimentalFeatureEnablementSet { .. } => {
-                        Ok(Some(ExperimentalFeatureEnablementSetResponse::default().into()))
                     }
                     ClientRequest::RemoteControlEnable { .. } => self
                         .remote_control_processor
@@ -343,7 +337,7 @@ impl MessageProcessor {
                     }
                     ClientRequest::ThreadSearch { params, .. } => self
                         .thread_processor
-                        .thread_search(params)
+                        .thread_search(params, mobile_observation_id.as_deref())
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::ThreadLoadedList { params, .. } => self
@@ -398,28 +392,9 @@ impl MessageProcessor {
                     ClientRequest::PluginRead { params, .. } => {
                         self.plugin_processor.plugin_read(request_id.connection_id, params).await
                     }
-                    ClientRequest::PluginShareSave { params, .. } => {
-                        self.plugin_processor.plugin_share_save(params).await
-                    }
-                    ClientRequest::PluginShareUpdateTargets { params, .. } => {
-                        self.plugin_processor
-                            .plugin_share_update_targets(params)
-                            .await
-                    }
-                    ClientRequest::PluginShareList { params, .. } => {
-                        self.plugin_processor.plugin_share_list(params).await
-                    }
-                    ClientRequest::PluginShareDelete { params, .. } => {
-                        self.plugin_processor.plugin_share_delete(params).await
-                    }
                     ClientRequest::AppsRead { params, .. } => {
                         self.apps_processor.apps_read(params).await
                     }
-                    ClientRequest::AppsInstalled { params, .. } => self
-                        .apps_processor
-                        .apps_installed(params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::PluginInstall { params, .. } => {
                         self.plugin_processor.plugin_install(params).await
                     }
@@ -535,11 +510,6 @@ impl MessageProcessor {
                     ClientRequest::GitDiffToRemote { params, .. } => {
                         git_diff_to_remote_response(params).await
                     }
-                    ClientRequest::FuzzyFileSearch { params, .. } => self
-                        .search_processor
-                        .fuzzy_file_search(connection_id, params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::FuzzyFileSearchSessionStart { params, .. } => self
                         .search_processor
                         .fuzzy_file_search_session_start_response(connection_id, params, &rpc_gate)

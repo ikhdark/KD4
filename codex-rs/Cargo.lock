@@ -797,7 +797,6 @@ dependencies = [
  "codex-core",
  "codex-core-plugins",
  "codex-exec-server",
- "codex-features",
  "codex-file-system",
  "codex-login",
  "codex-protocol",

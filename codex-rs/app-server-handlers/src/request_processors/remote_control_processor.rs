@@ -30,12 +30,11 @@ impl RemoteControlRequestProcessor {
         &self,
         app_server_client_name: Option<&str>,
     ) -> Result<RemoteControlEnableResponse, JSONRPCErrorError> {
-        let status = self
-            .handle()?
+        self.handle()?
             .enable(app_server_client_name)
             .await
-            .map_err(map_update_error)?;
-        Ok(RemoteControlEnableResponse(status))
+            .map(RemoteControlEnableResponse)
+            .map_err(map_update_error)
     }
 
     pub(crate) async fn disable(
@@ -43,12 +42,11 @@ impl RemoteControlRequestProcessor {
         app_server_client_name: Option<&str>,
         request_id: &str,
     ) -> Result<RemoteControlDisableResponse, JSONRPCErrorError> {
-        let status = self
-            .handle()?
+        self.handle()?
             .disable(app_server_client_name, request_id)
             .await
-            .map_err(map_update_error)?;
-        Ok(RemoteControlDisableResponse(status))
+            .map(RemoteControlDisableResponse)
+            .map_err(map_update_error)
     }
 
     pub(crate) fn status_read(&self) -> Result<RemoteControlStatusReadResponse, JSONRPCErrorError> {

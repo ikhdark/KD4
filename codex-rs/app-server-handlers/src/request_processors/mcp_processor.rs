@@ -69,13 +69,9 @@ impl McpRequestProcessor {
     pub(crate) async fn mcp_server_status_list(
         &self,
         request_id: &ConnectionRequestId,
-        params: ListMcpServerStatusParams,
+        mut params: ListMcpServerStatusParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        if params.limit.is_some_and(|limit| limit > MCP_STATUS_MAX_PAGE_SIZE) {
-            return Err(invalid_request(format!(
-                "limit must be between 0 and {MCP_STATUS_MAX_PAGE_SIZE}"
-            )));
-        }
+        params.limit = params.limit.map(|limit| limit.min(MCP_STATUS_MAX_PAGE_SIZE));
         await_mcp_response(self.list_mcp_server_status(request_id, params)).await
     }
 

@@ -6,11 +6,9 @@ use super::RemotePluginDetail;
 use super::RemotePluginDirectoryItem;
 use super::RemotePluginScope;
 use super::RemotePluginServiceConfig;
-use super::RemotePluginShareContext;
 use super::build_remote_plugin_summary;
 use super::non_empty_string;
 use super::remote_plugin_canonical_marketplace_name;
-use super::remote_plugin_share_context;
 use super::transport::authenticated_request;
 use super::transport::ensure_chatgpt_auth;
 use super::transport::read_and_decode;
@@ -37,19 +35,6 @@ pub async fn fetch_remote_plugin_detail(
         /*include_download_urls*/ false,
     )
     .await
-}
-
-pub async fn fetch_remote_plugin_share_context(
-    config: &RemotePluginServiceConfig,
-    auth: Option<&CodexAuth>,
-    plugin_id: &str,
-) -> Result<Option<RemotePluginShareContext>, RemotePluginCatalogError> {
-    let auth = ensure_chatgpt_auth(auth)?;
-    let plugin = fetch_plugin_detail(
-        config, auth, plugin_id, /*include_download_urls*/ false,
-    )
-    .await?;
-    remote_plugin_share_context(&plugin)
 }
 
 pub async fn fetch_remote_plugin_detail_with_download_urls(

@@ -21,6 +21,7 @@ pub use codex_protocol::protocol::ThreadSortKey;
 pub use cursor::Cursor;
 pub use cursor::parse_cursor;
 pub use file_name::rollout_date_parts;
+pub use file_name::rollout_path_names_thread;
 pub use header_identity::read_session_meta_line;
 pub use header_identity::verified_rollout_thread_id;
 pub use inventory::ThreadRolloutInventory;

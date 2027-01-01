@@ -17,7 +17,6 @@ use codex_config::ConfigLayerStackOrdering;
 use codex_config::ConfigRequirementsToml;
 use codex_config::config_toml::ConfigToml;
 use codex_core::config::resolve_configured_features;
-use codex_features::Features;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -99,7 +98,7 @@ impl ConfigManager {
     pub async fn read(
         &self,
         params: ConfigReadParams,
-    ) -> Result<(ConfigReadResponse, Features), ConfigManagerError> {
+    ) -> Result<ConfigReadResponse, ConfigManagerError> {
         let cwd = params
             .cwd
             .as_deref()
@@ -113,7 +112,7 @@ impl ConfigManager {
             .await
             .map_err(|err| ConfigManagerError::io(CONFIG_LAYERS_UNREADABLE, err))?;
 
-        let (effective_config_toml, features) =
+        let effective_config_toml =
             resolve_read_config(&layers).inspect_err(|_| candidate.reject_loaded_candidate())?;
 
         if let Some(user_layer) = layers.get_active_user_layer() {
@@ -154,7 +153,7 @@ impl ConfigManager {
             }
         }
 
-        Ok((response, features))
+        Ok(response)
     }
 
     pub async fn read_requirements(
@@ -185,12 +184,11 @@ impl ConfigManager {
 // to project an otherwise valid configuration into the wire format.
 fn resolve_read_config(
     layers: &ConfigLayerStack,
-) -> Result<(ConfigToml, Features), ConfigManagerError> {
+) -> Result<ConfigToml, ConfigManagerError> {
     let config: ConfigToml = layers
         .deserialize_effective_config()
         .map_err(|err| ConfigManagerError::io("invalid configuration", err))?;
-    let features =
-        resolve_configured_features(&config, layers.requirements().feature_requirements.as_ref())
-            .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;
-    Ok((config, features))
+    resolve_configured_features(&config, layers.requirements().feature_requirements.as_ref())
+        .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;
+    Ok(config)
 }

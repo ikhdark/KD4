@@ -1,13 +1,13 @@
 //! Publishes the loaded-thread snapshot and joins its ordered listener stream.
 use super::idle::PendingThreadUnloads;
 use super::idle::ThreadConnectionAdmission;
-use super::resume_listener_changed_error;
 use crate::request_processors::thread_processor::projection::set_thread_status_and_interrupt_stale_turns;
 use super::thread_closing_error;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
+use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::Mutex;
 use crate::request_processors::OutgoingMessageSender;
 use crate::request_processors::SortDirection;
@@ -19,6 +19,7 @@ use crate::request_processors::ThreadStateManager;
 use crate::request_processors::ThreadWatchManager;
 use crate::request_processors::TurnItemsView;
 use crate::request_processors::internal_error;
+use crate::request_processors::oneshot;
 use crate::request_processors::send_thread_token_usage_update_to_connection;
 use crate::request_processors::thread_processor::build_thread_resume_initial_turns_page;
 use crate::request_processors::thread_processor::finish_indexed_turns_page;
@@ -27,6 +28,18 @@ use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 
 pub(in crate::request_processors) fn history_task_failed(error: &impl std::fmt::Display) -> String {
     format!("thread resume history task failed: {error}")
+}
+
+/// Lets the request start the resume again, because this listener can no longer answer it.
+pub(super) async fn hand_back_resume(
+    outgoing: &OutgoingMessageSender,
+    thread_id: ThreadId,
+    request_id: ConnectionRequestId,
+    hand_back: oneshot::Sender<()>,
+) {
+    if hand_back.send(()).is_err() {
+        outgoing.send_error(request_id, thread_closing_error(thread_id)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,7 +106,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         if state.listener_generation != pending.listener_generation
             || state.listener_command_tx().is_none()
         {
-            Err(resume_listener_changed_error(conversation_id))
+            None
         } else {
             let seeded = match prepared {
                 Some(Ok(prepared)) => state.seed_resume_history_for_listener(
@@ -113,19 +126,18 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
                 if needs_stream_prefix {
                     stream_prefix = Some(snapshot(&state));
                 }
-                Ok(state.active_turn_snapshot())
+                Some(state.active_turn_snapshot())
             } else {
-                Err(resume_listener_changed_error(conversation_id))
+                None
             }
         }
     };
-    let active_turn = match active_turn {
-        Ok(active_turn) => active_turn,
-        Err(error) => {
-            outgoing.send_error(pending.request_id, error).await;
-            return;
-        }
+    let Some(active_turn) = active_turn else {
+        hand_back_resume(outgoing, conversation_id, pending.request_id, pending.hand_back).await;
+        return;
     };
+    // This listener answers from here on.
+    drop(pending.hand_back);
     let history_items = history_items.unwrap_or_default();
     let listener_has_live_in_progress_turn;
     {

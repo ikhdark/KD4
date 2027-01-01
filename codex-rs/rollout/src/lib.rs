@@ -77,6 +77,7 @@ pub use list::find_thread_rollout_paths;
 pub use list::parse_cursor;
 pub use list::read_session_meta_line;
 pub use list::rollout_date_parts;
+pub use list::rollout_path_names_thread;
 pub use list::verified_rollout_thread_id;
 pub use metadata::builder_from_items;
 pub use metadata::has_unavailable_session_meta;

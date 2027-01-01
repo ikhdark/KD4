@@ -39,7 +39,7 @@ fn plugin_share_principal_role_from_remote(
     }
 }
 
-pub(super) fn plugin_share_principal_from_remote(
+fn plugin_share_principal_from_remote(
     principal: codex_core_plugins::remote::RemotePluginSharePrincipal,
 ) -> PluginSharePrincipal {
     PluginSharePrincipal {
@@ -83,7 +83,7 @@ pub(super) fn remote_plugin_summary_to_info(summary: RemoteCatalogPluginSummary)
     }
 }
 
-pub(super) fn remote_plugin_share_context_to_info(
+fn remote_plugin_share_context_to_info(
     context: RemoteCatalogPluginShareContext,
 ) -> PluginShareContext {
     PluginShareContext {
@@ -104,7 +104,7 @@ pub(super) fn remote_plugin_share_context_to_info(
     }
 }
 
-pub(super) fn remote_plugin_share_discoverability_to_info(
+fn remote_plugin_share_discoverability_to_info(
     discoverability: codex_core_plugins::remote::RemotePluginShareDiscoverability,
 ) -> PluginShareDiscoverability {
     match discoverability {

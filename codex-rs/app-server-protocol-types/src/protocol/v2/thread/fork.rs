@@ -76,12 +76,11 @@ pub struct ThreadForkParams {
     /// Optional client-supplied analytics source classification for this forked thread.
     #[ts(optional = nullable)]
     pub thread_source: Option<ThreadSource>,
-    /// Whether to leave `thread.turns` empty and return only thread metadata and
-    /// live fork state. Defaults to `true`; `thread/turns/list` pages the copied
-    /// history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub exclude_turns: Option<bool>,
+    /// When true, return only thread metadata and live fork state without
+    /// populating `thread.turns`, which `thread/turns/list` pages. Desktop leaves
+    /// it out for a temporary fork, because it shows the turns of the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_turns: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]

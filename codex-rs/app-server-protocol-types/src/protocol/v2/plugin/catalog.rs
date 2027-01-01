@@ -9,13 +9,9 @@ use serde::Serialize;
 use ts_rs::TS;
 pub use crate::protocol::v2::plugin::sharing::PluginShareContext;
 pub use crate::protocol::v2::plugin::sharing::PluginShareDiscoverability;
-pub use crate::protocol::v2::plugin::sharing::PluginShareListItem;
 pub use crate::protocol::v2::plugin::sharing::PluginSharePrincipal;
 pub use crate::protocol::v2::plugin::sharing::PluginSharePrincipalRole;
 pub use crate::protocol::v2::plugin::sharing::PluginSharePrincipalType;
-pub use crate::protocol::v2::plugin::sharing::PluginShareTarget;
-pub use crate::protocol::v2::plugin::sharing::PluginShareTargetRole;
-pub use crate::protocol::v2::plugin::sharing::PluginShareUpdateDiscoverability;
 
 pub const PLUGIN_STARTER_PROMPT_MAX_COUNT: u32 = 3;
 pub const PLUGIN_STARTER_PROMPT_MAX_LENGTH: u32 = 128;
@@ -121,7 +117,7 @@ pub struct PluginSummary {
     pub keywords: Vec<String>,
 }
 
-pub(super) fn actionable_plugin_summary_schema(
+fn actionable_plugin_summary_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
     use crate::protocol::serde_helpers::required_property;

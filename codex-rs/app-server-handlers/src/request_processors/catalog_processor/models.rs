@@ -164,16 +164,25 @@ impl CatalogRequestProcessor {
             cursor,
             include_hidden,
         } = params;
-        let identity = models_manager.catalog_identity();
-        let snapshot = models_manager
-            .list_models_shared()
-            .await
-            .map_err(|err| internal_error(format!("failed to list models: {err}")))?;
-        if models_manager.catalog_identity() != identity {
-            return Err(invalid_request(
-                "model catalog identity changed; restart model/list without a cursor",
-            ));
-        }
+        const MAX_LISTINGS: usize = 3;
+        let mut listings = 1;
+        let (identity, snapshot) = loop {
+            let identity = models_manager.catalog_identity();
+            let snapshot = models_manager
+                .list_models_shared()
+                .await
+                .map_err(|err| internal_error(format!("failed to list models: {err}")))?;
+            if models_manager.catalog_identity() == identity {
+                break (identity, snapshot);
+            }
+            // Only a cursor refers to the catalog that is gone.
+            if cursor.is_some() || listings == MAX_LISTINGS {
+                return Err(invalid_request(
+                    "model catalog identity changed; restart model/list without a cursor",
+                ));
+            }
+            listings += 1;
+        };
         let hidden = include_hidden.unwrap_or(false);
         let models = snapshot
             .iter()

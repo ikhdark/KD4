@@ -65,23 +65,6 @@ pub(super) async fn fetch_shared_workspace_plugins_with_client(
     .await
 }
 
-pub(super) async fn fetch_created_workspace_plugins_with_client(
-    client: &RouteAwareClientPool,
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
-    fetch_plugin_list_pages(
-        "remote created workspace plugin listing",
-        |page_token, remaining| async move {
-            get_workspace_plugins_page(
-                client, config, auth, "created", page_token.as_deref(), remaining,
-            )
-            .await
-        },
-    )
-    .await
-}
-
 async fn fetch_plugin_list_pages<F>(
     listing: &'static str,
     mut fetch_page: impl FnMut(Option<String>, usize) -> F,

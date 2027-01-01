@@ -123,6 +123,26 @@ impl AccountRequestProcessor {
         cached.1.clone().with_auth(auth)
     }
 
+    /// An account read has no effect, so it is taken again with the new sign-in.
+    async fn read_account<T, F>(
+        &self,
+        read: impl Fn(/*first*/ bool) -> F,
+    ) -> Result<T, JSONRPCErrorError>
+    where
+        F: Future<Output = Result<T, JSONRPCErrorError>>,
+    {
+        const MAX_READS: usize = 3;
+        for reads in 1..MAX_READS {
+            match read(reads == 1).await {
+                Err(error) if error.message == ACCOUNT_AUTH_CHANGED => {
+                    tracing::debug!(reads, "authentication changed during an account read");
+                }
+                result => return result,
+            }
+        }
+        read(/*first*/ false).await
+    }
+
     fn account_read_epoch(&self, auth: Option<&CodexAuth>) -> Result<u64, JSONRPCErrorError> {
         let (epoch, current) = self.auth_manager.policy_auth_snapshot().map_err(|error| internal_error(error.to_string()))?;
         if auth.map_or(current.is_some(), |auth| self.auth_manager.auth_revision_for_snapshot(auth).is_none()) {
@@ -140,18 +160,20 @@ impl AccountRequestProcessor {
         &self,
         params: GetAccountParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.get_account_response(params)
-            .await
-            .map(|response| Some(response.into()))
+        self.read_account(|first| self.get_account_response(first && params.refresh_token))
+        .await
+        .map(|response| Some(response.into()))
     }
 
     pub(crate) async fn get_auth_status(
         &self,
         params: GetAuthStatusParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.get_auth_status_response(params)
-            .await
-            .map(|response| Some(response.into()))
+        let include_token = params.include_token.unwrap_or(false);
+        let do_refresh = params.refresh_token.unwrap_or(false);
+        self.read_account(|first| self.get_auth_status_response(include_token, first && do_refresh))
+        .await
+        .map(|response| Some(response.into()))
     }
 
     async fn refresh_token_if_requested(&self, do_refresh: bool) -> RefreshTokenRequestOutcome {
@@ -168,12 +190,10 @@ impl AccountRequestProcessor {
 
     async fn get_auth_status_response(
         &self,
-        params: GetAuthStatusParams,
+        include_token: bool,
+        do_refresh: bool,
     ) -> Result<GetAuthStatusResponse, JSONRPCErrorError> {
         self.current_config().await?;
-        let include_token = params.include_token.unwrap_or(false);
-        let do_refresh = params.refresh_token.unwrap_or(false);
-
         self.refresh_token_if_requested(do_refresh)
             .await
             .into_request_result()?;
@@ -229,11 +249,8 @@ impl AccountRequestProcessor {
 
     async fn get_account_response(
         &self,
-        params: GetAccountParams,
-    ) -> Result<GetAccountResponse, JSONRPCErrorError> {
-        let do_refresh = params.refresh_token;
-
-        self.refresh_token_if_requested(do_refresh)
+        do_refresh: bool,
+    ) -> Result<GetAccountResponse, JSONRPCErrorError> {        self.refresh_token_if_requested(do_refresh)
             .await
             .into_request_result()?;
 

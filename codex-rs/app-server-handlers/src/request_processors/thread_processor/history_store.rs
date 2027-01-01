@@ -6,6 +6,7 @@ use super::super::thread_access::thread_not_loaded;
 use codex_app_server_protocol_projection::HistoryPageError;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::Arc;
+use crate::request_processors::Duration;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Mutex;
 use crate::request_processors::Result;
@@ -39,13 +40,33 @@ fn history_changed() -> JSONRPCErrorError {
     invalid_request("thread history changed during pagination; retry the request")
 }
 
-fn check_page_listener(state: &ThreadState, generation: Option<u64>) -> Result<(), JSONRPCErrorError> {
+/// How often a page is taken again after its history changed underneath.
+pub(super) const MAX_HISTORY_READS: u32 = 4;
+
+/// The pause before the next read, which lets a rollback in progress finish.
+pub(super) fn history_read_pause(reads: u32) -> Duration {
+    Duration::from_millis(50) * 4_u32.pow(reads.saturating_sub(1))
+}
+
+enum PageFailure {
+    /// The listener was replaced, the thread unloaded or a rollback is pending.
+    HistoryChanged,
+    Failed(JSONRPCErrorError),
+}
+
+impl From<JSONRPCErrorError> for PageFailure {
+    fn from(error: JSONRPCErrorError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn check_page_listener(state: &ThreadState, generation: Option<u64>) -> Result<(), PageFailure> {
     if let Some(generation) = generation
         && (state.listener_generation != generation
             || !state.listener_active()
             || state.has_pending_rollback())
     {
-        return Err(history_changed());
+        return Err(PageFailure::HistoryChanged);
     }
     Ok(())
 }
@@ -62,6 +83,30 @@ impl ThreadRequestProcessor {
         existing: Option<(HistoryProjection, u64)>,
         read: impl Fn(&ThreadState) -> Result<Option<P>, HistoryPageError>,
     ) -> Result<P, JSONRPCErrorError> {
+        let mut existing = existing;
+        let mut reads = 1;
+        loop {
+            match self.read_history_page(thread_id, kind, existing, &read).await {
+                Ok(page) => return Ok(page),
+                Err(PageFailure::Failed(error)) => return Err(error),
+                Err(PageFailure::HistoryChanged) if reads >= MAX_HISTORY_READS => {
+                    return Err(history_changed());
+                }
+                Err(PageFailure::HistoryChanged) => {}
+            }
+            tokio::time::sleep(history_read_pause(reads)).await;
+            reads += 1;
+            existing = self.live_history_state(thread_id).await;
+        }
+    }
+
+    async fn read_history_page<P>(
+        &self,
+        thread_id: ThreadId,
+        kind: HistoryPageKind,
+        existing: Option<(HistoryProjection, u64)>,
+        read: &impl Fn(&ThreadState) -> Result<Option<P>, HistoryPageError>,
+    ) -> Result<P, PageFailure> {
         let (thread_state, listener_generation) = match existing {
             Some((state, generation)) => (state, Some(generation)),
             None => (HistoryProjection::default(), None),
@@ -87,13 +132,16 @@ impl ThreadRequestProcessor {
         state
             .try_seed_prepared_turn_index(prepared, history_generation)
             .map_err(|()| match projection_error {
-                Some(message) if state.history_seed_is_current(history_generation) => internal_error(message),
-                _ => history_changed(),
+                Some(message) if state.history_seed_is_current(history_generation) => {
+                    PageFailure::Failed(internal_error(message))
+                }
+                _ => PageFailure::HistoryChanged,
             })?;
-        page(&state)?.ok_or_else(|| internal_error(match kind {
+        let page = page(&state)?.ok_or_else(|| internal_error(match kind {
             HistoryPageKind::Turns => "seeded turn index was not initialized",
             HistoryPageKind::Items => "seeded item index was not initialized",
-        }))
+        }))?;
+        Ok(page)
     }
 
     async fn prepare_history_index(
@@ -157,9 +205,12 @@ impl ThreadRequestProcessor {
                 message: thread_not_loaded(&thread_id),
                 reason: ThreadErrorReason::NotLoaded,
             })?;
-        thread
-            .load_history(/*include_archived*/ true)
-            .await
+        let history = match thread.load_history(/*include_archived*/ true).await {
+            // The store never knew this live thread, so nothing was recorded yet.
+            Err(ThreadStoreError::RolloutNotMaterialized { .. }) => return Ok(Vec::new()),
+            history => history,
+        };
+        history
             .and_then(|history| {
                 codex_rollout::ensure_rollout_source_integrity(&history.items).map_err(
                     |error| ThreadStoreError::Conflict {

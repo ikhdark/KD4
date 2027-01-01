@@ -298,7 +298,8 @@ impl FsRequestProcessor {
             let mut error = invalid_request(
                 "fs/readDirectory exceeds the directory response budget; set pagination to read a page",
             );
-            error.data = Some(serde_json::json!({"reason": "directoryListingTooLarge"}));
+            // Desktop asks again with pagination when it sees this reason.
+            error.data = Some(serde_json::json!({"reason": "response_budget_exceeded"}));
             return Err(error);
         }
         finish_fs_observation(&mut observation, FsOutcome::DirectoryRead, || {

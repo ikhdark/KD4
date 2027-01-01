@@ -4,13 +4,12 @@ use super::ThreadRequestProcessor;
 use super::super::Arc;
 use super::super::CodexErr;
 use super::super::CodexThread;
-use super::super::JSONRPCErrorError;
+use super::super::Duration;
 use super::super::ListenerTaskContext;
 use super::super::Result;
 use super::super::thread_lifecycle::clear_retired_thread_state;
 use super::super::THREAD_SHUTDOWN_TIMEOUT;
 use super::super::ThreadId;
-use super::super::internal_error;
 use super::super::retry_owned_thread_retirement;
 use super::super::wait_for_thread_shutdown;
 use super::super::warn;
@@ -61,7 +60,37 @@ impl ListenerTaskContext {
     }
 }
 
+/// How long an accepted archive or delete waits for a thread that has not stopped yet.
+pub(super) const STOPPING_THREAD_LIMIT: Duration = Duration::from_secs(120);
+
 impl ThreadRequestProcessor {
+    /// Waits until a thread that was told to stop has settled, so that its removal can be planned
+    /// again. The caller holds no permit. False if the time is up or the server closes.
+    pub(super) async fn wait_for_stopping_thread(
+        &self,
+        thread: &CodexThread,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        const LOOK_AGAIN: Duration = Duration::from_secs(1);
+        let settled = thread.wait_for_orderly_retirement();
+        tokio::pin!(settled);
+        loop {
+            // Shutdown waits for this task, so it must notice that the server closes.
+            if self.background_tasks.is_closed() || tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                result = &mut settled => {
+                    if result.is_err() {
+                        tokio::time::sleep(LOOK_AGAIN).await;
+                    }
+                    return true;
+                }
+                () = tokio::time::sleep(LOOK_AGAIN) => {}
+            }
+        }
+    }
+
     pub(super) async fn retire_subtree_thread_runtime(
         &self,
         thread_id: ThreadId,
@@ -85,16 +114,15 @@ impl ThreadRequestProcessor {
             .await
     }
 
+    /// Hands back the thread if it has not stopped yet.
     pub(super) async fn quiesce_thread_for_removal(
         &self,
         thread_id: ThreadId,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) -> Result<(), Arc<CodexThread>> {
         if let Ok(conversation) = self.thread_manager.get_thread(thread_id).await
             && wait_for_thread_shutdown(&conversation).await.is_err()
         {
-            return Err(internal_error(format!(
-                "thread {thread_id} shutdown or persistence retirement is unconfirmed; deletion was not performed"
-            )));
+            return Err(conversation);
         }
         Ok(())
     }

@@ -3,7 +3,6 @@
 use super::ThreadRequestProcessor;
 use super::pages::build_thread_resume_initial_turns_page;
 use super::pages::normalize_thread_turns_status;
-use super::resume_source::ResumeResponseHistory;
 use super::resume_source::prepare_resume_response_history;
 use codex_app_server_protocol_types::TurnsPage;
 use codex_core::RecoveredHistory;
@@ -23,14 +22,14 @@ use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 use tokio::task::JoinHandle;
 
 type PreparedHistory = (
-    (InitialHistory, ResumeResponseHistory, Option<TurnsPage>),
+    (InitialHistory, Option<TurnsPage>),
     Option<TokenUsageReplaySnapshot>,
 );
 
 pub(super) struct ResumeView {
     include_turns: bool,
     initial_turns_page: Option<ThreadResumeInitialTurnsPageParams>,
-    response_history: ResumeResponseHistory,
+    response_history: InitialHistory,
     prepared_initial_turns_page: Option<TurnsPage>,
     pub(super) paged_usage: Option<TokenUsageReplaySnapshot>,
 }
@@ -60,10 +59,7 @@ impl ResumeView {
         include_turns: bool,
         initial_turns_page: Option<ThreadResumeInitialTurnsPageParams>,
     ) -> Result<(InitialHistory, Self), JSONRPCErrorError> {
-        let prepared = if include_turns
-            || initial_turns_page.is_some()
-            || matches!(&thread_history, InitialHistory::Forked(_))
-        {
+        let prepared = if include_turns || initial_turns_page.is_some() {
             project_history(thread_history, include_turns, initial_turns_page.clone())
             .await
             .map_err(|error| internal_error(format!("thread resume history projection failed: {error}")))
@@ -72,14 +68,13 @@ impl ResumeView {
             prepare_resume_response_history(thread_history, include_turns, None)
                 .map(|prepared| (prepared, None))
         };
-        let ((thread_history, response_history, prepared_initial_turns_page), paged_usage) =
-            prepared?;
+        let ((thread_history, prepared_initial_turns_page), paged_usage) = prepared?;
         Ok((
-            thread_history,
+            thread_history.clone(),
             Self {
                 include_turns,
                 initial_turns_page,
-                response_history,
+                response_history: thread_history,
                 prepared_initial_turns_page,
                 paged_usage,
             },
@@ -98,9 +93,7 @@ impl ResumeView {
             RecoveredHistory::Reloaded(history) => (history.items, history.diagnostic_origins),
             RecoveredHistory::Appended(appended) => {
                 // The opened history was compared with this prepared one before activation.
-                let ResumeResponseHistory::Resumed(InitialHistory::Resumed(prepared)) =
-                    &mut self.response_history
-                else {
+                let InitialHistory::Resumed(prepared) = &mut self.response_history else {
                     return Err(ThreadStoreError::Internal {
                         message: "recovered records have no opened history to follow".to_string(),
                     });
@@ -124,17 +117,16 @@ impl ResumeView {
         thread_id: ThreadId,
         codex_thread: &CodexThread,
         rollout_path: Option<&Path>,
-        resume_source_thread: Option<StoredThread>,
+        resume_source_thread: StoredThread,
     ) -> Result<(Thread, Option<TokenUsageReplaySnapshot>), String> {
         // The writer validated the prepared prefix before activation.
         // Recovery may then have appended turns, items or terminal
         // events. Refresh the page, its cursor and usage together.
-        if resume_source_thread.is_some()
-            && (self.include_turns || self.initial_turns_page.is_some())
+        if (self.include_turns || self.initial_turns_page.is_some())
             && let Some(recovered) = self.recovered_history(thread_id, codex_thread, rollout_path)
                 .await.map_err(|error| format!("could not read recovered history: {error}"))?
         {
-            let ((_, response, page), usage) = project_history(
+            let ((response, page), usage) = project_history(
                 recovered,
                 self.include_turns,
                 self.initial_turns_page.clone(),
@@ -146,10 +138,10 @@ impl ResumeView {
             self.prepared_initial_turns_page = page;
             self.paged_usage = usage;
         }
-        processor.load_thread_from_resume_source_or_send_internal(
+        processor.load_thread_from_resume_source(
             thread_id,
             codex_thread,
-            &mut self.response_history,
+            &self.response_history,
             rollout_path,
             resume_source_thread,
             self.include_turns,

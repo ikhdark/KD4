@@ -40,7 +40,6 @@ use super::ThreadStateManager;
 use super::ThreadWatchManager;
 use super::apply_bespoke_event_handling;
 use crate::bespoke_event_handling::CommandOutputDecoder;
-use super::internal_error;
 use super::invalid_request;
 use super::thread_settings_from_config_snapshot;
 use codex_protocol::error::CodexErr;
@@ -65,15 +64,25 @@ use codex_state::thread_not_found;
 const LOG_TARGET: &str = module_path!();
 
 const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
+const THREAD_CLOSING_REASON: &str = "threadClosing";
+
 pub(super) fn thread_closing_error(thread_id: ThreadId) -> JSONRPCErrorError {
     JSONRPCErrorError {
         // Desktop retries transient unloads using this message; keep every
         // admission stage on the same wire contract.
-        data: Some(serde_json::json!({"reason": "threadClosing"})),
+        data: Some(serde_json::json!({"reason": THREAD_CLOSING_REASON})),
         ..invalid_request(format!(
             "thread {thread_id} is closing; retry thread/resume after the thread is closed"
         ))
     }
+}
+
+pub(super) fn is_thread_closing(error: &JSONRPCErrorError) -> bool {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("reason"))
+        .is_some_and(|reason| reason == THREAD_CLOSING_REASON)
 }
 
 async fn release_turn_start_for_event(
@@ -405,20 +414,13 @@ pub(super) async fn ensure_listener_task_running(
         while let Some(command) = listener_command_rx.recv().await {
             match command {
                 ThreadListenerCommand::SendThreadResumeResponse(pending) => {
-                    rejected_resumes.push(pending.request_id);
+                    rejected_resumes.push((pending.request_id, pending.hand_back));
                 }
                 ThreadListenerCommand::ResolveServerRequest { .. } => {}
             }
         }
-        for request_id in rejected_resumes {
-            outgoing_for_task
-                .send_error(
-                    request_id,
-                    internal_error(format!(
-                        "thread {conversation_id} listener stopped before handling thread/resume; retry thread/resume"
-                    )),
-                )
-                .await;
+        for (request_id, hand_back) in rejected_resumes {
+            resume::hand_back_resume(&outgoing_for_task, conversation_id, request_id, hand_back).await;
         }
     });
     Ok(())
@@ -601,12 +603,6 @@ pub(super) async fn handle_thread_listener_command(
             let _ = completion_tx.send(());
         }
     }
-}
-
-fn resume_listener_changed_error(conversation_id: ThreadId) -> JSONRPCErrorError {
-    internal_error(format!(
-        "thread {conversation_id} listener changed while composing resume response"
-    ))
 }
 
 pub(super) async fn resolve_pending_server_request(

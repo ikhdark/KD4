@@ -1,6 +1,7 @@
 use super::MAX_CONTROL_REQUEST_BYTES;
 use super::MAX_ORDINARY_REQUEST_BYTES;
 use super::MessageProcessor;
+use super::removed_requests::removed_request_hint;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCRequest;
@@ -54,6 +55,11 @@ fn bounded_decode_diagnostic(error: impl std::fmt::Display, fallback: &'static s
 }
 
 fn unknown_client_request(method: &str) -> JSONRPCErrorError {
+    if let Some(hint) = removed_request_hint(method) {
+        let mut error = crate::error_code::method_not_found(format!("KD4 no longer has {method}: {hint}"));
+        error.data = Some(serde_json::json!({"reason": "methodRemoved", "retryable": false}));
+        return error;
+    }
     crate::error_code::method_not_found(bounded_decode_diagnostic(
         format_args!("Unknown method: {method}"),
         "Unknown method",
@@ -102,13 +108,18 @@ fn start_raw_request_admission(operation: &str) -> codex_protocol::timing::obser
 fn finish_raw_request_admission(
     observation: Option<codex_protocol::timing::observations::Span>,
     result: Result<(), &JSONRPCErrorError>,
-    unimplemented_method: Option<String>,
+    method: Option<String>,
 ) {
     if let Some(observation) = observation {
         let error_code = result.as_ref().err().map(|error| error.code);
         let mut facts = serde_json::json!({"error_code":error_code});
         if error_code == Some(codex_app_server_protocol_types::METHOD_NOT_FOUND_ERROR_CODE) {
-            facts["unimplemented_method"] = serde_json::json!(unimplemented_method);
+            facts["unimplemented_method"] = serde_json::json!(method);
+        } else if let Err(error) = &result
+            && let Some(method) = method.as_deref()
+            && let Some(field) = codex_app_server_protocol_types::refused_field(method, &error.message)
+        {
+            facts["refused_field"] = serde_json::json!(field);
         }
         observation.finish(
             if result.is_ok() { "dispatched_or_initialized" } else { "rejected" },
@@ -138,6 +149,7 @@ impl MessageProcessor {
             && matches!(
                 request_method,
                 "thread/list"
+                    | "thread/search"
                     | "thread/read"
                     | "thread/resume"
                     | "thread/turns/list"
@@ -229,7 +241,7 @@ impl MessageProcessor {
         }
         // Observed methods outside the allowlist are recorded as "other", which
         // cannot name an API this server lacks. Retain only a protocol identifier.
-        let unimplemented_method = mobile_observation_id.as_ref().and_then(|_| {
+        let observed_method = mobile_observation_id.as_ref().and_then(|_| {
             (request_method.len() <= 64
                 && request_method.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-')
@@ -261,7 +273,7 @@ impl MessageProcessor {
             match decoded {
                 Ok(decoded) => (Some(decoded), observation),
                 Err(error) => {
-                    finish_raw_request_admission(observation, Err(&error), unimplemented_method);
+                    finish_raw_request_admission(observation, Err(&error), observed_method);
                     let JSONRPCRequest { id, method, params, trace } = request;
                     drop((method, params, trace));
                     self.reject_raw_envelope(
@@ -329,7 +341,7 @@ impl MessageProcessor {
                 finish_raw_request_admission(
                     observation,
                     result.as_ref().copied(),
-                    unimplemented_method,
+                    observed_method,
                 );
                 if let Err(error) = result {
                     self.outgoing.queue_error(request_id.clone(), error).await;

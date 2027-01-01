@@ -4,6 +4,7 @@ use super::plugin_service_config;
 use super::remote_plugin_catalog_error_to_jsonrpc;
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
+use codex_core_plugins::marketplace::MarketplacePluginAuthPolicy;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
@@ -17,13 +18,16 @@ use crate::request_processors::AppSummary;
 use crate::request_processors::Arc;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexAuth;
+use crate::request_processors::Config;
 use crate::request_processors::CorePluginInstallError;
 use crate::request_processors::CorePluginUninstallError;
+use crate::request_processors::HashMap;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Path;
 use crate::request_processors::PluginInstallParams;
 use crate::request_processors::PluginInstallRequest;
 use crate::request_processors::PluginInstallResponse;
+use crate::request_processors::PluginReadRequest;
 use crate::request_processors::PluginUninstallParams;
 use crate::request_processors::PluginUninstallResponse;
 use crate::request_processors::RemotePluginCatalogError;
@@ -35,7 +39,7 @@ use crate::request_processors::workspace_codex_plugins_enabled;
 
 const PLUGINS_DISABLED: &str = "Codex plugins are disabled for this workspace";
 const PLUGIN_AUTH_CHANGED: &str = "authentication changed; retry the plugin request";
-pub(super) const INVALID_REMOTE_PLUGIN_ID: &str = "invalid remote plugin id";
+const INVALID_REMOTE_PLUGIN_ID: &str = "invalid remote plugin id";
 
 fn plugin_install_failed(err: &impl std::fmt::Display) -> String {
     format!("failed to install plugin: {err}")
@@ -43,6 +47,37 @@ fn plugin_install_failed(err: &impl std::fmt::Display) -> String {
 
 fn plugin_uninstall_failed(err: &impl std::fmt::Display) -> String {
     format!("failed to uninstall plugin: {err}")
+}
+
+async fn installed_app_summaries(
+    config: &Config,
+    plugin_apps: &[codex_plugin::AppConnectorId],
+    app_category_by_id: &HashMap<String, String>,
+) -> Vec<AppSummary> {
+    if plugin_apps.is_empty() {
+        return Vec::new();
+    }
+    let all_connectors = connectors::list_cached_connector_directory(config)
+        .await
+        .unwrap_or_default();
+    // This helper already supplies summaries (including install URLs)
+    // for authoritative IDs missing from the cached directory.
+    connectors::connectors_for_plugin_apps(all_connectors, plugin_apps)
+        .into_iter()
+        .map(|connector| {
+            let category = app_category_by_id
+                .get(&connector.id)
+                .cloned()
+                .or_else(|| connector.category());
+            AppSummary {
+                category,
+                id: connector.id,
+                name: connector.name,
+                description: connector.description,
+                install_url: connector.install_url,
+            }
+        })
+        .collect()
 }
 
 impl PluginRequestProcessor {
@@ -111,10 +146,9 @@ impl PluginRequestProcessor {
 
         let plugins_manager = self.thread_manager.plugins_manager();
         let marketplace_display = marketplace_path.display().to_string();
-        let plugin_name_for_log = plugin_name.clone();
         let request = PluginInstallRequest {
-            plugin_name,
-            marketplace_path,
+            plugin_name: plugin_name.clone(),
+            marketplace_path: marketplace_path.clone(),
         };
 
         let result = match plugins_manager
@@ -125,21 +159,48 @@ impl PluginRequestProcessor {
             Err(err) => {
                 warn!(target: "codex_app_server_handlers::request_processors::plugins",
                     marketplace = %marketplace_display,
-                    plugin_name = %plugin_name_for_log,
+                    plugin_name = %plugin_name,
                     "{}", plugin_install_failed(&err)
                 );
                 return Err(Self::plugin_install_error(err));
             }
         };
         self.on_effective_plugins_changed();
-        if let Err(err) = load_latest_config(&self.config_manager, config_cwd).await {
-            warn!(target: "codex_app_server_handlers::request_processors::plugins", "failed to reload config after plugin install, using current config: {err:?}");
-        }
+        let config = load_latest_config(&self.config_manager, config_cwd)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(target: "codex_app_server_handlers::request_processors::plugins", "failed to reload config after plugin install, using current config: {err:?}");
+                config
+            });
+        // Nothing tells whether an app is connected already. A plugin that wants its apps
+        // connected at installation therefore names all of them.
+        let apps_needing_auth = if result.auth_policy == MarketplacePluginAuthPolicy::OnInstall {
+            let request = PluginReadRequest { plugin_name, marketplace_path };
+            match plugins_manager
+                .read_plugin_for_config(&config.plugins_config_input(), &request)
+                .await
+            {
+                Ok(outcome) => {
+                    installed_app_summaries(
+                        &config,
+                        &outcome.plugin.apps,
+                        &outcome.plugin.app_category_by_id,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    warn!(target: "codex_app_server_handlers::request_processors::plugins", "failed to read the apps of an installed plugin: {err}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
 
         observation.finish("installed", serde_json::Value::Null);
         Ok(PluginInstallResponse {
             auth_policy: result.auth_policy.into(),
-            apps_needing_auth: Vec::new(),
+            apps_needing_auth,
         })
     }
 
@@ -149,7 +210,16 @@ impl PluginRequestProcessor {
     ) -> Result<Option<CodexAuth>, JSONRPCErrorError> {
         // Refresh as usual, then obtain credentials only for the identity that
         // admitted the mutation. The config load and refresh can both yield.
-        if self.auth_manager.auth().await.is_some() {
+        let signed_in = self.auth_manager.auth().await.is_some();
+        // A later epoch of the same identity only learned its account id.
+        let auth_epoch = self
+            .auth_manager
+            .with_policy_identity(|identity| {
+                identity.includes(auth_epoch).then_some(identity.current_epoch)
+            })
+            .map_err(|error| internal_error(error.to_string()))?
+            .ok_or_else(|| invalid_request(PLUGIN_AUTH_CHANGED))?;
+        if signed_in {
             self.auth_manager
                 .with_usable_auth(auth_epoch, |auth, _, _| auth.clone())
                 .map(Some)
@@ -294,7 +364,7 @@ impl PluginRequestProcessor {
         })?;
 
         self.auth_manager.with_policy_identity(|identity| {
-            if identity.current_epoch != auth_epoch { return; }
+            if !identity.includes(auth_epoch) { return; }
             self.thread_manager.plugins_manager().maybe_start_remote_installed_plugins_cache_refresh_after_mutation(
                 &config.plugins_config_input(),
                 auth.clone(),
@@ -328,27 +398,7 @@ impl PluginRequestProcessor {
                     .as_ref()
                     .map(plugin_app_category_by_id_from_value)
                     .unwrap_or_default();
-                let all_connectors = connectors::list_cached_connector_directory(&config)
-                    .await
-                    .unwrap_or_default();
-                // This helper already supplies summaries (including install URLs)
-                // for authoritative IDs missing from the cached directory.
-                connectors::connectors_for_plugin_apps(all_connectors, &plugin_apps)
-                    .into_iter()
-                    .map(|connector| {
-                        let category = app_category_by_id
-                            .get(&connector.id)
-                            .cloned()
-                            .or_else(|| connector.category());
-                        AppSummary {
-                            category,
-                            id: connector.id,
-                            name: connector.name,
-                            description: connector.description,
-                            install_url: connector.install_url,
-                        }
-                    })
-                    .collect()
+                installed_app_summaries(&config, &plugin_apps, &app_category_by_id).await
             }
         } else {
             Vec::new()
@@ -499,7 +549,7 @@ impl PluginRequestProcessor {
             let callback = self.effective_plugins_changed_callback();
             let cache_changed = tokio::task::spawn_blocking(move || {
                 auth_manager.with_policy_identity(|identity| {
-                    if identity.current_epoch != auth_epoch {
+                    if !identity.includes(auth_epoch) {
                         return false;
                     }
                     let cache_changed = plugins_manager.clear_remote_installed_plugins_cache();

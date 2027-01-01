@@ -204,11 +204,8 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_search(
         &self,
         params: ThreadSearchParams,
+        diagnostic_operation: Option<&str>,
     ) -> Result<ThreadSearchResponse, JSONRPCErrorError> {
-        // Content-free, opt-in observation of the actual public search owner.
-        // The disabled path does not read the clock or format query/thread data.
-        let observed_at = tracing::enabled!(target: "codex_storage_search", tracing::Level::TRACE)
-            .then(std::time::Instant::now);
         let ThreadSearchParams {
             cursor,
             limit,
@@ -236,12 +233,12 @@ impl ThreadRequestProcessor {
         let mut remaining = requested_page_size;
         let mut search_results = Vec::with_capacity(requested_page_size);
         let mut next_cursor = None;
-        let mut store_search_calls = 0_u64;
 
         // A selective post-filter can discard every row in a storage page.
         // Return its exact continuation instead of walking the entire catalog.
         for _ in 0..MAX_STORAGE_PAGES_PER_LIST_RPC {
-            store_search_calls += 1;
+            // One observation for each store call, without the query.
+            let observation = request_phase_observation(diagnostic_operation, "thread_search_store_page");
             let page = self
                 .thread_store
                 .search_threads(StoreSearchThreadsParams {
@@ -261,14 +258,9 @@ impl ThreadRequestProcessor {
                         page.next_cursor.as_deref(),
                     )?;
                     Ok(page)
-                })
-                .inspect_err(|_| {
-                    if let Some(started) = observed_at {
-                        tracing::trace!(target: "codex_storage_search", stage = "thread_search",
-                            success = false, store_search_calls, returned_rows = 0_u64,
-                            elapsed_us = started.elapsed().as_micros() as u64);
-                    }
-                })?;
+                });
+            finish_phase(observation, PhaseOutcome::Completed.for_result(&page));
+            let page = page?;
 
             for result in page.items {
                 if source_kind_matches(&result.thread.source, source_kind_filter.as_deref()) {
@@ -311,11 +303,7 @@ impl ThreadRequestProcessor {
             .map(|(thread, snippet)| ThreadSearchResult { thread, snippet })
             .collect();
 
-        if let Some(started) = observed_at {
-            tracing::trace!(target: "codex_storage_search", stage = "thread_search",
-                success = true, store_search_calls, returned_rows = data.len() as u64,
-                elapsed_us = started.elapsed().as_micros() as u64);
-        }
+
         Ok(ThreadSearchResponse {
             data,
             next_cursor,

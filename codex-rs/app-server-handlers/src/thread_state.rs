@@ -102,6 +102,7 @@ pub(crate) struct ThreadState {
     turn_origin_tracker: TurnOriginTracker,
     listener_thread: Option<Weak<CodexThread>>,
     applied_config: Option<applied_config::AppliedConfig>,
+    pub(crate) seen_config_files: Option<crate::external_config_edits::SeenConfigFiles>,
 }
 
 impl ThreadState {

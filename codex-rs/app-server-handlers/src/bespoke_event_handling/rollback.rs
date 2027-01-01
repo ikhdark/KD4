@@ -1,9 +1,14 @@
 //! Owns the reply to a pending thread rollback.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use codex_app_server_protocol_types::JSONRPCErrorError;
+use codex_app_server_protocol_types::SortDirection;
 use codex_app_server_protocol_types::ThreadRollbackResponse;
 use codex_app_server_protocol_types::ThreadStatus;
+use codex_app_server_protocol_types::Turn;
+use codex_app_server_protocol_types::TurnItemsView;
 use codex_core::CodexThread;
 use codex_core::ThreadConfigSnapshot;
 use codex_protocol::ThreadId;
@@ -34,25 +39,43 @@ pub(in crate::bespoke_event_handling) async fn handle_thread_rollback_failed(
     }
 }
 
+/// The client replaces its turns with the ones of the answer, so an empty list is no substitute.
+fn rollback_view_unavailable(error: &impl std::fmt::Display) -> JSONRPCErrorError {
+    let mut error = internal_error(format!(
+        "rollback completed, but its history view is unavailable; do not repeat the rollback: {error}"
+    ));
+    error.data = Some(serde_json::json!({
+        "reason": "rollbackCommitted",
+        "rollbackCommitted": true,
+        "retryable": false,
+    }));
+    error
+}
+
+/// `live_turns` are the retained turns as the listener knows them, for a stored history that
+/// cannot be shown.
 fn thread_rollback_response_from_stored_thread(
     stored_thread: codex_thread_store::StoredThread,
     session_id: String,
     config_snapshot: &ThreadConfigSnapshot,
     loaded_status: ThreadStatus,
     live_turn_id: Option<&str>,
+    live_turns: impl FnOnce() -> Option<Vec<Turn>>,
 ) -> std::result::Result<ThreadRollbackResponse, String> {
     let thread_id = stored_thread.thread_id;
     let (mut thread, history) =
         thread_from_stored_thread(stored_thread, config_snapshot.cwd());
     crate::request_processors::apply_live_subagent_model(&mut thread, config_snapshot);
     thread.session_id = session_id;
-    let Some(history) = history else {
-        return Err(format!(
-            "thread {thread_id} did not include persisted history after rollback"
-        ));
+    let projected = match history {
+        Some(history) => populate_thread_turns_from_history(&mut thread, &history.items)
+            .map_err(|error| error.to_string()),
+        None => Err(format!("thread {thread_id} did not include persisted history")),
     };
-    populate_thread_turns_from_history(&mut thread, &history.items)
-        .map_err(|error| format!("rollback completed, but its history view is unavailable; do not repeat the rollback: {error}"))?;
+    if let Err(error) = projected {
+        tracing::warn!(%thread_id, error, "answering a rollback with the listener's turns");
+        thread.turns = live_turns().ok_or(error)?;
+    }
     normalize_thread_turns_status(&mut thread.turns, live_turn_id);
     thread.status = loaded_status;
     Ok(ThreadRollbackResponse { thread })
@@ -81,26 +104,31 @@ pub(in crate::bespoke_event_handling) async fn answer_rollback(
             .await;
         let thread_list_state_guard = thread_list_state_permit.acquire().await;
         let config_snapshot = conversation.config_snapshot().await;
-        let stored_thread = match conversation
-            .read_thread(
-                /*include_archived*/ true, /*include_history*/ true,
-            )
-            .await
-        {
-            Ok(stored_thread) => stored_thread,
-            Err(err) => {
-                drop(thread_list_state_guard);
-                drop(delivery_key);
-                outgoing
-                    .send_error(
-                        request_id.clone(),
-                        internal_error(format!(
-                            "failed to read thread {conversation_id} after rollback: {err}"
-                        )),
-                    )
-                    .await;
-                return;
+        // The rollback is committed, so a failed read is worth another attempt.
+        let mut pauses = [50, 200].map(Duration::from_millis).into_iter();
+        let stored_thread = loop {
+            let read = conversation
+                .read_thread(
+                    /*include_archived*/ true, /*include_history*/ true,
+                )
+                .await;
+            match (read, pauses.next()) {
+                (Ok(stored_thread), _) => break stored_thread,
+                (Err(_), Some(pause)) => tokio::time::sleep(pause).await,
+                (Err(err), None) => {
+                    drop(thread_list_state_guard);
+                    drop(delivery_key);
+                    outgoing
+                        .send_error(request_id.clone(), rollback_view_unavailable(&err))
+                        .await;
+                    return;
+                }
             }
+        };
+        let live_turns = || {
+            let state = thread_state.try_lock().ok()?;
+            let page = state.resume_turns_snapshot(usize::MAX, SortDirection::Asc, TurnItemsView::Full)?;
+            Some(page.turns)
         };
         let loaded_status = thread_watch_manager
             .loaded_status_for_thread(&conversation_id.to_string())
@@ -122,11 +150,12 @@ pub(in crate::bespoke_event_handling) async fn answer_rollback(
             &config_snapshot,
             loaded_status,
             live_turn_id.as_deref(),
+            live_turns,
         ) {
             Ok(response) => response,
             Err(err) => {
                 outgoing
-                    .send_error(request_id.clone(), internal_error(err))
+                    .send_error(request_id.clone(), rollback_view_unavailable(&err))
                     .await;
                 return;
             }

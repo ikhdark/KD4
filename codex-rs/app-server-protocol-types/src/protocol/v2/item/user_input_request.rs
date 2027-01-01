@@ -44,12 +44,9 @@ pub struct ToolRequestUserInputParams {
     /// in the response's `answers` map.
     #[serde(deserialize_with = "deserialize_user_input_questions")]
     pub questions: Vec<ToolRequestUserInputQuestion>,
-    /// Keep the prompt open without auto-resolution until the user responds or cancels.
+    /// Keep the prompt open until the user responds or cancels.
     #[serde(default)]
     pub is_blocking: bool,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub auto_resolution_ms: Option<u64>,
 }
 
 fn deserialize_user_input_questions<'de, D>(

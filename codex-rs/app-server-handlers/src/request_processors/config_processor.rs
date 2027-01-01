@@ -21,16 +21,16 @@ use codex_plugin::PluginId;
 use futures::StreamExt;
 use serde_json::json;
 
-/// Features that loaded threads take over from a changed configuration at once.
-const LIVE_FEATURES: &[&str] = &["auth_elicitation"];
+/// Features that a loaded thread takes over when their config value changes.
+const RUNTIME_REFRESHABLE_FEATURES: &[&str] = &["auth_elicitation"];
 
-fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
+pub(crate) fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
     let paths = key_paths
         .into_iter()
         .filter_map(|key_path| crate::config_manager_service::parse_key_path(key_path).ok())
         .collect::<Vec<_>>();
     let refresh_all = paths.iter().any(|path| path.as_slice() == ["features"]);
-    LIVE_FEATURES
+    RUNTIME_REFRESHABLE_FEATURES
         .iter()
         .filter(|feature_key| {
             refresh_all
@@ -65,26 +65,7 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
-        let (mut response, features) =
-            self.config_manager.read(params).await.map_err(map_error)?;
-        for feature_key in LIVE_FEATURES {
-            let Some(feature) = feature_for_key(feature_key) else {
-                continue;
-            };
-            let features_value = response
-                .config
-                .additional
-                .entry("features".to_string())
-                .or_insert_with(|| json!({}));
-            if !features_value.is_object() {
-                *features_value = json!({});
-            }
-            if let Some(features_object) = features_value.as_object_mut() {
-                features_object
-                    .insert((*feature_key).to_string(), json!(features.enabled(feature)));
-            }
-        }
-        Ok(response)
+        self.config_manager.read(params).await.map_err(map_error)
     }
 
     pub(crate) async fn config_requirements_read(
@@ -140,7 +121,7 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
-        self.reload_user_config(&refreshed_features).await?;
+        self.reload_user_config(&refreshed_features).await;
         Ok(response)
     }
 
@@ -164,7 +145,7 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
-        self.reload_user_config(&refreshed_features).await?;
+        self.reload_user_config(&refreshed_features).await;
         Ok(response)
     }
 
@@ -172,7 +153,7 @@ impl ConfigRequestProcessor {
         clippy::await_holding_invalid_type,
         reason = "The runtime-refresh owner spans per-thread config capture and publication"
     )]
-    async fn reload_user_config(&self, refreshed_features: &[Feature]) -> Result<(), JSONRPCErrorError> {
+    async fn reload_user_config(&self, refreshed_features: &[Feature]) {
         let _refresh_guard = self.config_manager.lock_runtime_refresh().await;
         let thread_ids = self.thread_manager.list_thread_ids().await;
         // refresh_policy_consumers already invalidated the shared discovery state.
@@ -193,7 +174,7 @@ impl ConfigRequestProcessor {
                         tracing::warn!(
                             "failed to rebuild thread config for runtime refresh: {err}"
                         );
-                        return Some((thread_id.to_string(), err.to_string()));
+                        return Some(thread_id);
                     }
                 };
                 thread
@@ -202,23 +183,20 @@ impl ConfigRequestProcessor {
                         refreshed_features,
                     )
                     .await
+                    .inspect_err(|err| {
+                        tracing::warn!(%thread_id, "failed to refresh a thread after a saved setting: {err}");
+                    })
                     .err()
-                    .map(|err| (thread_id.to_string(), err.to_string()))
+                    .map(|_| thread_id)
             })
             .buffer_unordered(5)
             .filter_map(|failure| async move { failure })
             .collect::<Vec<_>>()
             .await;
+        // The setting is saved. A thread left behind sees the newer file before its next turn.
         if !failures.is_empty() {
-            let mut error = internal_error("configuration committed, but some loaded threads could not be refreshed; retry the refresh");
-            error.data = Some(json!({
-                "reason": "runtimeRefreshIncomplete",
-                "configurationCommitted": true,
-                "failedThreads": failures.into_iter().map(|(thread_id, message)| json!({"threadId": thread_id, "message": message})).collect::<Vec<_>>(),
-            }));
-            return Err(error);
+            tracing::warn!(threads = ?failures, "some loaded threads take over the saved setting at their next turn");
         }
-        Ok(())
     }
 
     async fn emit_plugin_toggle_events(

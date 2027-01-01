@@ -12,13 +12,10 @@ use super::ThreadManager;
 use super::connectors;
 use super::internal_error;
 use super::invalid_params;
-use super::load_catalog_config;
 use super::load_latest_config;
 use super::workspace_codex_plugins_enabled;
 use super::workspace_settings;
 use crate::app_info::connector_metadata_to_api;
-use codex_app_server_protocol_types::AppsInstalledParams;
-use codex_app_server_protocol_types::AppsInstalledResponse;
 use codex_connectors::ConnectorSnapshot;
 
 pub(crate) struct AppsRequestProcessor {
@@ -41,35 +38,6 @@ impl AppsRequestProcessor {
             config_manager,
             workspace_settings_cache,
         }
-    }
-
-    pub(crate) async fn apps_installed(
-        &self,
-        params: AppsInstalledParams,
-    ) -> Result<AppsInstalledResponse, JSONRPCErrorError> {
-        let (config, _) = load_catalog_config(
-            &self.config_manager,
-            &self.thread_manager,
-            params.thread_id.as_deref(),
-        )
-        .await?;
-        let auth = self.auth_manager.auth().await;
-        if auth.is_none()
-            || !workspace_codex_plugins_enabled(
-                &self.thread_manager, &config,
-                auth.as_ref(),
-                &self.workspace_settings_cache,
-            )
-            .await
-        {
-            return Ok(AppsInstalledResponse { apps: Vec::new() });
-        }
-
-        // Hosted HTTP MCP was the only trusted producer. The generic subprocess
-        // MCP catalog and the app directory cannot attest connector installation.
-        Err(internal_error(
-            "cannot read installed app snapshot: no supported connector runtime publishes it",
-        ))
     }
 
     pub(crate) async fn apps_read(

@@ -1,10 +1,7 @@
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
-use super::pages::build_thread_resume_initial_turns_page;
 use super::pages::build_thread_resume_initial_turns_page_from_history;
-use super::preview_from_rollout_items;
 use super::projection::apply_live_subagent_model;
-use super::projection::build_thread_from_snapshot;
 use super::projection::thread_from_stored_thread;
 use super::read::thread_not_read;
 use super::thread_invalid_request;
@@ -17,17 +14,14 @@ use crate::request_processors::InitialHistory;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Path;
 use crate::request_processors::PathBuf;
-use crate::request_processors::ResponseItem;
 use crate::request_processors::Result;
 use crate::request_processors::ResumedHistory;
-use crate::request_processors::RolloutItem;
 use crate::request_processors::StoreReadThreadParams;
 use crate::request_processors::StoredThread;
 use crate::request_processors::Thread;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadResumeInitialTurnsPageParams;
 use crate::request_processors::ThreadStoreError;
-use crate::request_processors::Turn;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
@@ -35,88 +29,31 @@ use crate::request_processors::thread_lifecycle::history_task_failed;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 use codex_core::missing_persisted_history;
 
-pub(super) enum ResumeResponseHistory {
-    Resumed(InitialHistory),
-    Forked {
-        preview: String,
-        turns: Option<Vec<Turn>>,
-        token_usage_snapshot: Option<Box<TokenUsageReplaySnapshot>>,
-    },
-}
 
 pub(super) fn prepare_resume_response_history(
     thread_history: InitialHistory,
     include_turns: bool,
     initial_turns_page: Option<&ThreadResumeInitialTurnsPageParams>,
 ) -> Result<
-    (
-        InitialHistory,
-        ResumeResponseHistory,
-        Option<codex_app_server_protocol_types::TurnsPage>,
-    ),
+    (InitialHistory, Option<codex_app_server_protocol_types::TurnsPage>),
     JSONRPCErrorError,
 > {
     if include_turns || initial_turns_page.is_some() {
         codex_rollout::ensure_rollout_source_integrity(thread_history.get_rollout_items())
             .map_err(|error| internal_error(error.to_string()))?;
     }
-    match thread_history {
-        InitialHistory::Forked(items) => {
-            let preview = preview_from_rollout_items(&items);
-            let (turns, token_usage_snapshot) = if include_turns {
-                let (turns, token_usage_replay) =
-                    crate::request_processors::token_usage_replay::build_turns_with_token_usage_replay(&items);
-                let token_usage_snapshot = token_usage_replay.into_snapshot(&turns);
-                (Some(turns), token_usage_snapshot)
-            } else {
-                (None, None)
-            };
-            let prepared_initial_turns_page = match initial_turns_page {
-                Some(params) => Some(if let Some(turns) = turns.as_deref() {
-                    build_thread_resume_initial_turns_page(turns, params)?
-                } else {
-                    build_thread_resume_initial_turns_page_from_history(&items, params)?
-                }),
-                None => None,
-            };
-            Ok((
-                InitialHistory::Forked(items),
-                ResumeResponseHistory::Forked {
-                    preview,
-                    turns,
-                    token_usage_snapshot: token_usage_snapshot.map(Box::new),
-                },
-                prepared_initial_turns_page,
-            ))
-        }
-        resumed @ InitialHistory::Resumed(_) => {
-            // The cold resume already owns an integrity-checked snapshot. Building
-            // its opening page through the store would reread the entire rollout
-            // and seed an index that runtime attachment immediately replaces.
-            // Keep the page on the same snapshot as the resumed runtime; the
-            // caller still revalidates persisted metadata before attachment.
-            let prepared_initial_turns_page = initial_turns_page
-                .filter(|_| !include_turns)
-                .map(|params| {
-                    build_thread_resume_initial_turns_page_from_history(resumed.get_rollout_items(), params)
-                })
-                .transpose()?;
-            let response_history = resumed.clone();
-            Ok((
-                resumed,
-                ResumeResponseHistory::Resumed(response_history),
-                prepared_initial_turns_page,
-            ))
-        }
-        history @ (InitialHistory::New | InitialHistory::Cleared) => {
-            let response_history = history.clone();
-            Ok((
-                history,
-                ResumeResponseHistory::Resumed(response_history),
-                None,
-            ))
-        }
-    }
+    // The cold resume already owns an integrity-checked snapshot. Building
+    // its opening page through the store would reread the entire rollout
+    // and seed an index that runtime attachment immediately replaces.
+    // Keep the page on the same snapshot as the resumed runtime; the
+    // caller still revalidates persisted metadata before attachment.
+    let prepared_initial_turns_page = initial_turns_page
+        .filter(|_| !include_turns)
+        .map(|params| {
+            build_thread_resume_initial_turns_page_from_history(thread_history.get_rollout_items(), params)
+        })
+        .transpose()?;
+    Ok((thread_history, prepared_initial_turns_page))
 }
 
 impl ThreadRequestProcessor {
@@ -154,19 +91,6 @@ impl ThreadRequestProcessor {
         resolution
             .await
             .map_err(|error| internal_error(format!("thread path preparation failed: {error}")))?
-    }
-
-    #[tracing::instrument(target = "codex_app_server_handlers::request_processors::thread_processor", level = "trace", skip_all)]
-    pub(super) async fn resume_thread_from_history(
-        &self,
-        history: Vec<ResponseItem>,
-    ) -> Result<InitialHistory, JSONRPCErrorError> {
-        if history.is_empty() {
-            return Err(invalid_request("history must not be empty"));
-        }
-        Ok(InitialHistory::Forked(
-            history.into_iter().map(RolloutItem::ResponseItem).collect(),
-        ))
     }
 
     #[tracing::instrument(target = "codex_app_server_handlers::request_processors::thread_processor", level = "trace", skip_all)]
@@ -305,28 +229,6 @@ impl ThreadRequestProcessor {
         }))
     }
 
-    pub(super) fn stored_thread_to_api_thread_with_token_usage(
-        &self,
-        stored_thread: StoredThread,
-        include_turns: bool,
-    ) -> (Thread, Option<TokenUsageReplaySnapshot>) {
-        let (mut thread, history) =
-            thread_from_stored_thread(stored_thread, &self.config.cwd);
-        let token_usage_snapshot = include_turns
-            .then(|| {
-                let items = history
-                    .as_ref()
-                    .map(|history| history.items.as_slice())
-                    .unwrap_or_default();
-                crate::request_processors::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
-                    &mut thread,
-                    items,
-                )
-            })
-            .flatten();
-        (thread, token_usage_snapshot)
-    }
-
     pub(super) async fn read_stored_thread_for_new_fork(
         &self,
         thread_id: ThreadId,
@@ -342,136 +244,62 @@ impl ThreadRequestProcessor {
             .map_err(thread_store_resume_read_error)
     }
 
-    pub(super) async fn load_thread_from_resume_source_or_send_internal(
+    pub(super) async fn load_thread_from_resume_source(
         &self,
         thread_id: ThreadId,
         thread: &CodexThread,
-        response_history: &mut ResumeResponseHistory,
+        response_history: &InitialHistory,
         rollout_path: Option<&Path>,
-        resume_source_thread: Option<StoredThread>,
+        resume_source_thread: StoredThread,
         include_turns: bool,
     ) -> std::result::Result<(Thread, Option<TokenUsageReplaySnapshot>), String> {
         let config_snapshot = thread.config_snapshot().await;
         let session_id = thread.session_configured().session_id.to_string();
-        let thread = match response_history {
-            ResumeResponseHistory::Resumed(InitialHistory::Resumed(resumed)) => {
-                if let Some(stored_thread) = resume_source_thread {
-                    let source_updated_at = stored_thread.updated_at;
-                    let source_recency_at = stored_thread.recency_at;
-                    let mut stored_thread =
-                        if let Some(rollout_path) = stored_thread.rollout_path.clone() {
-                            self.thread_store
-                                .read_thread_by_rollout_path(
-                                    rollout_path,
-                                    /*include_archived*/ true,
-                                    /*include_history*/ false,
-                                )
-                                .await
-                                .unwrap_or(StoredThread {
-                                    history: None,
-                                    ..stored_thread
-                                })
-                        } else {
-                            self.thread_store
-                                .read_thread(StoreReadThreadParams {
-                                    thread_id: stored_thread.thread_id,
-                                    include_archived: true,
-                                    include_history: false,
-                                })
-                                .await
-                                .unwrap_or(StoredThread {
-                                    history: None,
-                                    ..stored_thread
-                                })
-                        };
-                    // Starting the resumed runtime can refresh the store before the response is
-                    // assembled. Resume itself must not count as user activity, so preserve the
-                    // timestamps observed by the initial read.
-                    stored_thread.updated_at = source_updated_at;
-                    stored_thread.recency_at = source_recency_at;
-                    Ok(thread_from_stored_thread(
-                        stored_thread,
-                        &self.config.cwd,
-                    )
-                    .0)
-                } else {
-                    match self
-                        .thread_store
-                        .read_thread(StoreReadThreadParams {
-                            thread_id: resumed.conversation_id,
-                            include_archived: true,
-                            include_history: false,
-                        })
-                        .await
-                    {
-                        Ok(stored_thread) => Ok(thread_from_stored_thread(
-                            stored_thread,
-                            &self.config.cwd,
-                        )
-                        .0),
-                        Err(read_err) => {
-                            Err(format!("failed to read thread from store: {read_err}"))
-                        }
-                    }
-                }
-            }
-            ResumeResponseHistory::Forked { preview, .. } => {
-                let mut thread = build_thread_from_snapshot(
-                    thread_id,
-                    session_id.clone(),
-                    &config_snapshot,
-                    rollout_path.map(Into::into),
-                    thread,
-                );
-                thread.preview = preview.clone();
-                Ok(thread)
-            }
-            ResumeResponseHistory::Resumed(
-                InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_),
-            ) => Err(format!(
-                "failed to build resume response for thread {thread_id}: initial history missing"
-            )),
+        let current = if let Some(rollout_path) = resume_source_thread.rollout_path.clone() {
+            self.thread_store
+                .read_thread_by_rollout_path(
+                    rollout_path,
+                    /*include_archived*/ true,
+                    /*include_history*/ false,
+                )
+                .await
+        } else {
+            self.thread_store
+                .read_thread(StoreReadThreadParams {
+                    thread_id: resume_source_thread.thread_id,
+                    include_archived: true,
+                    include_history: false,
+                })
+                .await
         };
-        let mut thread = thread?;
+        // Starting the resumed runtime can refresh the store before the response is
+        // assembled. Resume itself must not count as user activity, so preserve the
+        // timestamps observed by the initial read.
+        let stored_thread = StoredThread {
+            updated_at: resume_source_thread.updated_at,
+            recency_at: resume_source_thread.recency_at,
+            ..current.unwrap_or(StoredThread { history: None, ..resume_source_thread })
+        };
+        let (mut thread, _) = thread_from_stored_thread(stored_thread, &self.config.cwd);
         thread.id = thread_id.to_string();
         thread.session_id = session_id;
         thread.path = rollout_path.map(Path::to_path_buf);
         apply_live_subagent_model(&mut thread, &config_snapshot);
-        let token_usage_snapshot = match (include_turns, &mut *response_history) {
-            (true, ResumeResponseHistory::Resumed(history)) => {
-                // Resumed history shares its rollout Vec through Arc. Preserve
-                // token replay semantics without reducing it on an async worker.
-                let history = history.clone();
-                let (prepared_thread, snapshot) = tokio::task::spawn_blocking(move || {
-                    let mut thread = thread;
-                    let snapshot = crate::request_processors::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
-                        &mut thread,
-                        history.get_rollout_items(),
-                    );
-                    (thread, snapshot)
-                })
-                .await
-                .map_err(|error| history_task_failed(&error))?;
-                thread = prepared_thread;
-                snapshot
-            }
-            (
-                true,
-                ResumeResponseHistory::Forked {
-                    turns,
-                    token_usage_snapshot,
-                    ..
-                },
-            ) => {
-                thread.turns = turns.take().unwrap_or_default();
-                token_usage_snapshot.take().map(|snapshot| *snapshot)
-            }
-            (false, _) => None,
-        };
-        if matches!(response_history, ResumeResponseHistory::Forked { .. }) {
-            self.attach_thread_name(thread_id, &mut thread).await;
+        if !include_turns {
+            return Ok((thread, None));
         }
-        Ok((thread, token_usage_snapshot))
+        // Resumed history shares its rollout Vec through Arc. Preserve
+        // token replay semantics without reducing it on an async worker.
+        let history = response_history.clone();
+        tokio::task::spawn_blocking(move || {
+            let snapshot = crate::request_processors::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
+                &mut thread,
+                history.get_rollout_items(),
+            );
+            (thread, snapshot)
+        })
+        .await
+        .map_err(|error| history_task_failed(&error))
     }
 }
 

@@ -21,7 +21,6 @@ codex-config = { workspace = true }
 codex-core = { workspace = true }
 codex-core-plugins = { workspace = true }
 codex-exec-server = { workspace = true }
-codex-features = { workspace = true }
 codex-file-system = { workspace = true }
 codex-login = { workspace = true }
 codex-protocol = { workspace = true }

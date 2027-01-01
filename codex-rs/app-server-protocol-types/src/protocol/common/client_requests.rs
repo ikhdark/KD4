@@ -1,7 +1,5 @@
 //! The client method registry (client_request_definitions!) with its decode error.
 
-use super::FuzzyFileSearchParams;
-use super::FuzzyFileSearchResponse;
 use super::FuzzyFileSearchSessionStartParams;
 use super::FuzzyFileSearchSessionStartResponse;
 use super::FuzzyFileSearchSessionStopParams;
@@ -29,6 +27,7 @@ pub use desktop_compat::UnsupportedField;
 pub use desktop_compat::params_types_with_unsupported_fields;
 #[doc(hidden)]
 pub use desktop_compat::unsupported_fields;
+pub use desktop_compat::refused_field;
 use desktop_compat::normalize_desktop_params;
 
 mod desktop_compat;
@@ -67,7 +66,7 @@ client_request_definitions! {
     ThreadResume => "thread/resume" {
         params: v2::ThreadResumeParams,
         inspect_params: true,
-        serialization: resume_source(params.thread_id, params.path, params.history),
+        serialization: rollout_source(params.thread_id, params.path),
         response: v2::ThreadResumeResponse,
     },
     ThreadFork => "thread/fork" {
@@ -297,35 +296,10 @@ client_request_definitions! {
         serialization: None,
         response: v2::PluginReadResponse,
     },
-    PluginShareSave => "plugin/share/save" {
-        params: v2::PluginShareSaveParams,
-        serialization: global("config"),
-        response: v2::PluginShareSaveResponse,
-    },
-    PluginShareUpdateTargets => "plugin/share/updateTargets" {
-        params: v2::PluginShareUpdateTargetsParams,
-        serialization: global("config"),
-        response: v2::PluginShareUpdateTargetsResponse,
-    },
-    PluginShareList => "plugin/share/list" {
-        params: v2::PluginShareListParams,
-        serialization: global_shared_read("config"),
-        response: v2::PluginShareListResponse,
-    },
-    PluginShareDelete => "plugin/share/delete" {
-        params: v2::PluginShareDeleteParams,
-        serialization: global("config"),
-        response: v2::PluginShareDeleteResponse,
-    },
     AppsRead => "app/read" {
         params: v2::AppsReadParams,
         serialization: None,
         response: v2::AppsReadResponse,
-    },
-    AppsInstalled => "app/installed" {
-        params: v2::AppsInstalledParams,
-        serialization: None,
-        response: v2::AppsInstalledResponse,
     },
     // File system requests are intentionally concurrent. Desktop already treats local
     // file system operations as concurrent, and app-server remote fs mirrors that model.
@@ -436,11 +410,6 @@ client_request_definitions! {
         params: v2::PermissionProfileListParams,
         serialization: global_shared_read("config"),
         response: v2::PermissionProfileListResponse,
-    },
-    ExperimentalFeatureEnablementSet => "experimentalFeature/enablement/set" {
-        params: v2::ExperimentalFeatureEnablementSetParams,
-        serialization: global("config"),
-        response: v2::ExperimentalFeatureEnablementSetResponse,
     },
     #[experimental("remoteControl/enable")]
     RemoteControlEnable => "remoteControl/enable" {
@@ -624,13 +593,6 @@ client_request_definitions! {
         params: v1::GetAuthStatusParams,
         serialization: global_shared_read_unless("account-auth", params.refresh_token),
         response: v1::GetAuthStatusResponse,
-    },
-    // Fuzzy search cancellation is intentionally concurrent: clients reuse a
-    // cancellation token so a newer request can cancel an older in-flight search.
-    FuzzyFileSearch => "fuzzyFileSearch" {
-        params: FuzzyFileSearchParams,
-        serialization: None,
-        response: FuzzyFileSearchResponse,
     },
     FuzzyFileSearchSessionStart => "fuzzyFileSearch/sessionStart" {
         params: FuzzyFileSearchSessionStartParams,

@@ -1,7 +1,9 @@
 //! Owns what a rollout filename says about its thread.
 
 use std::ffi::OsStr;
+use std::path::Path;
 
+use codex_protocol::ThreadId;
 use time::OffsetDateTime;
 use time::PrimitiveDateTime;
 use time::format_description::FormatItem;
@@ -30,6 +32,14 @@ pub(crate) fn parse_timestamp_uuid_from_filename(name: &str) -> Option<(OffsetDa
 
 pub(super) fn rollout_filename_uuid(name: &str) -> Option<Uuid> {
     parse_timestamp_uuid_from_filename(name).map(|(_, id)| id)
+}
+
+/// Whether the filename names this thread. Only the session header proves it.
+pub fn rollout_path_names_thread(path: &Path, thread_id: ThreadId) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(rollout_filename_uuid)
+        .is_some_and(|id| ThreadId::try_from(id.to_string()).is_ok_and(|id| id == thread_id))
 }
 
 /// Extract the `YYYY/MM/DD` directory components from a rollout filename.
