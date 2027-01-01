@@ -2,35 +2,35 @@
 
 use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use http::StatusCode;
 
+use crate::session::session::Session;
 use crate::turn_timing::retries::RetryStreamFailure;
 use crate::turn_timing::retries::RetryStreamFailureClass;
 use crate::turn_timing::retries::RetryTrigger;
 
-/// Decides whether a failed stream should wait for the network instead of
-/// spending the bounded provider retry budget.
+/// Whether a request that was never accepted waits out an outage, a busy provider or the
+/// usage limit: in a session whose user can stop the turn, and in the agents below it.
+/// Other sessions must fail fast for their callers.
 ///
 /// Covers compaction as well as sampling: compaction shares the sampling
 /// transport, so an outage that outlasts its smaller budget would fail the turn
 /// even though the next sampling request would wait for the network anyway.
-/// Restricted to user-facing sessions: internal sessions must fail fast for
-/// their callers.
 ///
 /// Post-dispatch silence is not evidence of an offline connection; it never
 /// enters this recovery policy.
-pub(super) fn should_wait_for_connection_recovery(
-    err: &CodexErr,
-    session_source: &SessionSource,
-) -> bool {
-    matches!(err, CodexErr::ConnectionFailed(_)) && network_recovery_eligible(session_source)
-}
-
-pub(super) fn network_recovery_eligible(session_source: &SessionSource) -> bool {
-    matches!(
-        session_source,
-        SessionSource::Cli | SessionSource::VSCode | SessionSource::Mcp
-    )
+pub(super) async fn waits_out_outages(sess: &Session, session_source: &SessionSource) -> bool {
+    let interactive = |source: &SessionSource| {
+        matches!(source, SessionSource::Cli | SessionSource::VSCode | SessionSource::Mcp)
+    };
+    if !matches!(session_source, SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })) {
+        return interactive(session_source);
+    }
+    match sess.services.agent_control.root_session_for_permissions(sess.thread_id).await {
+        Some(root) => interactive(&root.state.lock().await.session_configuration.session_source),
+        None => false,
+    }
 }
 
 /// Keep the original diagnostic while preventing any caller from replaying a

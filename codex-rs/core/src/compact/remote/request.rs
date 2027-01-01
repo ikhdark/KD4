@@ -18,10 +18,13 @@ use crate::ResponseStream;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
 use crate::responses_metadata::CodexResponsesMetadata;
+use crate::responses_retry::AccountChangeWait;
 use crate::responses_retry::ResponsesRecoveryWait;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_retryable_response_stream_error;
+use crate::responses_retry::response_stream_failure;
+use crate::responses_retry::wait_for_account_change;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::turn_timing::TurnTimingState;
@@ -101,6 +104,22 @@ pub(super) async fn run_remote_compaction_request_v2(
 
         match result {
             Ok(compaction_output) => return Ok(compaction_output),
+            // Refused before the provider accepted it: the reset or another account
+            // makes the same request succeed, as for the requests of the turn.
+            Err(CodexErr::UsageLimitReached(limit)) => {
+                if !wait_for_account_change(
+                    AccountChangeWait::UsageLimit(&limit, client_session.dispatched_account()),
+                    &mut retry_state,
+                    sess,
+                    turn_context,
+                    cancellation_token,
+                )
+                .await?
+                {
+                    return Err(CodexErr::UsageLimitReached(limit));
+                }
+                turn_context.turn_timing_state.record_model_retry();
+            }
             Err(err) => {
                 // The shared owner stops on an accepted or ambiguous dispatch
                 // before a progress timeout can start a second compaction.
@@ -133,6 +152,7 @@ pub(super) async fn collect_compaction_output(
     let mut compaction_count = 0usize;
     let mut compaction_output = None;
     let mut model_mismatch = None;
+    let mut response_started = false;
     loop {
         let model_stream_wait_timing_guard =
             timing_state.map(TurnTimingState::begin_model_stream_wait);
@@ -171,9 +191,16 @@ pub(super) async fn collect_compaction_output(
                 {
                     sess.record_refusal_quota(turn, limit).await;
                 }
-                return Err(if error.is_overload_refusal() { error.into_response_error() } else { error });
+                let error = if error.is_overload_refusal() { error.into_response_error() } else { error };
+                return Err(if response_started && matches!(error, CodexErr::UsageLimitReached(_)) {
+                    // Accepted work can be billed, so it is not repeated after a reset.
+                    response_stream_failure(error, /*may_have_dispatched*/ true)
+                } else {
+                    error
+                });
             }
         };
+        response_started |= event.confirms_request_acceptance();
         let _model_stream_processing_timing_guard =
             timing_state.and_then(|timing| timing.begin_model_stream_processing(&event));
         if let Some(timing) = timing_state {

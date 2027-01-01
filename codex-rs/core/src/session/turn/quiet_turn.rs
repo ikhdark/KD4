@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
 use crate::output_item_completion::last_visible_text;
+use crate::responses_retry::provider_wait;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::unified_exec::process_inventory::command_preview;
@@ -43,7 +44,8 @@ pub(crate) fn watch(sess: &Arc<Session>, turn_context: &Arc<TurnContext>) -> Opt
                 continue;
             }
             wait *= 2;
-            client_notice::show(&sess, &turn_context, commands.status(quiet)).await;
+            let status = provider_wait(&turn_context).unwrap_or_else(|| commands.status(quiet));
+            client_notice::show(&sess, &turn_context, status).await;
         }
     });
     Some(guard)
