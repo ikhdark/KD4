@@ -64,8 +64,6 @@ pub(super) fn can_break(change: &Change) -> bool {
     }
 }
 
-}
-
 pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Compared)]) -> Vec<StaleUses> {
     let linked = Linked::new(after);
     let touched: HashSet<&str> = compared.iter().map(|(file, _)| file.path.as_str()).collect();

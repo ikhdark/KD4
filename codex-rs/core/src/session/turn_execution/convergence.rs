@@ -38,7 +38,7 @@ impl TurnExecutionControl {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut process_progress = state.observed_successful_process_monitor();
+        let process_progress = state.observed_successful_process_monitor();
         let mut progress = Vec::new();
         if baselines.has_patch_effect(settled) {
             progress.push(TurnTimingProgressKind::WorkspaceMutation);

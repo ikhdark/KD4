@@ -120,6 +120,9 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
         "repository_root":{"type":"string"}, "path":{"type":"string"},
         "commit_oid":{"type":"string"}, "blob_oid":{"type":"string"}},
         "required":["repository_root","path","commit_oid","blob_oid"], "additionalProperties":false});
+    output["properties"]["requested_path"] = json!({"type":"string"});
+    output["properties"]["resolved_path"] = json!({"type":"string"});
+    output["properties"]["module_resolution"] = json!({"type":"object","description":READ_FILE_OUTPUT_MODULE_RESOLUTION_DESCRIPTION});
     output["properties"]["total_lines"] = json!({"type": "integer", "minimum": 0});
     output["properties"]["source_encoding"] = json!({"type":"string", "enum":["utf-16le","utf-16be"], "description":READ_FILE_OUTPUT_SOURCE_ENCODING_DESCRIPTION});
     output["properties"]["source_bytes"] = json!({"type":"integer", "minimum":0, "description":READ_FILE_OUTPUT_SOURCE_BYTES_DESCRIPTION});
