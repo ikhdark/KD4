@@ -474,7 +474,10 @@ impl<W: Write, D: Ops> Writer<W, D> {
                 // bytes from the failed codec call to the sink, even on Drop.
                 self.buf.clear();
                 let result = Err(codec_error(error.clone()));
-                self.error = Some(error);
+                // A write rejected after the end of the stream leaves it complete.
+                if !self.finished {
+                    self.error = Some(error);
+                }
                 result
             }
         }
