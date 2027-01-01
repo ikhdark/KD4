@@ -137,6 +137,7 @@ fn encode_spill_window(items: &[RolloutItem]) -> Vec<io::Result<Vec<u8>>> {
     let mut parts = items.chunks(items.len().div_ceil(workers.0 + 1).max(1));
     let own = parts.next().unwrap_or_default();
     std::thread::scope(|scope| {
+        #[expect(clippy::needless_collect, reason = "The workers have to run while this thread encodes its own part")]
         let others = parts
             .map(|part| {
                 std::thread::Builder::new()

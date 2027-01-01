@@ -87,6 +87,7 @@ pub(crate) fn scan(
     };
     let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_THREADS).min(files.len().max(1));
     let parts = std::thread::scope(|scope| {
+        #[expect(clippy::needless_collect, reason = "Every thread has to start before the first is joined")]
         let running = (0..threads).map(|_| scope.spawn(work)).collect::<Vec<_>>();
         running.into_iter().filter_map(|thread| thread.join().ok()).collect::<Vec<_>>()
     });

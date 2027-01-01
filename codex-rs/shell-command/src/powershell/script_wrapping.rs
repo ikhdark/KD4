@@ -3,6 +3,7 @@
 use super::extract_powershell_command_details;
 use super::is_plain_powershell_command_line;
 use super::powershell_script_commands;
+use crate::script_commands::LastPipeline;
 
 /// Prefixed command for powershell shell calls to request UTF-8 console output.
 pub const UTF8_OUTPUT_PREFIX: &str =
@@ -75,14 +76,14 @@ fn reports_native_exit_code(script: &str) -> bool {
 }
 
 /// The last pipeline of an inline script, when nothing else can decide the exit code of the
-/// launch and [`report_powershell_native_exit_code`] applies to it. A computed word is `None`.
-pub fn exit_deciding_powershell_pipeline(command: &[String]) -> Option<Vec<Vec<Option<String>>>> {
+/// launch and [`report_powershell_native_exit_code`] applies to it.
+pub fn exit_deciding_powershell_pipeline(command: &[String]) -> Option<LastPipeline> {
     let extracted = extract_powershell_command_details(command)?;
     if !reports_native_exit_code(extracted.script) {
         return None;
     }
     let script = powershell_script_commands(extracted.shell, extracted.script)?;
-    (!script.last_pipeline.is_empty()).then_some(script.last_pipeline)
+    (!script.last_pipeline.commands.is_empty()).then_some(script.last_pipeline)
 }
 
 /// A reduced exit code hides codes such as a validation runner's 75 ("busy,

@@ -55,6 +55,10 @@ enum Outcome {
 
 /// Reads what the project's rollouts gained since they were last read, the newest first. Rollouts only
 /// grow, so a pass costs as much as the new part.
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "One reader at a time reads for all; the others give up at their deadline"
+)]
 pub async fn refresh_turn_history(
     db: &Arc<StateRuntime>, scope: &TurnHistoryScope, limit: Duration,
 ) -> anyhow::Result<TurnHistoryCoverage> {

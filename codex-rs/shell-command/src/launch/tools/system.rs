@@ -54,6 +54,10 @@ pub fn is_shell_script(name: &str) -> bool {
     SHELL_SCRIPTS.iter().any(|end| name.ends_with(end))
 }
 
+pub fn is_shell(program: &str) -> bool {
+    SHELLS.contains(&program_name(program).as_str())
+}
+
 /// The verbs of PowerShell's own commands that work on data and files.
 const VERBS: &[&str] = &[
     "add", "clear", "compare", "compress", "convert", "convertfrom", "convertto", "copy", "disable", "enable",

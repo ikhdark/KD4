@@ -248,30 +248,28 @@ pub(super) fn websocket_closed_before_dispatch() -> ApiError {
     }
 }
 
-pub(super) fn websocket_dispatch_outcome_unknown(reason: impl std::fmt::Display) -> ApiError {
-    ApiError::dispatch_outcome_unknown(format!(
-        "{reason}; automatic replay was stopped to avoid duplicate generation."
-    ))
+/// Whether an error of the socket, not of KD4's own queues, means that the connection is gone.
+pub(super) fn socket_error_loses_connection(err: &WsError) -> bool {
+    match err {
+        WsError::ConnectionClosed
+        | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        WsError::Io(error) => {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+            ) || error.raw_os_error() == Some(10054) // WSAECONNRESET
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn websocket_read_error(err: WsError, from_socket: bool) -> ApiError {
-    let connection_interrupted = from_socket
-        && match &err {
-            WsError::ConnectionClosed
-            | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
-            WsError::Io(error) => {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::TimedOut
-                ) || error.raw_os_error() == Some(10054) // WSAECONNRESET
-            }
-            _ => false,
-        };
+    let connection_interrupted = from_socket && socket_error_loses_connection(&err);
     let message = match err {
         WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
             "websocket closed before response.completed".to_string()

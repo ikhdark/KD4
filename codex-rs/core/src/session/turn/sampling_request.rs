@@ -32,6 +32,7 @@ use super::LOG_TARGET;
 use super::background_completions::collect_ready_commands_before_history;
 use super::generation_budget::LogicalGenerationAdmission;
 use super::generation_budget::LogicalGenerationBudget;
+use super::sampling_retry::StreamInterruptionRecovery;
 use super::input::RecordedInputOutcome;
 use super::loop_state::TurnLoopState;
 use super::policy_audit::audit_effective_policy;
@@ -51,6 +52,7 @@ pub(crate) fn prepare_sampling_prompt_for_client(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_logical_request(
     state: &mut TurnLoopState,
+    stream_interruption_recovery: &mut StreamInterruptionRecovery,
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     step_context: &Arc<StepContext>,
@@ -218,7 +220,7 @@ pub(super) async fn dispatch_logical_request(
         generation_id.clone(),
         request_signals.clone(),
         &mut state.pending_continuation_cause,
-        &mut state.stream_interruption_recovery,
+        stream_interruption_recovery,
         cancellation_token.child_token(),
     ))
     .instrument(trace_span!(target: LOG_TARGET, "run_sampling_request",

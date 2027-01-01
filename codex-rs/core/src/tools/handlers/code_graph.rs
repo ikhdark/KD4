@@ -3,6 +3,7 @@
 mod arguments;
 mod changes;
 mod operations;
+mod reported_once;
 mod spec;
 mod stale_uses;
 
@@ -22,6 +23,7 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+pub(crate) use reported_once::drop_rows_reported_as_undeclared;
 pub(crate) use stale_uses::STALE_USES;
 pub(crate) use stale_uses::stale_use_diagnostics;
 

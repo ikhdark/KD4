@@ -38,7 +38,7 @@ pub(crate) use exact_selection_hint;
 pub(crate) use command_log::CommandSearchSnapshot;
 pub(crate) use excerpt::EXCERPT_BYTES;
 pub(crate) use excerpt::EXCERPTS_ONLY;
-pub(crate) use excerpt::add_excerpts;
+pub(crate) use excerpt::ExcerptRoom;
 pub(crate) use excerpt::excerpt_windows;
 pub(crate) use excerpt::push_excerpts;
 pub(crate) use excerpt::whole_characters;

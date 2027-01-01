@@ -340,15 +340,15 @@ impl Architecture {
             };
             let dependents = lock.dependents();
             let (split, was_split) = (lock.split_versions(), old.split_versions());
-            for (name, places) in &split {
+            for (name, now) in &split {
                 let was = versions(old, name);
-                let added = places.iter().filter(|at| !was.contains(&lock.packages[**at].version)).collect::<Vec<_>>();
-                if was.is_empty() || was.len() >= places.len() || added.is_empty() {
+                let added = now.iter().filter(|(version, _)| !was.contains(**version)).collect::<Vec<_>>();
+                if was.is_empty() || was.len() >= now.len() || added.is_empty() {
                     continue;
                 }
-                let reasons = added.iter().map(|at| {
-                    let by = dependents[**at].iter().map(|by| lock.packages[*by].name.clone()).collect::<BTreeSet<_>>();
-                    format!("{} for {}", lock.packages[**at].version, list(&by.into_iter().collect::<Vec<_>>()))
+                let reasons = added.iter().map(|(version, places)| {
+                    let by = places.iter().flat_map(|at| &dependents[*at]).map(|by| lock.packages[*by].name.clone()).collect::<BTreeSet<_>>();
+                    format!("{version} for {}", list(&by.into_iter().collect::<Vec<_>>()))
                 });
                 let effect = format!("{} now also pins {}, beside {}.", lock.path, reasons.collect::<Vec<_>>().join("; "), list(&was.into_iter().collect::<Vec<_>>()));
                 findings.push(Finding { kind: FindingKind::VersionsSplit, subject: (*name).to_owned(), effect });

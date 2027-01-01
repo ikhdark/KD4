@@ -8,6 +8,8 @@ use super::FinishedLog;
 use super::io_error;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
+use crate::selector::search::EXCERPTS_ONLY;
+use crate::selector::search::ExcerptRoom;
 
 /// Carried from one search selector to the next.
 pub(super) struct SearchPages {
@@ -78,5 +80,15 @@ impl SearchPages {
         *remaining = remaining.saturating_sub(crate::recovery_source_charge(&selected) as usize);
         serde_json::to_value(selected)
             .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))
+    }
+
+    /// Call when every other selector of the response has been delivered.
+    pub(super) fn add_excerpts(&self, rows: &mut serde_json::Value, mut room: ExcerptRoom) {
+        let Some(snapshot) = &self.snapshot else { return };
+        for row in rows.as_array_mut().into_iter().flatten() {
+            if row.get_mut("value").is_some_and(|value| room.fill(value, snapshot.bytes())) {
+                row["message"] = EXCERPTS_ONLY.into();
+            }
+        }
     }
 }

@@ -37,9 +37,14 @@ mod recovery;
 mod remote_control;
 mod thread_queues;
 pub use thread_queues::QUEUE_DB_LABEL;
+pub use thread_queues::PromptStore;
+pub use thread_queues::QueueDbFault;
+pub use thread_queues::QueueDbUnavailable;
 pub use thread_queues::check_queue_db_authority;
+pub use thread_queues::queue_db_fault;
 pub use thread_queues::queue_db_is_required;
 pub use thread_queues::queue_db_path;
+pub use thread_queues::queued_prompts_in_state_db;
 mod input_receipts;
 pub use input_receipts::InputReceipt;
 mod threads;
@@ -92,8 +97,9 @@ pub struct StateRuntime {
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
     logs_pool: SqlitePool,
-    // Absent while an older version still serves the queues from the catalog.
-    queue_pool: Option<SqlitePool>,
+    /// Decided once at startup; a usable file is found by the next start.
+    queue_pool: Result<SqlitePool, QueueDbUnavailable>,
+    queue_db_created: bool,
     deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
     thread_updated_at_millis: Arc<AtomicI64>,
@@ -232,13 +238,14 @@ impl StateRuntime {
             backfill::bind_rollout_root(&pool, &root).await?;
             if queues_held {
                 warn!("queued prompts stay with the older KD4 version that is still using this home");
-                return Ok(None);
+                return Ok(Err(QueueDbUnavailable::HeldByOlderVersion));
             }
-            thread_queues::open_queue_pool(&codex_home, &pool).await.map(Some)
+            thread_queues::open_queue_pool(&codex_home, &pool).await
         }
         .await;
-        let queue_pool = match queue_pool {
-            Ok(queues) => queues,
+        let (queue_pool, queue_db_created) = match queue_pool {
+            Ok(Ok((queues, created))) => (Ok(queues), created),
+            Ok(Err(unavailable)) => (Err(unavailable), false),
             Err(err) => {
                 close_sqlite_pools(&[pool.as_ref(), &logs_pool]).await;
                 return Err(err);
@@ -251,6 +258,7 @@ impl StateRuntime {
             input_receipts_pool: Default::default(),
             logs_pool,
             queue_pool,
+            queue_db_created,
             deleted_thread_log_cleanup: Default::default(),
             closing: Default::default(),
             codex_home,
@@ -287,7 +295,7 @@ impl StateRuntime {
         if let Some(pool) = self.input_receipts_pool.get_or_init(|| async { None }).await {
             pool.close().await;
         }
-        if let Some(queues) = &self.queue_pool {
+        if let Ok(queues) = &self.queue_pool {
             queues.close().await;
         }
         self.logs_pool.close().await;

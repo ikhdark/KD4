@@ -10,6 +10,7 @@ use crate::ApplyPatchError;
 use crate::Hunk;
 use crate::IoError;
 use crate::ParseError;
+use super::opened_folder::OpenedFolder;
 
 /// Windows compares names by one-to-one UTF-16 upcasing, not contextual
 /// Unicode lowercasing (AΣ and aσ) or multi-character expansions. Preserve
@@ -37,6 +38,14 @@ pub(crate) struct MutationEndpoints {
     pub(crate) resolved: HashMap<PathUri, ResolvedEndpoint>,
     pub(crate) bound: HashMap<PathUri, PathUri>,
     pub(crate) objects: HashMap<PathUri, String>,
+    folder: Option<OpenedFolder>,
+}
+
+/// A path as the patch names it, and the name under which publication opens it.
+#[derive(Clone, Copy)]
+pub(crate) struct Target<'a> {
+    pub(crate) path: &'a PathUri,
+    pub(crate) on_disk: &'a PathUri,
 }
 
 #[derive(Debug, PartialEq)]
@@ -48,6 +57,10 @@ pub(crate) struct ResolvedEndpoint {
 }
 
 impl MutationEndpoints {
+    /// Publication still compares the opened file with the approved endpoint.
+    pub(crate) fn on_disk(&self, path: &PathUri) -> PathUri {
+        self.folder.as_ref().and_then(|folder| folder.on_disk(path)).unwrap_or_else(|| path.clone())
+    }
 
     pub(crate) async fn revalidate(
         &self,
@@ -370,7 +383,8 @@ pub(crate) async fn resolve_mutation_endpoints(
             return Err(stale_endpoint(path));
         }
     }
-    Ok((MutationEndpoints { previous_updates, resolved, bound, objects }, conflicts))
+    let folder = OpenedFolder::find(fs, cwd).await;
+    Ok((MutationEndpoints { previous_updates, resolved, bound, objects, folder }, conflicts))
 }
 
 /// Continuity identity a committed delta records for later operations, captured

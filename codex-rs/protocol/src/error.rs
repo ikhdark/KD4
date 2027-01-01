@@ -41,8 +41,16 @@ fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
-/// A dropped connection proves nothing about the request, so the user decides about the next one.
-const REPLY_DROPPED: &str = "The connection to the model dropped in the middle of a reply. Nothing was sent again, because the request may already have run. Send “Continue” to go on.";
+/// Code of a request that may have arrived, although nothing shows it. KD4 writes its message
+/// for the user.
+pub const DISPATCH_OUTCOME_UNKNOWN_CODE: &str = "dispatch_outcome_unknown";
+/// The same, when the connection was seen to drop while the request was being sent.
+pub const DISPATCH_CONNECTION_LOST_CODE: &str = "dispatch_connection_lost";
+
+const CONNECTION_DROPPED: &str = "The connection to the model dropped in the middle of a reply.";
+
+/// An unknown outcome proves nothing about the request, so the user decides about the next one.
+const STOPPED_FOR_UNKNOWN_OUTCOME: &str = "KD4 stopped here because the request may already have run. Send “Continue” to go on.";
 
 #[derive(Error, Debug)]
 pub enum CodexErr {
@@ -209,6 +217,17 @@ impl CodexErr {
     /// a provider terminal result never authorizes continuation or replay.
     pub fn is_response_connection_interrupted(&self) -> bool {
         matches!(self, Self::ResponseStreamFailed(error) if error.connection_interrupted)
+    }
+
+    /// Whether the connection to the model was lost. Silence is not a lost connection, and
+    /// an error that the provider reported did arrive.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::ResponseStreamFailed(error) => error.connection_interrupted && !error.idle_timeout,
+            Self::ProviderFailure { code, .. } => code.as_deref() == Some(DISPATCH_CONNECTION_LOST_CODE),
+            Self::ResponseDispatchOutcomeUnknown { source } => source.is_connection_lost(),
+            _ => false,
+        }
     }
 
     /// Call only after observing terminal accounting, before outcome dispatch.
@@ -394,7 +413,18 @@ impl CodexErr {
     /// What a person reads. Logs keep the transport detail of the error itself.
     fn client_message(&self) -> String {
         match self {
-            Self::ResponseDispatchOutcomeUnknown { .. } => REPLY_DROPPED.to_owned(),
+            Self::ResponseDispatchOutcomeUnknown { source } => {
+                let cause = match source.as_ref() {
+                    // No provider reported these, so their text needs no such label.
+                    Self::ProviderFailure { code: Some(code), message }
+                        if [DISPATCH_OUTCOME_UNKNOWN_CODE, DISPATCH_CONNECTION_LOST_CODE]
+                            .contains(&code.as_str()) => message.clone(),
+                    source if source.is_connection_lost() => CONNECTION_DROPPED.to_owned(),
+                    source => source.client_message(),
+                };
+                let stop = if cause.ends_with(['.', '!', '?']) { "" } else { "." };
+                format!("{cause}{stop} {STOPPED_FOR_UNKNOWN_OUTCOME}")
+            }
             Self::TerminalResponse { source, .. } => source.client_message(),
             _ => self.to_string(),
         }

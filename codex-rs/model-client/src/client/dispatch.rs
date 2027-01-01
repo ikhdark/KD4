@@ -378,6 +378,10 @@ impl ModelClientSession {
                 Err(err) => {
                     let err = map_api_error(err);
                     delivery.publish(false);
+                    if may_have_sent {
+                        // Recovery judges the tools that this request declared, not its predecessor's.
+                        self.effective_input = Some(request.input.clone());
+                    }
                     let captured = join_request_capture(pending_capture).await;
                     finish_failed_model_attempt(attempt, SelectedOutputTools::default());
                     captured?;

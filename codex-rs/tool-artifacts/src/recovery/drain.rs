@@ -7,6 +7,7 @@ use super::{
     ContinuationStep, ContinuationStopReason, DrainedRecoveryTransaction, RecoveryContinuationState,
     RecoveryResultCost, merge_adjacent_recovery_pages, recovery_envelope,
 };
+use crate::selector::search::{EXCERPTS_ONLY, ExcerptRoom};
 use crate::{
     ReadToolOutputError, ReadToolOutputResult, ToolOutputSelector, ToolOutputSelectorResult,
     ToolOutputSelectorStatus, ToolOutputSnapshot,
@@ -22,7 +23,7 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
     max_pages: u32,
 ) -> Result<DrainedRecoveryTransaction, ReadToolOutputError> {
     loop {
-        let (result, envelope_bytes) = drain_recovery_snapshot_with_source_budget(
+        let (mut result, envelope_bytes) = drain_recovery_snapshot_with_source_budget(
             snapshot,
             selectors.clone(),
             token_ceiling,
@@ -32,6 +33,16 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
         )
         .await?;
         if envelope_bytes <= serialized_bytes {
+            let limit = serialized_bytes.min(codex_utils_string::approx_bytes_for_tokens(token_ceiling));
+            let delivered = result.output.results.iter().map(crate::recovery_source_charge).sum::<u64>();
+            let mut room = ExcerptRoom::new(
+                (max_bytes as u64).saturating_sub(delivered), limit.saturating_sub(envelope_bytes),
+            );
+            for row in &mut result.output.results {
+                if row.value.as_mut().is_some_and(|value| room.fill(value, &snapshot.bytes)) {
+                    row.message = Some(EXCERPTS_ONLY.into());
+                }
+            }
             return Ok(result);
         }
         // Refit against the same authenticated snapshot, never rerun or reread
@@ -354,18 +365,7 @@ async fn drain_recovery_snapshot_with_source_budget(
     }
     loop {
         let bytes = envelope_bytes(&result.output, result.continuation_stop.as_ref())?;
-        let limit = codex_utils_string::approx_bytes_for_tokens(token_ceiling);
-        if bytes <= limit {
-            let delivered = result.output.represented_source_bytes()
-                .saturating_add(structured_bytes(&result.output.results));
-            let bytes = if crate::selector::search::add_excerpts(
-                &mut result.output.results, &snapshot.bytes, limit - bytes,
-                (max_bytes as u64).saturating_sub(delivered),
-            ) {
-                envelope_bytes(&result.output, result.continuation_stop.as_ref())?
-            } else {
-                bytes
-            };
+        if bytes <= codex_utils_string::approx_bytes_for_tokens(token_ceiling) {
             return Ok((result, bytes));
         }
         if result.continuation_stop.as_mut().and_then(|stop| stop.page_selectors.pop()).is_none() {

@@ -331,8 +331,8 @@ impl UnifiedExecProcessManager {
         // and End event still need a real exit 1 and exact terminal evidence.
         let mut classified_search = request.attempt_key.search_no_match_eligible()
             || crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command);
-        if !classified_search && request.ends_with_search {
-            process.is_search_chain.store(true, std::sync::atomic::Ordering::Release);
+        if !classified_search && let Some(search) = request.ends_with_search.clone() {
+            let _ = process.script_search.set(search);
             classified_search = true;
         }
         let _initial_exec_command_guard = if process_started_alive {
@@ -509,6 +509,7 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
+        process.settle_search().await;
         // Observe the process before waiting for its artifact.
         let mut response = ExecCommandToolOutput {
             stream_chunks,

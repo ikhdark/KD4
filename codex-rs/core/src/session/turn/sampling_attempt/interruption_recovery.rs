@@ -1,4 +1,4 @@
-//! Owns continuing from settled tool results after the connection was lost.
+//! Owns whether a turn may continue by itself after the connection was lost.
 
 use codex_async_utils::OrCancelExt;
 use codex_protocol::error::CodexErr;
@@ -23,6 +23,20 @@ pub(super) fn interruption_can_be_reconciled(
         && !attempt_progress.provider_action_possible
         && client_session.request_may_have_been_dispatched()
         && err.is_response_connection_interrupted()
+        && client_session.client_executed_tools_only()
+}
+
+/// Whether a new generation may follow a lost response that left no tool call behind.
+/// The lost one may still finish at the provider, so the same reply can be produced twice.
+pub(in crate::session::turn) fn lost_response_can_be_followed(
+    attempt_progress: &SamplingAttemptProgress,
+    client_session: &ModelClientSession,
+    err: &CodexErr,
+) -> bool {
+    err.is_connection_lost()
+        && !attempt_progress.accepted_client_tool
+        && !attempt_progress.provider_action_possible
+        && !attempt_progress.answer_begun()
         && client_session.client_executed_tools_only()
 }
 

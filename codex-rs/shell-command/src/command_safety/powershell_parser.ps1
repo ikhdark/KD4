@@ -22,13 +22,13 @@ $ProgressPreference = 'SilentlyContinue'
 # Syntax replies describe AST evidence, never executable lookup:
 #   { "id": <same>, "status": "ok", "commands": [["git", "status"]],
 #     "statements": [{ "commands": 1, "leaves": "no", "keeps_exit": false }],
-#     "last_pipeline": [["git", "status"]],
+#     "last_pipeline": { "commands": [["git", "status"]], "silenced": [] },
 #     "standalone_command": true, "direct_argv": ["git", "status"],
 #     "inspection_argv": ["git", "status"], "native_argument_mode": "Standard",
 #     "powershell_version": "7.5.2" }
 #   { "id": <same>, "status": "unsupported", "commands": [["pytest", "$folder"]],
 #     "statements": [{ "commands": 1, "leaves": "last_code", "keeps_exit": true }],
-#     "last_pipeline": [] }
+#     "last_pipeline": { "commands": [], "silenced": ["copy-item"] } }
 #   { "id": <same>, "status": "parse_failed" | "parse_errors",
 #     "syntax_error": "bounded parser diagnostics, only for parse_errors" }
 # Resolution replies contain only the current application result (or null):
@@ -276,7 +276,7 @@ function Invoke-ParseRequest {
         status = 'ok'
         commands = $commands
         statements = @(Get-StatementEnds $ast.EndBlock.Statements $counts @{})
-        last_pipeline = Get-LastPipeline $ast
+        last_pipeline = @{ commands = Get-LastPipeline $ast; silenced = Get-SilencedCommands $ast }
         standalone_command = $standaloneCommand -ne $null
         direct_argv = $directArgv
         inspection_argv = $inspectionArgv
@@ -398,7 +398,7 @@ function New-UnsupportedResponse {
         status = 'unsupported'
         commands = $commands.ToArray()
         statements = @(Get-StatementEnds $statements $counts $functions)
-        last_pipeline = Get-LastPipeline $ast
+        last_pipeline = @{ commands = Get-LastPipeline $ast; silenced = Get-SilencedCommands $ast }
     }
 }
 
@@ -425,14 +425,38 @@ function Test-SilencesErrors {
     foreach ($redirection in $command.Redirections) {
         if ($redirection.FromStream -in 'Error', 'All') { return $true }
     }
-    foreach ($part in $command.CommandElements) {
-        if (($part -is [System.Management.Automation.Language.CommandParameterAst] -and
-                $part.ParameterName -match '^(?:ea|errora.*)$') -or
-            ($part -is [System.Management.Automation.Language.VariableExpressionAst] -and $part.Splatted)) {
-            return $true
-        }
+    $elements = @($command.CommandElements)
+    for ($index = 0; $index -lt $elements.Count; $index++) {
+        $part = $elements[$index]
+        if ($part -is [System.Management.Automation.Language.VariableExpressionAst] -and $part.Splatted) { return $true }
+        if ($part -isnot [System.Management.Automation.Language.CommandParameterAst] -or
+            $part.ParameterName -notmatch '^(?:ea|errora.*)$') { continue }
+        $value = $part.Argument
+        if ($null -eq $value -and $index + 1 -lt $elements.Count) { $value = $elements[$index + 1] }
+        if ($value -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+            $value.Value -notin 'Stop', 'Continue') { return $true }
     }
     return $false
+}
+
+# The commands whose errors can stay unseen: by their own options, by those of a command or an
+# expression around them, or because a `try` can catch them.
+function Get-SilencedCommands {
+    param($ast)
+
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($command in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $name = $command.GetCommandName()
+        if ([string]::IsNullOrEmpty($name)) { continue }
+        for ($outer = $command; $null -ne $outer; $outer = $outer.Parent) {
+            if ($outer -is [System.Management.Automation.Language.TryStatementAst] -or
+                ($outer -is [System.Management.Automation.Language.CommandBaseAst] -and (Test-SilencesErrors $outer))) {
+                $names.Add($name.ToLowerInvariant())
+                break
+            }
+        }
+    }
+    return ,$names.ToArray()
 }
 
 function Get-LastPipeline {
@@ -669,7 +693,7 @@ function Write-Response {
     if ($remaining -lt 0) {
         $Response = New-ParseFailureResponse $Response.id
     }
-    $json = $Response | ConvertTo-Json -Compress -Depth 3
+    $json = $Response | ConvertTo-Json -Compress -Depth 4
     if ($utf8.GetByteCount($json) -gt $maxFrameBytes) {
         $json = New-ParseFailureResponse $Response.id | ConvertTo-Json -Compress
     }

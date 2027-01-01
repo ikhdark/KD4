@@ -2,6 +2,7 @@
 mod conflict_report;
 pub(super) mod endpoints;
 mod hunks;
+mod opened_folder;
 mod rebased_sites;
 mod reconcile;
 mod revision_guards;

@@ -518,11 +518,12 @@ impl PowershellParseOutcome {
                 + commands.iter().map(argv_size).sum::<usize>()
         }
         fn pipeline_size(pipeline: &LastPipeline) -> usize {
-            pipeline.iter().map(|words| {
+            let commands = pipeline.commands.iter().map(|words| {
                 std::mem::size_of::<Vec<Option<String>>>()
                     + words.capacity() * std::mem::size_of::<Option<String>>()
                     + words.iter().flatten().map(String::capacity).sum::<usize>()
-            }).sum()
+            });
+            commands.sum::<usize>() + argv_size(&pipeline.silenced)
         }
         match self {
             Self::Analysis(analysis) => {

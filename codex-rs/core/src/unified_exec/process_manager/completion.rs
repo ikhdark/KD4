@@ -292,6 +292,9 @@ impl UnifiedExecProcessManager {
             }
         };
         let process = &entry.process;
+        if process.search_is_open() {
+            return None;
+        }
         let _interaction = process.interaction_lock().try_lock_owned().ok()?;
         let (snapshot, artifact) = process.try_terminal_output(entry.tty)?;
         let handles = process.output_handles();

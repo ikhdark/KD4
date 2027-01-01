@@ -200,23 +200,27 @@ async fn open_runtime_sqlite_pool(path: &Path, started: Instant) -> anyhow::Resu
 }
 
 /// Read one text value of an existing database before this process may change it.
-/// Returns `None` when the file is missing or damaged, or when `exists` is false.
+/// Returns `None` when there is no such file, when it is damaged or lacks the column, or when
+/// `exists` is false.
 /// Any other failure is an error, never a guess.
 pub(super) async fn read_existing(
     path: &Path,
     exists: &'static str,
     value: &'static str,
 ) -> anyhow::Result<Option<Option<String>>> {
-    if !tokio::fs::try_exists(path).await? {
-        return Ok(None);
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
     let mut found = read_existing_as(path, exists, value, /*read_only*/ true).await;
     // A read-only connection cannot roll back a transaction that a crash interrupted.
-    if found.as_ref().is_err_and(|error| !recovery::is_sqlite_corruption_error(error)) {
+    if found.as_ref().is_err_and(|error| !recovery::sqlite_content_error(error)) {
         found = read_existing_as(path, exists, value, /*read_only*/ false).await;
     }
     match found {
-        Err(error) if recovery::is_sqlite_corruption_error(&error) => Ok(None),
+        Err(error) if recovery::sqlite_content_error(&error) => Ok(None),
         found => found.with_context(|| format!("cannot inspect {}", path.display())),
     }
 }

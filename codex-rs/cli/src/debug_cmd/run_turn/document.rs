@@ -345,7 +345,7 @@ impl Observed {
                 "fired": diagnostics(&["steering"]),
                 "notices": self.notices,
             },
-            // Streams that stopped the turn. `/requests/items` also shows the ones it continued from.
+            // Unknown outcomes. `continued` marks one that the turn went on from by itself.
             "interruptions": diagnostics(&["sampling_stream_interrupted", "client_only_stream_interrupted"]),
             "gates": diagnostics(&["terminal_generation", "terminal_tool_call_refused"]),
             "relief": diagnostics(&["context_pressure_relief", "context_relief_outcome"]),

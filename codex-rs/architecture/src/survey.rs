@@ -154,16 +154,17 @@ impl Architecture {
     fn lock_rows(&self) -> Vec<LockRow> {
         let rows = self.locks.iter().map(|lock| {
             let dependents = lock.dependents();
-            let splits = lock.split_versions().into_iter().map(|(name, places)| Split {
+            let splits = lock.split_versions().into_iter().map(|(name, versions)| Split {
                 name: name.to_owned(),
-                versions: places.into_iter().map(|at| {
-                    let mut required_by = dependents[at].iter().map(|at| {
+                versions: versions.into_iter().map(|(version, places)| {
+                    let mut required_by = places.iter().flat_map(|at| &dependents[*at]).map(|at| {
                         let by = &lock.packages[*at];
                         if by.own.is_some() { by.name.clone() } else { format!("{} {}", by.name, by.version) }
                     }).collect::<Vec<_>>();
                     required_by.sort_unstable();
+                    required_by.dedup();
                     let required_by_omitted = shorten(&mut required_by, MAX_REQUIRERS);
-                    SplitVersion { version: lock.packages[at].version.clone(), required_by, required_by_omitted }
+                    SplitVersion { version: version.to_owned(), required_by, required_by_omitted }
                 }).collect(),
             });
             let mut several_versions = splits.collect::<Vec<_>>();

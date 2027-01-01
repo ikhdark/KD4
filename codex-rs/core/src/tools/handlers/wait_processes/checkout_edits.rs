@@ -86,7 +86,7 @@ pub(super) async fn observe(
         _ => Vec::new(),
     };
     Ok(boxed_tool_output(JsonToolOutput::new(json!({
-        "checkout_edits": look.as_ref().map_or(EditStatus::Unknown, |look| look.status()),
+        "checkout_edits": look.as_ref().map_or(EditStatus::Unknown, crate::tools::handlers::workspace::other_sessions::Look::status),
         "others": others,
         "status": status,
         "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

@@ -100,6 +100,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let duration = lifetime.unwrap_or(duration);
     let shutdown_receipt = process.observe_shutdown(&session_ref, process_id);
     process.settle_shutdown().await;
+    process.settle_search().await;
     let snapshot = process.snapshot_completion_output().await;
     let exit_code = process.exit_code();
     let process_exited = process.has_exited();

@@ -10,7 +10,6 @@ use serde_json::Value;
 
 use super::hydration::SearchHydration;
 use crate::ToolOutputSelector;
-use crate::ToolOutputSelectorResult;
 
 const EACH_SIDE: u64 = 256;
 /// For one response. Dense matches share their surroundings.
@@ -65,23 +64,34 @@ pub(crate) fn push_excerpts(value: &mut Value, excerpts: Vec<Value>) {
     }
 }
 
-/// Adds excerpts to the searches of a snapshot response that can still grow by `wire_bytes`
-/// serialized and `source_bytes` of source. Returns whether it added any.
-pub(crate) fn add_excerpts(
-    results: &mut [ToolOutputSelectorResult],
-    snapshot: &[u8],
-    mut wire_bytes: usize,
+/// What a handler adds to a response after it was measured. Above its budget, the handler
+/// selects again with a smaller one and loses results that had fitted.
+const HANDLER_RESERVE: usize = 1024;
+
+/// What a finished snapshot response can still grow by.
+pub(crate) struct ExcerptRoom {
     source_bytes: u64,
-) -> bool {
-    let mut budget = EXCERPT_BYTES.min(source_bytes);
-    let mut changed = false;
-    for result in results {
-        let Some(value) = result.value.as_mut().filter(|value| value.get("missing_context").is_some()) else {
-            continue;
-        };
-        let Some(mut room) = wire_bytes.checked_sub(EXCERPTS_ONLY.len()) else { break };
+    /// Serialized.
+    wire_bytes: usize,
+}
+
+impl ExcerptRoom {
+    pub(crate) fn new(source_bytes: u64, wire_bytes: usize) -> Self {
+        Self {
+            source_bytes: EXCERPT_BYTES.min(source_bytes),
+            wire_bytes: wire_bytes.saturating_sub(HANDLER_RESERVE),
+        }
+    }
+
+    /// Adds excerpts to one search `value`. Its message must become [`EXCERPTS_ONLY`] when
+    /// this returns true.
+    pub(crate) fn fill(&mut self, value: &mut Value, snapshot: &[u8]) -> bool {
+        if value.get("missing_context").is_none() {
+            return false;
+        }
+        let Some(mut room) = self.wire_bytes.checked_sub(EXCERPTS_ONLY.len()) else { return false };
         let mut added = Vec::new();
-        for window in excerpt_windows(value, &mut budget) {
+        for window in excerpt_windows(value, &mut self.source_bytes) {
             let Some(bytes) = snapshot.get(window.start as usize..window.end as usize) else { break };
             let window = whole_characters(window, bytes);
             if window.is_empty() {
@@ -99,12 +109,11 @@ pub(crate) fn add_excerpts(
             room = left;
             added.push(part.materialize(snapshot));
         }
-        if !added.is_empty() {
-            push_excerpts(value, added);
-            result.message = Some(EXCERPTS_ONLY.into());
-            wire_bytes = room;
-            changed = true;
+        if added.is_empty() {
+            return false;
         }
+        push_excerpts(value, added);
+        self.wire_bytes = room;
+        true
     }
-    changed
 }
