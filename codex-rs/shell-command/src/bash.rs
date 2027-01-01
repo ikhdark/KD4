@@ -167,7 +167,7 @@ pub(crate) fn script_commands(script: &str) -> Option<ScriptCommands> {
         .chain(std::iter::once(commands.len()))
         .map(|commands| Statement { commands, leaves: Leaves::No, keeps_exit: false })
         .collect();
-    Some(ScriptCommands { commands, statements })
+    Some(ScriptCommands { commands, statements, last_pipeline: Default::default() })
 }
 
 fn possible_command_argvs_from_tree(tree: &Tree, script: &str) -> Vec<Vec<String>> {

@@ -6,6 +6,7 @@ use crate::{Assignment, AttemptAmendment, CapabilityProfile,
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub use source_manifest::SourceManifest;
+pub use source_manifest::Unhashed;
 pub use source_manifest::capture_source_manifest;
 pub use source_manifest::dispatch_manifest;
 pub(crate) use source_manifest::capture_assignment_write_manifest;

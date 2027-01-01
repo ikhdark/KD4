@@ -112,14 +112,16 @@ function installPatchPlans({patchPath, patchHash, fileOptions, exactTextAdd, acq
       };
       for (const [index, row] of update.entries()) {
         const [path, hash, start, end, text] = tuple(row, 5);
+        // N+1:N is the empty range behind line N: the same place as "after" N.
+        const inserting = start === "after" || (Number.isSafeInteger(start) && start === end + 1);
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
-            (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
+            (inserting ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
           throw new TypeError(`update[${index}] for ${path}: expected [path, full 64-character source_sha256, start, end, lines] ` +
             `with an inclusive range, or [path, source_sha256, "after", N, lines]`);
         const lines = replacementLines(text, `update[${index}][4]`, start === "after");
-        if (start === "after" && !lines.length)
+        if (inserting && !lines.length)
           throw new TypeError("update[" + index + "][4] needs a line to insert; [] deletes an inclusive range only");
-        addRange(path, hash, start, end, lines);
+        addRange(path, hash, inserting ? "after" : start, end, lines);
       }
       // Do not reinterpret a missing or invalid tuple guard as a fresh edit.
       // Only the distinct object form asks for a checksum at plan execution.

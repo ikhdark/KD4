@@ -16,6 +16,7 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
+use codex_mcp::McpCatalogGap;
 use codex_mcp::McpConnectionManager;
 use codex_mcp::McpOutputContractError;
 use codex_mcp::mcp_tool_contract_matches;
@@ -54,7 +55,6 @@ use telemetry::McpToolCallSpanFields;
 use telemetry::mcp_tool_call_span;
 
 const TOOL_NO_LONGER_AVAILABLE: &str = "MCP tool is no longer available; no tool was executed";
-const TOOLS_REFRESHING: &str = "The MCP server is updating its tool list, so the current contract of this tool is not known yet; no tool was executed. Call it again.";
 const PROVIDER_AUTHORITY_CHANGED: &str =
     "MCP provider authority changed during approval; no tool was executed. Request fresh consent.";
 
@@ -96,16 +96,20 @@ pub(crate) async fn handle_mcp_tool_call(
         return cancelled(arguments);
     }
 
-    let live = visible_mcp_tool(manager, tool_info).await;
+    let live = tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => return cancelled(arguments),
+        live = visible_mcp_tool(manager, tool_info) => live,
+    };
     let metadata = match live.as_ref() {
-        Some(tool) => tokio::select! {
+        Ok(Some(tool)) => tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return cancelled(arguments),
             metadata = mcp_tool_metadata_from_tool_info(&sess, manager, tool) => Some(metadata),
         },
-        None => None,
+        Ok(None) | Err(_) => None,
     };
-    let current = live.as_ref().unwrap_or(tool_info);
+    let current = live.as_ref().ok().and_then(Option::as_ref).unwrap_or(tool_info);
     let invocation = McpInvocation {
         server: current.server_name.clone(),
         tool: current.tool.name.to_string(),
@@ -118,7 +122,7 @@ pub(crate) async fn handle_mcp_tool_call(
     };
     events.started(&sess, turn_context).await;
     let outcome = match live.as_ref() {
-        Some(tool) if mcp_tool_contract_matches(tool_info, tool) => {
+        Ok(Some(tool)) if mcp_tool_contract_matches(tool_info, tool) => {
             approve_and_dispatch_mcp_tool_call(
                 &sess,
                 step_context,
@@ -130,20 +134,18 @@ pub(crate) async fn handle_mcp_tool_call(
             )
             .await
         }
-        stale => {
+        Err(gap) => unknown_mcp_tool(tool_info, *gap),
+        Ok(stale) => {
             let (message, phase) = match stale {
                 Some(tool) => (
                     changed_mcp_contract_message(tool),
                     McpFailurePhase::CatalogContractChanged,
                 ),
-                None if step_context.mcp.manager().is_refreshing_tools(sampled_server) => {
-                    (TOOLS_REFRESHING.to_string(), McpFailurePhase::CatalogUnavailable)
-                }
                 None => (
                     format!(
                         "MCP tool `{sampled_server}/{sampled_tool_name}` is no longer available to the model"
                     ),
-                    McpFailurePhase::CatalogUnavailable,
+                    McpFailurePhase::ToolNotOffered,
                 ),
             };
             McpToolCallOutcome::skipped(message, McpFailure::new(ToolFailureCode::StaleInput, phase))
@@ -169,11 +171,29 @@ pub(crate) async fn handle_mcp_tool_call(
 
 // Neither initial discovery nor a refresh during approval may return a hidden
 // tool's current schema or annotations to the model.
-async fn visible_mcp_tool(manager: &McpConnectionManager, tool: &ToolInfo) -> Option<ToolInfo> {
-    manager
-        .tool_info(&tool.server_name, &tool.tool.name)
-        .await
-        .filter(tool_is_model_visible)
+async fn visible_mcp_tool(
+    manager: &McpConnectionManager,
+    tool: &ToolInfo,
+) -> Result<Option<ToolInfo>, McpCatalogGap> {
+    let live = manager.tool_info(&tool.server_name, &tool.tool.name).await?;
+    Ok(live.filter(tool_is_model_visible))
+}
+
+/// An unknown tool list neither withdraws the tool nor confirms its contract.
+fn unknown_mcp_tool(tool: &ToolInfo, gap: McpCatalogGap) -> McpToolCallOutcome {
+    let (code, phase) = match gap {
+        McpCatalogGap::Refreshing => {
+            (ToolFailureCode::RetryableFailure, McpFailurePhase::CatalogRefreshing)
+        }
+        McpCatalogGap::RefreshFailed => {
+            (ToolFailureCode::RetryableFailure, McpFailurePhase::CatalogRefreshFailed)
+        }
+        McpCatalogGap::Unavailable => (ToolFailureCode::StaleInput, McpFailurePhase::ServerUnavailable),
+    };
+    McpToolCallOutcome::skipped(
+        gap.refusal(&tool.server_name, &tool.tool.name),
+        McpFailure::new(code, phase),
+    )
 }
 
 async fn approve_and_dispatch_mcp_tool_call(
@@ -310,14 +330,14 @@ async fn execute_approved_mcp_tool_call(
     // Approval may wait on user input. Do not carry its authority over a catalog
     // change, even when the sampled contract was current at handler entry.
     match visible_mcp_tool(step_context.mcp.manager(), tool_info).await {
-        Some(live) if mcp_tool_contract_matches(tool_info, &live) => {}
-        live => {
+        Ok(Some(live)) if mcp_tool_contract_matches(tool_info, &live) => {}
+        Err(gap) => return unknown_mcp_tool(tool_info, gap),
+        Ok(live) => {
             return McpToolCallOutcome::skipped(
                 live.as_ref()
                     .map(changed_mcp_contract_message)
                     .unwrap_or_else(|| {
-                        let is_refreshing = step_context.mcp.manager().is_refreshing_tools(server);
-                        if is_refreshing { TOOLS_REFRESHING } else { TOOL_NO_LONGER_AVAILABLE }.to_string()
+                        TOOL_NO_LONGER_AVAILABLE.to_string()
                     }),
                 McpFailure::new(
                     ToolFailureCode::StaleInput,

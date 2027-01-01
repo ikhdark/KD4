@@ -43,7 +43,7 @@ pub(in crate::session::turn) fn completion_stop_hook_event(source: &SessionSourc
     }
 }
 
-/// The files that no longer have these contents, named from the working directory.
+/// The files that no longer have these contents, or cannot be read any more, named from the working directory.
 async fn changed_since(
     contents: BTreeMap<PathBuf, Option<String>>,
     cwd: &Path,
@@ -51,7 +51,7 @@ async fn changed_since(
     let now = content_digests(contents.keys().cloned()).await;
     contents
         .into_iter()
-        .filter(|(path, content)| now.get(path).is_some_and(|now| now != content))
+        .filter(|(path, content)| now.get(path) != Some(content))
         .map(|(path, _)| path.strip_prefix(cwd).unwrap_or(&path).to_string_lossy().replace('\\', "/"))
         .collect()
 }

@@ -12,7 +12,9 @@ use codex_verification::runs::Miss;
 use codex_verification::runs::NotRun;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::path::PathBuf;
 
 const MISSING_BASELINE: &str =
@@ -24,7 +26,7 @@ const UNKNOWN_CHANGES: &str =
 const UNFINISHED: &str =
     "KD4 did not finish checking in time which runs cover the changed files, so it is not established that they ran. That is no result about them.";
 const CHANGED_DURING_CHECK: &str =
-    "Changed while KD4 checked which runs cover the files of this attempt, so nothing here says whether they ran as they are sealed:";
+    "Changed or unreadable while KD4 checked which runs cover the files of this attempt, so nothing here says whether they ran as they are sealed:";
 
 /// The first words name the notice in recorded sessions.
 const ANSWER_DEFERRED: &str = "Final answer deferred: ";
@@ -78,6 +80,8 @@ pub(crate) struct Uncovered {
     root: PathBuf,
     is_harness: bool,
     files: Vec<NotRun>,
+    /// By open file, a run of the same content under another path.
+    elsewhere: Vec<(PathBuf, String)>,
     /// False when the model was already asked for a run of all of them as they are now, also in an
     /// earlier turn of the same work, or when this turn has nothing to do with them.
     may_ask: bool,
@@ -129,7 +133,8 @@ impl RuntimeGap {
             Self::Uncovered(files) => {
                 let state = if files.only_failed() { format!("{ONLY_FAILED}.") } else { NO_RUN.to_owned() };
                 let nearest = files.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
-                let mut request = format!("{state}{nearest} {RUN_REQUIRED}");
+                let elsewhere = files.elsewhere();
+                let mut request = format!("{state}{nearest}{elsewhere} {RUN_REQUIRED}");
                 if files.files.iter().all(|file| matches!(file.nearest, Some((_, Miss::Failed(_))))) {
                     request = format!("{request} {WANTED_FAILURE}");
                 }
@@ -188,14 +193,33 @@ pub(super) fn failure_notes(failures: &[(String, Miss)]) -> Option<String> {
     failed.into_iter().chain(exits).reduce(|notes, next| format!("{notes} {next}"))
 }
 
+/// Not a run of this file: what lies beside it can change what it does.
+fn ran_elsewhere(name: &str, other: &str, command: &str) -> String {
+    format!("`{command}` ran the same content at {other}, which does not count for {name}, because the same file can behave differently next to other files.")
+}
+
+/// As the model and the user read it: from the root of the project, if it lies there.
+fn name(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
 impl Uncovered {
-    pub(super) fn new(project: &Project, files: Vec<NotRun>, may_ask: bool) -> Self {
-        Self { root: project.root().to_path_buf(), is_harness: project.is_harness(), files, may_ask }
+    pub(super) fn new(
+        project: &Project, files: Vec<NotRun>, elsewhere: &BTreeMap<PathBuf, (PathBuf, String)>, may_ask: bool,
+    ) -> Self {
+        let root = project.root().to_path_buf();
+        let elsewhere = files.iter().filter_map(|file| {
+            let path = &file.edit.path;
+            let (other, command) = elsewhere.get(path)?;
+            Some((path.clone(), ran_elsewhere(&name(&root, path), &name(&root, other), command)))
+        }).collect();
+        Self { root, is_harness: project.is_harness(), files, elsewhere, may_ask }
     }
 
     /// Those that are not among these paths, if any is left.
     pub(super) fn without(mut self, paths: &BTreeSet<PathBuf>) -> Option<Self> {
         self.files.retain(|file| !paths.contains(&file.edit.path));
+        self.elsewhere.retain(|(path, _)| !paths.contains(path));
         (!self.files.is_empty()).then_some(self)
     }
 
@@ -213,12 +237,12 @@ impl Uncovered {
 
     fn names(&self, deleted: bool) -> Vec<String> {
         let files = self.files.iter().filter(|file| file.edit.deleted == deleted);
-        files
-            .map(|file| {
-                let path = file.edit.path.strip_prefix(&self.root).unwrap_or(&file.edit.path);
-                path.to_string_lossy().replace('\\', "/")
-            })
-            .collect()
+        files.map(|file| name(&self.root, &file.edit.path)).collect()
+    }
+
+    /// One of them is enough to say where to look.
+    fn elsewhere(&self) -> String {
+        self.elsewhere.first().map(|(_, run)| format!(" {run}")).unwrap_or_default()
     }
 
     fn only_failed(&self) -> bool {
@@ -235,7 +259,7 @@ impl Uncovered {
         let named = listed(&files, NAMED_FILES);
         let nearest = self.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
         let state = if self.only_failed() { ONLY_FAILED } else { NOT_RUN };
-        format!("{state}: {named}.{nearest} {NOT_PROVEN_BY_CHECKS}")
+        format!("{state}: {named}.{nearest}{} {NOT_PROVEN_BY_CHECKS}", self.elsewhere())
     }
 
     /// The files by name. A longer list is kept whole and can be read in pages.

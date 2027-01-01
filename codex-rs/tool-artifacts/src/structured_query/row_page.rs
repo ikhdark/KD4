@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::references::References;
 use super::{MIB, QUERY_OUTPUT_OVER_BUDGET, ROW_OUTPUT_OVER_BUDGET, Result, err};
 
 pub(super) const STALE: &str =
@@ -20,6 +21,8 @@ pub(super) struct Totals {
     pub(super) scanned: usize,
     pub(super) matched: usize,
     pub(super) malformed: usize,
+    #[serde(default, skip_serializing_if = "References::is_empty")]
+    pub(super) references: References,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

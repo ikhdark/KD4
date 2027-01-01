@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
-use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileRangeChanged};
+use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileRangeChanged, FileRevision};
 use codex_tools::CanonicalByteRange;
 use codex_utils_path_uri::PathUri;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::FileSelector;
@@ -16,40 +17,135 @@ use crate::{
 };
 
 pub(super) struct Reader<'a> {
-    pub fs: &'a dyn ExecutorFileSystem,
+    fs: &'a dyn ExecutorFileSystem,
     pub path: &'a PathUri,
     pub cancellation_token: &'a CancellationToken,
+    /// A revision the caller named: any other one refuses the batch.
+    required: Option<&'a str>,
+    /// The revision of the last chunk read.
     pub revision: Option<String>,
+    /// Set by the first chunk. Later chunks end here however long the file becomes.
     pub size: Option<u64>,
-    /// A read failed because the source changed, not because it is unreadable.
-    pub changed: bool,
+    /// The file length at `revision`.
+    length: u64,
+    /// The revision moved on between two chunks. `settle` decides what that means.
+    moved: bool,
+    /// Every chunk read without a named revision, to read again in `settle`.
+    seen: Vec<(u64, usize, [u8; 32])>,
+    /// Waits for the writer so far.
+    pub waits: usize,
+    /// Why a read failed, if the source changed. Otherwise it is unreadable.
+    pub change: Option<Change>,
+}
+
+/// How the source changed, when that made a read fail.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Change {
+    /// Its writer left no moment to read one chunk, or a named revision is gone.
+    Busy,
+    /// It was replaced, shortened or rewritten, not only appended to.
+    Rewritten,
 }
 
 const REVISION_CHANGED: &str =
     "file revision changed or range incomplete during byte-range batch; no mixed-revision bytes delivered";
 
-impl Reader<'_> {
-    pub async fn read(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
-        let read = tokio::select! {
-            biased;
-            _ = self.cancellation_token.cancelled() => return Err(super::READ_FILE_CANCELLED.into()),
-            read = self.fs.read_file_range(self.path, start, len, self.revision.as_deref()) =>
-                read.map_err(|err| {
-                    self.changed = FileRangeChanged::is_cause_of(&err);
-                    format!("unable to read byte range: {err}")
-                })?,
-        };
-        let end = start.saturating_add(len as u64);
-        if self.size.is_some_and(|size| size != read.file_bytes)
-            || self.revision.as_ref().is_some_and(|expected| expected != &read.revision)
-            || read.bytes.len() as u64 != end.min(read.file_bytes).saturating_sub(start)
-        {
-            self.changed = true;
-            return Err(REVISION_CHANGED.into());
+const PREFIX_CHANGED: &str =
+    "file was rewritten, not only appended to, during byte-range batch; no mixed-revision bytes delivered";
+
+impl<'a> Reader<'a> {
+    pub fn new(
+        fs: &'a dyn ExecutorFileSystem, path: &'a PathUri, cancellation_token: &'a CancellationToken,
+        required: Option<&'a str>,
+    ) -> Self {
+        Self {
+            fs, path, cancellation_token, required, revision: None, size: None, length: 0,
+            moved: false, seen: Vec::new(), waits: 0, change: None,
         }
-        self.size = Some(read.file_bytes);
+    }
+
+    pub async fn read(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
+        let bytes = self.fetch(start, len).await?;
+        if self.required.is_none() {
+            self.seen.push((start, len, Sha256::digest(&bytes).into()));
+        }
+        Ok(bytes)
+    }
+
+    /// Metadata can only show that the same file is not shorter than before. What it
+    /// held until then is unproven until `settle`.
+    async fn fetch(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
+        let read = loop {
+            let read = tokio::select! {
+                biased;
+                _ = self.cancellation_token.cancelled() => return Err(super::READ_FILE_CANCELLED.into()),
+                read = self.fs.read_file_range(self.path, start, len, self.required) => read,
+            };
+            let err = match read {
+                Ok(read) => break read,
+                Err(err) => err,
+            };
+            let changed = FileRangeChanged::is_cause_of(&err);
+            if changed && self.required.is_none() && self.waits + 1 < super::SOURCE_READ_ATTEMPTS {
+                self.waits += 1;
+                if super::source_settled(self.cancellation_token).await { continue; }
+                return Err(super::READ_FILE_CANCELLED.into());
+            }
+            // The first chunk had this position inside the file, so the file is shorter now.
+            let shortened = err.kind() == std::io::ErrorKind::InvalidInput
+                && self.size.is_some_and(|size| start < size);
+            self.change = if shortened { Some(Change::Rewritten) } else { changed.then_some(Change::Busy) };
+            return Err(format!("unable to read byte range: {err}"));
+        };
+        let size = self.size.unwrap_or(read.file_bytes);
+        if let Some(before) = self.revision.as_deref().or(self.required)
+            && *before != read.revision
+        {
+            if self.required.is_some() || read.file_bytes < self.length
+                || !FileRevision::same_file(before, &read.revision)
+            {
+                return Err(self.rewritten(REVISION_CHANGED));
+            }
+            self.moved = true;
+        }
+        let wanted = start.saturating_add(len as u64).min(size).saturating_sub(start) as usize;
+        let mut bytes = read.bytes;
+        if bytes.len() < wanted {
+            return Err(self.rewritten(REVISION_CHANGED));
+        }
+        bytes.truncate(wanted);
+        self.size = Some(size);
+        self.length = read.file_bytes;
         self.revision = Some(read.revision);
-        Ok(read.bytes)
+        Ok(bytes)
+    }
+
+    /// Call after the last chunk and before delivering any. If the file changed on the
+    /// way, accept it only if it grew and every chunk still reads the same: then all
+    /// chunks held together when the last one was first read.
+    pub async fn settle(&mut self) -> Result<(), String> {
+        if !self.moved {
+            return Ok(());
+        }
+        for (start, len, digest) in std::mem::take(&mut self.seen) {
+            if <[u8; 32]>::from(Sha256::digest(self.fetch(start, len).await?)) != digest {
+                return Err(self.rewritten(PREFIX_CHANGED));
+            }
+        }
+        if self.grown_to().is_none() {
+            return Err(self.rewritten(REVISION_CHANGED));
+        }
+        Ok(())
+    }
+
+    fn rewritten(&mut self, message: &str) -> String {
+        self.change = Some(Change::Rewritten);
+        message.into()
+    }
+
+    /// The file length at `revision`, if it is past the size that the chunks end at.
+    pub fn grown_to(&self) -> Option<u64> {
+        (self.length > self.size?).then_some(self.length)
     }
 
     pub async fn body(&mut self, range: CanonicalByteRange) -> Result<Vec<u8>, String> {

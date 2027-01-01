@@ -211,7 +211,7 @@ impl Runs {
                     command.processes[i].launch.runs.iter().any(|run| {
                         matches!(run.code, Code::Project(_) | Code::Deployed { .. })
                             || matches!(&run.code, Code::Files(files) if files.serves)
-                            || i == index && !matches!(run.code, Code::Unknown)
+                            || i == index && !matches!(run.code, Code::Unknown | Code::Installed)
                     })
                 });
                 let Some(owner) = owner else { continue };

@@ -358,7 +358,7 @@ fn utf8_path_component(value: &std::ffi::OsStr) -> StoreResult<&str> {
     })
 }
 
-fn is_descendant(parent: &str, child: &str) -> bool {
+pub(crate) fn is_descendant(parent: &str, child: &str) -> bool {
     if parent == "." {
         return child != ".";
     }

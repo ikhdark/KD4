@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
+use codex_core::ScriptedInterruption;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::protocol::RolloutItem;
 use serde::Deserialize;
@@ -42,9 +43,15 @@ pub(super) struct ModelFacts {
 
 pub(super) struct ModelStep {
     pub(super) items: Vec<Value>,
-    pub(super) usage: Option<Usage>,
+    pub(super) end: ReplyEnd,
     /// How long the model takes before it sends this reply.
     pub(super) delay: Duration,
+}
+
+pub(super) enum ReplyEnd {
+    /// Without usage, the run estimates it.
+    Completed(Option<Usage>),
+    Interrupted(ScriptedInterruption),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -104,9 +111,9 @@ impl TurnSource {
 #[serde(deny_unknown_fields)]
 struct Script {
     prompt: String,
-    responses: VecDeque<ScriptedStep>,
+    responses: Vec<Value>,
     #[serde(default)]
-    workers: BTreeMap<String, VecDeque<ScriptedStep>>,
+    workers: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -116,17 +123,66 @@ struct Script {
     model_messages: Option<codex_protocol::openai_models::ModelMessages>,
 }
 
+/// A reply that says how it ends, with at most one of the three ends. It completes without one.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ScriptedStep {
-    Items(Vec<Value>),
-    Detailed {
-        items: Vec<Value>,
-        #[serde(default)]
-        usage: Option<Usage>,
-        #[serde(default)]
-        delay_ms: u64,
-    },
+#[serde(deny_unknown_fields)]
+struct ScriptedStep {
+    items: Vec<Value>,
+    usage: Option<Usage>,
+    close: Option<Value>,
+    error: Option<WireError>,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
+/// The wire `error` event without its type.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireError {
+    status: u16,
+    error: serde_json::Map<String, Value>,
+    #[serde(default)]
+    headers: serde_json::Map<String, Value>,
+}
+
+const LOST_CONNECTION: &str = "drop";
+
+/// Refuses what it does not know: a reply whose end was ignored would complete instead.
+fn parse_step(response: Value) -> anyhow::Result<ModelStep> {
+    if let Value::Array(items) = response {
+        return Ok(ModelStep { items, end: ReplyEnd::Completed(None), delay: Duration::ZERO });
+    }
+    let ScriptedStep { items, usage, close, error, delay_ms } = serde_json::from_value(response)?;
+    let end = match (usage, close, error) {
+        (usage, None, None) => ReplyEnd::Completed(usage),
+        (None, Some(close), None) => ReplyEnd::Interrupted(parse_close(&close)?),
+        (None, None, Some(WireError { status, error, headers })) => {
+            anyhow::ensure!((400..=599).contains(&status), "status {status} is not an error");
+            let members = [
+                ("status", json!(status)),
+                ("error", Value::Object(error)),
+                ("headers", Value::Object(headers)),
+            ];
+            ReplyEnd::Interrupted(ScriptedInterruption::Error(
+                members.into_iter().map(|(name, value)| (name.to_string(), value)).collect(),
+            ))
+        }
+        _ => anyhow::bail!("give at most one of \"usage\", \"close\" and \"error\" next to \"items\""),
+    };
+    Ok(ModelStep { items, end, delay: Duration::from_millis(delay_ms) })
+}
+
+fn parse_close(close: &Value) -> anyhow::Result<ScriptedInterruption> {
+    if close == LOST_CONNECTION {
+        return Ok(ScriptedInterruption::Dropped);
+    }
+    // The codes that RFC 6455 and its registry allow in a close frame.
+    match close.as_u64().and_then(|code| u16::try_from(code).ok()) {
+        Some(code @ (1000..=1003 | 1007..=1013 | 3000..=4999)) => {
+            Ok(ScriptedInterruption::Close(code))
+        }
+        _ => anyhow::bail!("\"close\" is {close}, but must be a code that a close frame can carry, or \"{LOST_CONNECTION}\""),
+    }
 }
 
 fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
@@ -156,23 +212,21 @@ fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
 
 /// `thread` keeps the identities of different threads apart. It is empty for the main one.
 fn expand_steps(
-    responses: VecDeque<ScriptedStep>,
+    responses: Vec<Value>,
     thread: &str,
 ) -> anyhow::Result<VecDeque<ModelStep>> {
     responses
         .into_iter()
         .enumerate()
         .map(|(step, response)| {
-            let (items, usage, delay_ms) = match response {
-                ScriptedStep::Items(items) => (items, None, 0),
-                ScriptedStep::Detailed { items, usage, delay_ms } => (items, usage, delay_ms),
-            };
+            let ModelStep { items, end, delay } =
+                parse_step(response).with_context(|| format!("{thread}responses/{step}"))?;
             let items = items
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| expand_item(item, thread, step, index))
                 .collect::<anyhow::Result<_>>()?;
-            Ok(ModelStep { items, usage, delay: Duration::from_millis(delay_ms) })
+            Ok(ModelStep { items, end, delay })
         })
         .collect()
 }

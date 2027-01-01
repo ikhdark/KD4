@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 
 use crate::rmcp_client::CatalogRefresh;
+use crate::rmcp_client::CatalogUse;
+use crate::rmcp_client::McpCatalogGap;
 use crate::rmcp_client::NegotiatedCatalog;
 use crate::runtime::McpRuntimeContext;
 use codex_async_utils::CurrentValue;
@@ -53,11 +55,19 @@ impl LiveDeferredCatalog {
         !self.cancel_token.is_cancelled() && self.transport_closed.get().is_none()
     }
 
-    fn snapshot(&self) -> Option<Arc<NegotiatedCatalog>> {
-        let _client = self.client.upgrade()?;
-        let catalog = self.refresh.current(&self.catalog)?;
-        (!self.cancel_token.is_cancelled() && self.transport_closed.get().is_none())
-            .then_some(catalog)
+    fn state(&self) -> Result<Arc<NegotiatedCatalog>, McpCatalogGap> {
+        let Some(_client) = self.client.upgrade() else {
+            return Err(McpCatalogGap::Unavailable);
+        };
+        let catalog = self.refresh.observe(CatalogUse::Listing, &self.catalog);
+        if self.cancel_token.is_cancelled() || self.transport_closed.get().is_some() {
+            return Err(McpCatalogGap::Unavailable);
+        }
+        catalog
+    }
+
+    async fn settle(&self, purpose: CatalogUse) {
+        self.refresh.settled(purpose, purpose.limit(), &self.cancel_token).await;
     }
 
     pub(crate) fn register(self: &Arc<Self>) {
@@ -88,6 +98,16 @@ fn deferred_catalogs() -> std::sync::MutexGuard<'static, VecDeque<Weak<LiveDefer
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What a deferred client may still advertise in place of its own discovery.
+#[derive(Clone, Copy)]
+pub(crate) enum DeferredCatalogState<'a> {
+    Current(&'a NegotiatedCatalog),
+    /// The donor is reading its list again. Only its initialize-time metadata holds.
+    Refreshing(&'a NegotiatedCatalog),
+    /// Nothing to borrow any more: the client needs its own connection.
+    Retired,
+}
+
 pub(crate) struct BorrowedDeferredCatalog {
     snapshot: Arc<NegotiatedCatalog>,
     donor: Weak<LiveDeferredCatalog>,
@@ -101,9 +121,20 @@ impl BorrowedDeferredCatalog {
         }
     }
 
-    pub(crate) fn current(&self) -> Option<&NegotiatedCatalog> {
-        let current = self.donor.upgrade()?.snapshot()?;
-        Arc::ptr_eq(&self.snapshot, &current).then_some(self.snapshot.as_ref())
+    pub(crate) async fn settle(&self, purpose: CatalogUse) {
+        if let Some(donor) = self.donor.upgrade() {
+            donor.settle(purpose).await;
+        }
+    }
+
+    pub(crate) fn state(&self) -> DeferredCatalogState<'_> {
+        match self.donor.upgrade().map(|donor| donor.state()) {
+            Some(Ok(current)) if Arc::ptr_eq(&self.snapshot, &current) => {
+                DeferredCatalogState::Current(&self.snapshot)
+            }
+            Some(Err(McpCatalogGap::Refreshing)) => DeferredCatalogState::Refreshing(&self.snapshot),
+            _ => DeferredCatalogState::Retired,
+        }
     }
 }
 
@@ -130,8 +161,9 @@ pub(super) async fn find_deferred_catalog(
     if !entry.is_healthy().await {
         return None;
     }
+    entry.settle(CatalogUse::Listing).await;
     Some(Arc::new(BorrowedDeferredCatalog {
-        snapshot: entry.snapshot()?,
+        snapshot: entry.state().ok()?,
         donor: Arc::downgrade(&entry),
     }))
 }

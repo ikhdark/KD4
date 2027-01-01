@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use codex_agent_task_store::{AgentTask, ReceiptDraft, ReportReads};
 use codex_tool_artifacts::source::encoding::{DecodedFile, decode_for_selection};
-use codex_tool_artifacts::source::ranges::{LiveLineRead, ReadGap, SOURCE_READ_ATTEMPTS, source_settled};
+use codex_tool_artifacts::source::ranges::{LiveLineRead, ReadGap, SOURCE_READ_ATTEMPTS, SnapshotRead, source_settled};
 use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use codex_utils_path_uri::PathUri;
 use regex::Regex;
@@ -36,8 +36,6 @@ const NOT_READ_WHOLE: &str =
     "assigned without a cited line, so all of its current content must be read. Read it, or cite the lines that support the report.";
 const ONLY_LINES_CHECKED: &str =
     "over 8 MiB, where only cited lines can be checked. Cite the lines that support the report.";
-const PASSED_SNAPSHOT_LIMIT: &str =
-    "grew past 8 MiB after this attempt read it. Read the cited lines again.";
 const BEING_WRITTEN: &str =
     "changed during every check. Submit again when its writer is quiet; the earlier reads may still apply.";
 const UNREADABLE: &str = "could not be read as text now.";
@@ -244,55 +242,67 @@ async fn support(
     }
     let fs = environment.ok_or(UNREADABLE)?.environment.get_filesystem();
     let path = PathUri::parse(uri).map_err(|_| UNREADABLE)?;
-    let mut attempt = 1;
-    let bytes = loop {
-        let current = current_source_bytes(environment, name, uri, false, MAX_FILE_BYTES).await;
-        if let Some((bytes, _)) = current.map_err(|_| UNREADABLE)? {
-            break bytes;
-        }
-        // No contents means too large or changed while read. Only the size tells them apart.
-        let size = fs.get_metadata(&path).await.map_err(|_| UNREADABLE)?.size;
-        if size > MAX_FILE_BYTES as u64 {
-            if lines.is_empty() {
-                return Err(ONLY_LINES_CHECKED);
-            }
-            let pages = pages.ok_or(PASSED_SNAPSHOT_LIMIT)?;
-            return match LiveLineRead::covered_revision(fs.as_ref(), &path, pages, lines).await {
-                Ok(hash) => Ok((hash, false)),
-                Err(ReadGap::Changed) => Err(CHANGED),
-                Err(ReadGap::Changing) => Err(BEING_WRITTEN),
-                Err(ReadGap::Uncovered) => Err(LINES_NOT_READ),
-                Err(ReadGap::Unreadable) => Err(UNREADABLE),
-            };
-        }
-        if attempt == SOURCE_READ_ATTEMPTS {
-            return Err(BEING_WRITTEN);
-        }
-        source_settled(&CancellationToken::new()).await;
-        attempt += 1;
-    };
-    let revisions = snapshots.ok_or(CHANGED)?;
-    let Ok(DecodedFile::Text(text, decoded)) = decode_for_selection(bytes, MAX_FILE_BYTES).await else {
-        return Err(UNREADABLE);
-    };
-    let source = decoded.map(|source| source.sha256);
-    let revisions = revisions.clone();
-    let (text, source, ranges, all_current) = tokio::task::spawn_blocking(move || {
-        let (ranges, all) = SnapshotRevision::unchanged_ranges(&revisions, &text, source.as_deref());
-        // Reads under two names of one file can overlap.
-        let ranges = normalize_byte_ranges_with_fit(ranges, |_, _| true);
-        let source = source.unwrap_or_else(|| crate::tool_history::sha256(text.as_bytes()));
-        (text, source, ranges, all)
-    }).await.map_err(|_| UNREADABLE)?;
-    match coverage(&text, &ranges, lines) {
-        Some(whole) => Ok((source, whole)),
-        None if ranges.is_empty() => Err(CHANGED),
-        None if lines.is_empty() => Err(NOT_READ_WHOLE),
-        None if all_current => Err(LINES_NOT_READ),
-        None => Err(CHANGED),
+    let size = async || fs.get_metadata(&path).await.map(|file| file.size).map_err(|_| UNREADABLE);
+    if lines.is_empty() && size().await? > MAX_FILE_BYTES as u64 {
+        return Err(ONLY_LINES_CHECKED);
     }
+    if let Some(revisions) = snapshots {
+        let mut attempt = 1;
+        let bytes = loop {
+            let current = current_source_bytes(environment, name, uri, false, MAX_FILE_BYTES).await;
+            if let Some((bytes, _)) = current.map_err(|_| UNREADABLE)? {
+                break Some(bytes);
+            }
+            // No contents means too large or changed while read. Only decoded text
+            // needs the whole file to hold still: the check below follows an append.
+            if revisions.keys().all(|revision| revision.source_sha256.is_none())
+                || size().await? > MAX_FILE_BYTES as u64
+            {
+                break None;
+            }
+            if attempt == SOURCE_READ_ATTEMPTS {
+                return Err(BEING_WRITTEN);
+            }
+            source_settled(&CancellationToken::new()).await;
+            attempt += 1;
+        };
+        if let Some(bytes) = bytes {
+            let Ok(DecodedFile::Text(text, decoded)) = decode_for_selection(bytes, MAX_FILE_BYTES).await else {
+                return Err(UNREADABLE);
+            };
+            let (sha256, text) = tokio::task::spawn_blocking(move || (crate::tool_history::sha256(text.as_bytes()), text))
+                .await.map_err(|_| UNREADABLE)?;
+            let current = SnapshotRevision {
+                bytes: text.len() as u64, sha256, source_sha256: decoded.map(|source| source.sha256),
+            };
+            // Reads under two names of one file can overlap.
+            let ranges = revisions.get(&current)
+                .map(|ranges| normalize_byte_ranges_with_fit(ranges.clone(), |_, _| true));
+            if let Some(whole) = ranges.as_deref().and_then(|ranges| coverage(&text, ranges, lines)) {
+                return Ok((current.source_sha256.unwrap_or(current.sha256), whole));
+            }
+            // Decoded text has other offsets than the file, so it proves no part of a later state.
+            if current.source_sha256.is_some() {
+                return Err(match ranges {
+                    None => CHANGED,
+                    Some(_) if lines.is_empty() => NOT_READ_WHOLE,
+                    Some(_) => LINES_NOT_READ,
+                });
+            }
+        }
+    }
+    let snapshots = snapshots.into_iter().flatten().filter(|(revision, _)| revision.source_sha256.is_none())
+        .map(|(revision, ranges)| SnapshotRead { sha256: &revision.sha256, bytes: revision.bytes, ranges })
+        .collect::<Vec<_>>();
+    LiveLineRead::covered_revision(fs.as_ref(), &path, pages.unwrap_or_default(), &snapshots, lines).await
+        .map_err(|gap| match gap {
+            ReadGap::Changed => CHANGED,
+            ReadGap::Changing => BEING_WRITTEN,
+            ReadGap::Uncovered if lines.is_empty() => NOT_READ_WHOLE,
+            ReadGap::Uncovered => LINES_NOT_READ,
+            ReadGap::Unreadable => UNREADABLE,
+        })
 }
-
 // A full snapshot need not have been delivered in one request. Even on
 // full delivery, an out-of-bounds citation is not evidence.
 fn coverage(text: &str, ranges: &[(u64, u64)], lines: &[(usize, usize)]) -> Option<bool> {

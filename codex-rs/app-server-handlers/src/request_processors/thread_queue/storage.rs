@@ -3,11 +3,11 @@
 use super::MAX_QUEUE_BYTES;
 use super::PendingStart;
 use super::PendingSteer;
-use super::QUEUE_VERSION;
 use super::Queue;
 use super::QueueAttemptError;
 use super::QueueGate;
 use super::ThreadQueueRequestProcessor;
+use super::decode_row;
 use super::queue_error;
 use crate::request_processors::Arc;
 use crate::request_processors::Duration;
@@ -210,9 +210,7 @@ impl ThreadQueueRequestProcessor {
         let Some(payload) = self.load_queue_payload(id).await? else {
             return Ok(Queue::default());
         };
-        let queue = self.decode_queue(id, payload, snapshot).await?;
-        Self::validate_queue_version(&queue)?;
-        Ok(queue)
+        Ok(self.decode_queue(id, payload, snapshot).await?)
     }
 
     fn last_committed_queue(&self, id: ThreadId) -> Option<Arc<QueueWriteSnapshot>> {
@@ -247,17 +245,9 @@ impl ThreadQueueRequestProcessor {
                     return Ok(snapshot.queue);
                 }
             }
-            serde_json::from_str(&payload)
+            decode_row(&payload)
         })
         .await?
-        .map_err(queue_error)
-    }
-
-    fn validate_queue_version(queue: &Queue) -> Result<(), JSONRPCErrorError> {
-        if queue.version != QUEUE_VERSION {
-            return Err(internal_error("unsupported persisted thread queue version"));
-        }
-        Ok(())
     }
 
     // A page may reuse only the projection of the exact row this read obtained.
@@ -288,8 +278,7 @@ impl ThreadQueueRequestProcessor {
             {
                 return Ok(Arc::clone(queue));
             }
-            let mut queue: Queue = serde_json::from_str(&payload).map_err(queue_error)?;
-            Self::validate_queue_version(&queue)?;
+            let mut queue = decode_row(&payload)?;
             // No cache entry for an active transfer or an out-of-budget row.
             // Store only what Queue::page uses, never the sealed execution data.
             queue.execution_inputs.clear();

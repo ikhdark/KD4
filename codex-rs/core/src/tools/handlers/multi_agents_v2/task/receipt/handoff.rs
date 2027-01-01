@@ -99,8 +99,10 @@ impl Handoff<'_> {
         Ok(lease)
     }
 
-    /// All that this attempt may patch, which is also all that the seal compares. Patches elsewhere in the
-    /// workspace do not wait for it, and one that generates edits in here has to claim them first.
+    /// All that this attempt may patch, which is also all that the seal compares with the dispatch. Patches
+    /// elsewhere in the workspace do not wait for it, and one that generates edits in here has to claim them
+    /// first. The seal also reads the files that the receipt cites as inspected. They can lie outside and are
+    /// not held, because a later change to one only makes its cited read outdated.
     async fn held_still(&self) -> Result<(PathBuf, Vec<PathBuf>), FunctionCallError> {
         let assignment = &self.task.assignment;
         let owner = self.session.services.agent_control.task_coordinator()

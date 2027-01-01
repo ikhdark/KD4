@@ -2,6 +2,7 @@
 
 use super::extract_powershell_command_details;
 use super::is_plain_powershell_command_line;
+use super::powershell_script_commands;
 
 /// Prefixed command for powershell shell calls to request UTF-8 console output.
 pub const UTF8_OUTPUT_PREFIX: &str =
@@ -68,6 +69,22 @@ pub fn script_with_native_exit_code(script: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Whether the exit-code suffix can be added to this script and is read on its own.
+fn reports_native_exit_code(script: &str) -> bool {
+    !has_powershell_preamble(script.trim_start()) && !script.ends_with('`')
+}
+
+/// The last pipeline of an inline script, when nothing else can decide the exit code of the
+/// launch and [`report_powershell_native_exit_code`] applies to it. A computed word is `None`.
+pub fn exit_deciding_powershell_pipeline(command: &[String]) -> Option<Vec<Vec<Option<String>>>> {
+    let extracted = extract_powershell_command_details(command)?;
+    if !reports_native_exit_code(extracted.script) {
+        return None;
+    }
+    let script = powershell_script_commands(extracted.shell, extracted.script)?;
+    (!script.last_pipeline.is_empty()).then_some(script.last_pipeline)
+}
+
 /// A reduced exit code hides codes such as a validation runner's 75 ("busy,
 /// pending"). When the original script is one plain command line ending the
 /// spawned script, keep that command's exit code.
@@ -78,6 +95,18 @@ pub fn preserve_powershell_native_exit_code(
     original_script: &str,
 ) -> Option<Vec<String>> {
     if !is_plain_powershell_command_line(original_script) {
+        return None;
+    }
+    report_powershell_native_exit_code(command, original_script)
+}
+
+/// The same for a script whose last pipeline is known to decide its exit code. Returns `None`
+/// when the script does not end `command` or cannot take the suffix.
+pub fn report_powershell_native_exit_code(
+    command: &[String],
+    original_script: &str,
+) -> Option<Vec<String>> {
+    if !reports_native_exit_code(original_script) {
         return None;
     }
     let extracted = extract_powershell_command_details(command)?;

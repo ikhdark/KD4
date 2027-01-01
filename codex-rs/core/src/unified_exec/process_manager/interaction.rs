@@ -257,10 +257,12 @@ impl UnifiedExecProcessManager {
             // Only a successful TTY write may use the interactive quiet
             // policy. The output of a build or test run comes in bursts with
             // long silences between them. Ending a wait at the first gap would
-            // cost another model round trip.
+            // cost another model round trip. The same holds for a terminal when
+            // the caller waits for the end.
             ((tty && input_error.is_none()
                 || !input_operation && observation == WriteStdinObservation::UntilOutput)
                 && !request.acknowledge_only
+                && !request.until_exit
                 && !process.is_check())
             .then_some(INITIAL_OUTPUT_QUIET_PERIOD),
             Duration::ZERO,
@@ -364,6 +366,8 @@ pub(crate) struct WriteStdinRequest<'a> {
     pub input: &'a str,
     pub close_stdin: bool,
     pub acknowledge_only: bool,
+    /// A poll that asked not to be woken by output: it ends with the process or its window.
+    pub until_exit: bool,
     pub yield_time_ms: u64,
     pub max_output_tokens: Option<usize>,
     pub truncation_policy: TruncationPolicy,

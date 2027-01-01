@@ -24,6 +24,8 @@ pub(super) const ROLLOUT_FILES_UNIT: &str = " files, ";
 pub(super) const ROLLOUT_TOTAL_UNIT: &str = " total bytes, ";
 pub(super) const ROLLOUT_AVERAGE_UNIT: &str = " average bytes";
 
+const QUEUE_REMEDY: &str = "Keep this file and its SQLite sidecars: unsent queued prompts are stored only there, and restart never rebuilds it. Codex does not start until the file is usable again, also if it is deleted. Restore it from a verified backup made together with the state DB.";
+
 pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
     let mut failures = Vec::new();
@@ -38,7 +40,7 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
             ));
         }
     }
-    let mut corrupt_remedies = Vec::new();
+    let mut database_remedies = Vec::new();
     let databases = codex_state::runtime_db_paths(&config.sqlite_home);
     let mut databases_healthy = !databases.is_empty();
     for db in databases {
@@ -53,9 +55,13 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
                     "Restart can create a fresh database, but historical logs are not reconstructed. Restore required history from a verified backup."
                 }
             };
-            corrupt_remedies.push(format!("{} ({}): preserve a backup of the damaged database and its SQLite sidecars before recovery. {recovery} Keep the backup.", db.label, db.path.display()));
+            database_remedies.push(format!("{} ({}): preserve a backup of the damaged database and its SQLite sidecars before recovery. {recovery} Keep the backup.", db.label, db.path.display()));
         }
     }
+    let (queues_healthy, queue_remedy) =
+        queue_db_details(&mut details, &mut failures, &config.sqlite_home).await;
+    databases_healthy &= queues_healthy;
+    database_remedies.extend(queue_remedy);
     let codex_home = config.codex_home.clone();
     match tokio::task::spawn_blocking(move || {
         let mut details = Vec::new();
@@ -86,8 +92,8 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     if status == CheckStatus::Ok && databases_healthy {
         check.highlight = Some(CheckHighlight::DatabasesHealthy);
     }
-    if !corrupt_remedies.is_empty() {
-        check = check.remediation(corrupt_remedies.join(" "));
+    if !database_remedies.is_empty() {
+        check = check.remediation(database_remedies.join(" "));
     } else if locked {
         check = check.remediation(
             "Close other Codex processes using the database, then rerun codex doctor.",
@@ -103,7 +109,48 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
 enum DbIntegrity {
     Healthy,
     Corrupt,
+    Missing,
     Unverified,
+}
+
+/// The queue database stops startup when it is damaged, missing or not the catalog's own.
+/// Returns whether it is usable, and what to do if its contents or presence are the problem.
+async fn queue_db_details(
+    details: &mut Vec<String>,
+    failures: &mut Vec<String>,
+    sqlite_home: &Path,
+) -> (bool, Option<String>) {
+    let db = codex_state::queue_db_path(sqlite_home);
+    let startup = format!("{} startup", db.label);
+    let integrity = sqlite_integrity_detail(details, failures, db.label, &db.path).await;
+    let problem = match (integrity, codex_state::queue_db_is_required(sqlite_home).await) {
+        (DbIntegrity::Corrupt, _) => true,
+        (DbIntegrity::Unverified, _) => return (false, None),
+        (DbIntegrity::Missing | DbIntegrity::Healthy, Ok(false)) => false,
+        (DbIntegrity::Missing, Ok(true)) => {
+            failures.push(format!("{startup}: refused; the state DB is bound to this missing file"));
+            true
+        }
+        (DbIntegrity::Healthy, Ok(true)) => match codex_state::check_queue_db_authority(sqlite_home).await {
+            Ok(()) => false,
+            Err(err) => {
+                let detail = err.to_string();
+                let locked = codex_state::sqlite_error_detail_is_lock(&detail);
+                failures.push(format!("{startup}: {detail}"));
+                if locked {
+                    return (false, None);
+                }
+                true
+            }
+        },
+        // The state DB's own check reports why it cannot be read.
+        (_, Err(err)) => {
+            details.push(format!("{startup}: unknown, the state DB cannot be read ({err})"));
+            return (false, None);
+        }
+    };
+    let remedy = problem.then(|| format!("{} ({}): {QUEUE_REMEDY}", db.label, db.path.display()));
+    (!problem, remedy)
 }
 
 pub(super) fn integrity_label(database: &str) -> String {
@@ -129,7 +176,7 @@ async fn sqlite_integrity_detail(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             details.push(format!("{integrity}: skipped (missing)"));
-            return DbIntegrity::Unverified;
+            return DbIntegrity::Missing;
         }
         Err(err) => {
             failures.push(format!("{integrity}: {} ({err})", path.display()));

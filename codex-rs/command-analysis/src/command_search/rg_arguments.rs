@@ -70,6 +70,8 @@ pub(super) struct RgArgumentRoles<'a> {
     pub(super) numbered: bool,
     pub(super) matching_paths: bool,
     pub(super) unmodeled_output: bool,
+    /// A path that cannot be read leaves no message.
+    pub(super) hides_errors: bool,
     /// The `--` that ended option parsing; a later `--` is an operand.
     separator_index: Option<usize>,
 }
@@ -202,6 +204,7 @@ impl<'a> RgArgumentRoles<'a> {
             | "--max-filesize" | "--one-file-system" => {
                 self.hidden_advice_has_unmodeled_filters = true;
             }
+            "--no-messages" | "--messages" => self.hides_errors = flag == "--no-messages",
             "-L" | "--follow" => self.follows_links = true,
             "--no-follow" => self.follows_links = false,
             "-h" | "--help" | "-V" | "--version" | "--pcre2-version"
@@ -239,6 +242,7 @@ impl<'a> RgArgumentRoles<'a> {
             numbered: false,
             matching_paths: false,
             unmodeled_output: false,
+            hides_errors: false,
             separator_index: None,
         };
         let mut options_finished = false;

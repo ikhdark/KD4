@@ -19,13 +19,14 @@ const SHOWN_TEXT_BYTES: usize = 4_000;
 /// is replaced by its order of appearance, so equal digests stay equal.
 const DIGEST_PATTERN: &str = "[0-9a-f]{64}|[0-9a-f]{40}";
 
-const VOLATILE_PATTERNS: [(&str, &str); 8] = [
+const VOLATILE_PATTERNS: [(&str, &str); 9] = [
     (r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "<id>"),
     (r"\b[0-9a-f]{32}\b", "<id>"),
     (r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?", "<time>"),
     (r"<current_date>[^<]*</current_date>", "<current_date><time></current_date>"),
     (r"Wall time: [0-9.]+ (?:milli)?seconds?", "Wall time: <time>"),
     (r"\bafter [0-9.]+s\b", "after <time>"),
+    (r"\bnext retry in [0-9.]+(?:ns|µs|ms|s)\b", "next retry in <time>"),
     // Process ID, start time and ordinal of one process owner.
     (r"\b\d+-\d{13}-\d+\b", "<id>"),
     // Measured JSON members, also inside JSON text that is itself a JSON string.

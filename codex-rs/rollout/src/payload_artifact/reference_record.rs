@@ -6,7 +6,7 @@ use super::replay_chunks;
 
 pub(crate) const INLINE_BYTES: usize = 8 * 1024;
 
-pub(crate) const KIND: &str = "rollout_payload_artifact";
+pub const KIND: &str = "rollout_payload_artifact";
 
 pub(crate) const KIND_BYTES: &[u8] = KIND.as_bytes();
 
@@ -16,6 +16,16 @@ pub(crate) const KIND_BYTES: &[u8] = KIND.as_bytes();
 /// without a JSON parse or a blocking-pool hop.
 pub(crate) fn may_be_reference(line: &str) -> bool {
     line.len() < INLINE_BYTES && line.contains(KIND)
+}
+
+/// The parsed line, if it is a reference and not a record that only quotes one. Reading
+/// the record it stands for still validates it.
+pub fn parse_reference(line: &str) -> Option<serde_json::Value> {
+    if !may_be_reference(line) {
+        return None;
+    }
+    let reference = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    (reference["type"] == KIND && reference["payload"]["item_type"].is_string()).then_some(reference)
 }
 
 /// Operational history does not consume diagnostic request/context snapshots.

@@ -12,9 +12,11 @@ use crate::request_processors::HashMap;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
 use crate::request_processors::V2UserInput;
+use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::borrow::Cow;
 use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
 use indexmap::IndexMap;
@@ -612,6 +614,45 @@ pub(super) struct Queue {
     pub(super) execution_inputs: HashMap<String, QueueContent<Vec<V2UserInput>>>,
     /// Internal observations, not a change to the public queue/turn clock.
     pub(super) task_observations: HashMap<String, QueueTaskObservation>,
+}
+
+/// The part of a stored row that every format shares. It decides whether a row that
+/// is not in the current format still holds work.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueRowHead {
+    version: u32,
+    revision: u64,
+    submissions: Vec<IgnoredAny>,
+    // `deserialize_with` makes the key required: a row without it has an unknown
+    // pending start, not none. The steer key was always omitted when empty.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pending_start: Option<IgnoredAny>,
+    #[serde(default)]
+    pending_steer: Option<IgnoredAny>,
+}
+
+/// The only reader of a stored row. An older row without pending work is an empty
+/// queue at its own revision; its retry receipts are not carried over. An older row
+/// with work, and any newer row, is refused.
+pub(super) fn decode_row(payload: &str) -> Result<Queue, JSONRPCErrorError> {
+    let current = serde_json::from_str::<Queue>(payload);
+    if let Ok(queue) = &current && queue.version == QUEUE_VERSION {
+        return current.map_err(queue_error);
+    }
+    let head: QueueRowHead = serde_json::from_str(payload).map_err(queue_error)?;
+    if head.version == QUEUE_VERSION {
+        return current.map_err(queue_error);
+    }
+    let has_work = !head.submissions.is_empty() || head.pending_start.is_some() || head.pending_steer.is_some();
+    if head.version > QUEUE_VERSION || has_work {
+        return Err(internal_error(format!(
+            "unsupported persisted thread queue version {}{}",
+            head.version,
+            if has_work { "; the queue still holds unfinished work and was left unchanged" } else { "" },
+        )));
+    }
+    Ok(Queue { revision: head.revision, ..Queue::default() })
 }
 
 #[derive(Clone, Serialize, Deserialize)]

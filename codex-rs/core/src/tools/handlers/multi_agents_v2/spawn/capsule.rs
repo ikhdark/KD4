@@ -114,6 +114,7 @@ fn project_payload(payload: &str, keep_entries: bool) -> String {
     let Some(manifest) = value.get_mut("source_manifest").and_then(serde_json::Value::as_object_mut) else {
         return payload.to_owned();
     };
+    manifest.remove("unhashed");
     let Some(entries) = manifest.get_mut("entries").and_then(serde_json::Value::as_array_mut) else {
         return payload.to_owned();
     };

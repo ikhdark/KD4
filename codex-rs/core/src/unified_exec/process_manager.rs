@@ -331,7 +331,7 @@ impl UnifiedExecProcessManager {
         // and End event still need a real exit 1 and exact terminal evidence.
         let mut classified_search = request.attempt_key.search_no_match_eligible()
             || crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command);
-        if !classified_search && codex_command_analysis::command_search::ends_with_rg_search(&request.hook_command) {
+        if !classified_search && request.ends_with_search {
             process.is_search_chain.store(true, std::sync::atomic::Ordering::Release);
             classified_search = true;
         }

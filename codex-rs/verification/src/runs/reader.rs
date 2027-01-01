@@ -50,6 +50,7 @@ use super::shell;
 use super::starts::existing;
 use super::starts::interpreted;
 use super::starts::is_own_script;
+use super::starts::names_own_path;
 use super::starts::program_file;
 use super::visit::Visit;
 use super::visit::Visitor;
@@ -192,8 +193,10 @@ impl Reader<'_> {
             if BUILD_SCRIPTS.iter().any(|start| name.starts_with(start)) {
                 return;
             }
-            let code = if is_installed(&file) { Code::Unknown } else { Code::Program(Program::at(file)) };
-            return self.push(command, code);
+            if is_installed(&file) {
+                return self.installed(command, args);
+            }
+            return self.push(command, Code::Program(Program::at(file)));
         }
         if let Some(script) = started_script(command) {
             return self.script(command, script);
@@ -220,11 +223,17 @@ impl Reader<'_> {
         self.push(command, Code::Unknown);
     }
 
+    /// An installed tool can have used the project only through what it was given of it.
+    fn installed(&mut self, command: &FoundCommand, args: &[String]) {
+        let is_given_some = args.iter().any(|arg| names_own_path(arg, self.folder));
+        self.push(command, if is_given_some { Code::Unknown } else { Code::Installed });
+    }
+
     fn script(&mut self, command: &FoundCommand, script: Script<'_>) {
         let language = script.language;
         let loaded = Loaded::by(script, self.folder);
         if loaded.entry.as_deref().is_some_and(is_installed) {
-            return self.push(command, Code::Unknown);
+            return self.installed(command, &command.argv[1..]);
         }
         let text = format!("{}\n{}", command.argv[1..].join(" "), loaded.text);
         // This package parses pages and runs their code only on demand.

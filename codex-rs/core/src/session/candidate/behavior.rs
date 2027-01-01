@@ -244,7 +244,7 @@ impl Required {
             if !open.is_empty() {
                 let paths = open.iter().map(|file| file.edit.path.clone());
                 let may_ask = !is_beside && !work.asked_for(paths).await;
-                assessed.gap = Some(RuntimeGap::Uncovered(Uncovered::new(&project, open, may_ask)));
+                assessed.gap = Some(RuntimeGap::Uncovered(Uncovered::new(&project, open, &history.elsewhere, may_ask)));
             }
         }
         if assessed.gap.is_none() && !is_complete {

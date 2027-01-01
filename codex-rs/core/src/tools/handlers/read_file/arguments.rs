@@ -43,6 +43,14 @@ struct RawReadFileArgs {
     resume_filter: Option<crate::session::resume_inventory::ResumeInventoryFilter>,
 }
 
+/// Whether live range reads answer every selector, without a whole-file snapshot.
+fn selects_live_ranges(selectors: &[FileSelector], bytes_only: bool) -> bool {
+    !selectors.is_empty() && selectors.iter().all(|selector| {
+        matches!(selector, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))
+            || (!bytes_only && ranges::supports_live_text(selector))
+    })
+}
+
 impl TryFrom<RawReadFileArgs> for ReadFileArgs {
     type Error = String;
 
@@ -78,12 +86,7 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
             raw.revision.is_none()
                 && if_source_hash.is_none()
                 && !super::is_host_locator(&raw.path)
-                && selectors.as_ref().is_some_and(|selectors| {
-                    !selectors.is_empty() && selectors.iter().all(|selector| {
-                        matches!(selector, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))
-                            || (!bytes_only && ranges::supports_live_text(selector))
-                    })
-                })
+                && selectors.as_deref().is_some_and(|selectors| selects_live_ranges(selectors, bytes_only))
         };
         if raw.encoding.is_some() && !filesystem_selection(true) {
             return Err("encoding requires filesystem bytes-only selectors and cannot be combined with revision or if_source_hash".into());
@@ -220,6 +223,12 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
 }
 
 impl ReadFileArgs {
+    /// Whether a changing file can answer this read: its selectors need no snapshot and no hash is compared.
+    pub(super) fn reads_live_ranges(&self) -> bool {
+        self.if_source_hash.is_none()
+            && self.selectors.as_deref().is_some_and(|selectors| selects_live_ranges(selectors, false))
+    }
+
     pub(super) fn browses_rust_module(&self) -> bool {
         self.path.ends_with(".rs")
             && self.intent.is_none()

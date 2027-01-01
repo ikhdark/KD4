@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::source::ModelFacts;
 use super::source::ModelStep;
 use super::source::Recording;
+use super::source::ReplyEnd;
 use super::source::TurnSource;
 use super::source::Usage;
 
@@ -130,7 +131,7 @@ pub(super) fn parse(text: &str, turn: Option<&str>) -> anyhow::Result<TurnSource
         }
         steps.push_back(ModelStep {
             items: request.produced,
-            usage: request.usage,
+            end: ReplyEnd::Completed(request.usage),
             delay: std::time::Duration::ZERO,
         });
         appended.push_back(request.appended);

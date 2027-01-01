@@ -221,7 +221,7 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
     });
     match (changed, merged_into) {
         (Some(changed), Some(_)) => {
-            before.entries.retain(|entry| changed.contains(&entry.path));
+            before.retain(&changed);
             paths.scopes = files(changed);
             paths.baseline = Some(Arc::new(before));
         }
@@ -630,6 +630,5 @@ pub(crate) async fn worker_handoff(
         required.add_worker_file(&root, name, &layouts);
     }
     let gap = within_limit(required.assess(session, turn, false)).await.map_or(Some(RuntimeGap::Unfinished), |assessed| assessed.gap);
-    let gap = gap.filter(|gap| matches!(gap, RuntimeGap::Uncovered(_) | RuntimeGap::Unfinished));
     WorkerCheck { contents, gap, layouts, moved: Vec::new() }
 }

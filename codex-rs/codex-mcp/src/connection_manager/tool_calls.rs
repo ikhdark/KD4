@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use super::McpConnectionManager;
+use crate::rmcp_client::CatalogUse;
 use crate::tools::ToolInfo;
 use anyhow::Context;
 use anyhow::Result;
@@ -146,9 +147,9 @@ impl McpConnectionManager {
         }
 
         let catalog = client
-            .settled_catalog()
+            .settled_catalog(CatalogUse::Call)
             .await
-            .ok_or_else(|| anyhow!("MCP tool catalog for `{server}` is not current; no call was sent"))?;
+            .map_err(|gap| anyhow!(gap.refusal(server, tool)))?;
         let contract = catalog
             .tools
             .iter()
@@ -185,12 +186,15 @@ impl McpConnectionManager {
             .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported output schema; no call was sent"))?;
         // Schema preparation can await a blocking worker. Do not send a call
         // under an approval checked against a catalog that has since changed.
-        let contract_is_current = || client.current_catalog().is_some_and(|current| {
+        let contract_is_current = || client.current_catalog(CatalogUse::Call).is_ok_and(|current| {
             Arc::ptr_eq(&current, &catalog)
                 || current.tools.iter().find(|entry| entry.tool.name == tool)
                     .is_some_and(|entry| mcp_tool_contract_matches(contract, entry))
         });
-        client.settled_catalog().await;
+        client
+            .settled_catalog(CatalogUse::Call)
+            .await
+            .map_err(|gap| anyhow!(gap.refusal(server, tool)))?;
         if !contract_is_current() {
             return Err(anyhow!("MCP tool catalog for `{server}` changed before dispatch; no call was sent"));
         }

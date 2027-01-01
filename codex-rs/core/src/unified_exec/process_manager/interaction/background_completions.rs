@@ -97,6 +97,7 @@ impl UnifiedExecProcessManager {
                 input: "",
                 close_stdin: false,
                 acknowledge_only: false,
+                until_exit: false,
                 yield_time_ms: MIN_YIELD_TIME_MS,
                 max_output_tokens: Some(max_output_tokens),
                 truncation_policy,

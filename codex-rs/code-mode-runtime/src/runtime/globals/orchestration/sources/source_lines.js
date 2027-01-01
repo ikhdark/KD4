@@ -109,7 +109,7 @@ async function completeLiveLines(evidence, requested, { path, dispatch, reserve,
         const row = page?.results?.[0], range = row?.canonical_range;
         if (page?.tool_failure || liveFileRevision(page) !== revision ||
             page.path !== initial.path || page.canonical_uri !== initial.canonical_uri ||
-            page.file_bytes !== initial.file_bytes ||
+            liveFileLength(page) !== liveFileLength(initial) ||
             page.retained_artifact_complete !== false || page.results?.length !== 1 ||
             row?.selector_index !== 0 || !same(row.selector, selector) ||
             row.status !== SelectorStatus.Ok || range?.start !== offset ||

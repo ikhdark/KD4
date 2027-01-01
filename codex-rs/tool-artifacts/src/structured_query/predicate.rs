@@ -86,6 +86,30 @@ impl Predicate {
         }
         Ok(())
     }
+    /// The outcome if the `known` pointers of `row` settle it, whatever the other fields hold.
+    pub(super) fn decided(&self, row: &Value, patterns: &Patterns, known: &[&str]) -> Option<bool> {
+        // `stop` from any item settles the list; the opposite needs every item.
+        let list = |items: &[Self], stop: bool| {
+            let mut settled = true;
+            for item in items {
+                match item.decided(row, patterns, known) {
+                    Some(outcome) if outcome == stop => return Some(stop),
+                    Some(_) => {}
+                    None => settled = false,
+                }
+            }
+            settled.then_some(!stop)
+        };
+        match self {
+            Self::All { all } => list(all, false),
+            Self::Any { any } => list(any, true),
+            Self::Not { not } => not.decided(row, patterns, known).map(|outcome| !outcome),
+            Self::Regex { pointer, .. } | Self::In { pointer, .. }
+            | Self::Leaf(Filter { pointer, .. }) | Self::Equality { eq: Filter { pointer, .. } } =>
+                known.contains(&pointer.as_str()).then(|| self.accepts(row, patterns).ok()).flatten(),
+        }
+    }
+
     pub(super) fn accepts(&self, row: &Value, patterns: &Patterns) -> Result<bool> {
         match self {
             Self::All { all } => {

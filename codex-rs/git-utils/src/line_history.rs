@@ -33,8 +33,9 @@ use mapping::LineSegment;
 pub use mapping::SegmentKind;
 
 pub const MAX_HISTORY_RANGES: usize = 64;
-/// Hunk text of one call when the caller names no budget.
-pub const DEFAULT_HISTORY_PATCH_BYTES: usize = 16 * 1024;
+/// Commits whose hunks one call may ask for by hash.
+pub const MAX_HISTORY_COMMITS: usize = 64;
+/// Hunk text of one call; a caller can only ask for less.
 pub const MAX_HISTORY_PATCH_BYTES: usize = 128 * 1024;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
@@ -54,6 +55,7 @@ const PAST_END: &str = "the range ends after the last line; line_count is the le
 const NOT_AT_COMMIT: &str = "the file exists neither in the working tree nor at the resolved commit";
 const NO_COMMITS: &str = "Git returned no history for the committed line spans";
 const SEARCH_STOPPED: &str = "the moved-text search was incomplete; some committed origins may be missing";
+const COMMIT_FORM: &str = "commits needs at most 64 full commit hashes, as returned in commit_oid";
 const DELETED_FILE: &str = "the file is deleted in the working tree; lines are counted at the resolved commit";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,6 +68,8 @@ pub struct HistoryRange {
 
 pub struct LineHistoryRequest {
     pub ranges: Vec<HistoryRange>,
+    /// Only these commits get hunk text; empty means every commit.
+    pub commits: Vec<String>,
     pub max_patch_bytes: usize,
 }
 
@@ -98,10 +102,17 @@ pub struct HistoryCommit {
     pub commit_oid: String,
     pub date: String,
     pub subject: String,
-    /// Absent when the hunks did not fit the byte budget; `hunk_bytes` is their size.
+    /// Absent when the hunks did not fit the byte budget or the caller chose other commits;
+    /// `hunk_bytes` is their size. Never a clipped diff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hunks: Option<String>,
     pub hunk_bytes: usize,
+}
+
+impl HistoryCommit {
+    fn is(&self, oid: &str) -> bool {
+        self.commit_oid.eq_ignore_ascii_case(oid)
+    }
 }
 
 #[derive(Serialize)]
@@ -133,6 +144,9 @@ pub struct LineHistoryResult {
     /// Optional hunk text is budgeted independently.
     pub history_complete: bool,
     pub rows: Vec<LineHistoryRow>,
+    /// Commits the caller chose that no row lists, so their hunks are not in this answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commits_not_found: Vec<String>,
     pub unavailable_reason: Option<String>,
 }
 
@@ -145,6 +159,9 @@ pub async fn line_history(
     if request.ranges.is_empty() || request.ranges.len() > MAX_HISTORY_RANGES {
         return Err(format!("line history requires 1-{MAX_HISTORY_RANGES} ranges"));
     }
+    if request.commits.len() > MAX_HISTORY_COMMITS || !request.commits.iter().all(|oid| valid_oid(oid)) {
+        return Err(COMMIT_FORM.into());
+    }
     spawn_git_read(move |control| {
         let mut result = LineHistoryResult {
             repository_root: None,
@@ -152,9 +169,10 @@ pub async fn line_history(
             shallow: false,
             history_complete: false,
             rows: Vec::new(),
+            commits_not_found: Vec::new(),
             unavailable_reason: None,
         };
-        if let Err(error) = capture(&cwd, request.ranges, request.max_patch_bytes, &mut result, control) {
+        if let Err(error) = capture(&cwd, request, &mut result, control) {
             result.rows.clear();
             result.unavailable_reason = Some(error);
         }
@@ -175,11 +193,11 @@ struct Baseline {
 
 fn capture(
     cwd: &Path,
-    ranges: Vec<HistoryRange>,
-    max_patch_bytes: usize,
+    request: LineHistoryRequest,
     result: &mut LineHistoryResult,
     control: &GitCommandControl,
 ) -> Result<(), String> {
+    let LineHistoryRequest { ranges, commits: mut chosen, max_patch_bytes } = request;
     let root = repository_root(cwd, control)?;
     result.repository_root = Some(root.clone());
     let commit = resolve_read_revision(&root, BASELINE_REVISION, control)?;
@@ -222,7 +240,9 @@ fn capture(
         return Err("line history did not answer every range".into());
     }
     result.history_complete = !result.shallow && result.rows.iter().all(|row| row.commits_complete);
-    fit_hunks(&mut result.rows, max_patch_bytes);
+    fit_hunks(&mut result.rows, &chosen, max_patch_bytes);
+    chosen.retain(|oid| !result.rows.iter().flat_map(|row| &row.commits).any(|commit| commit.is(oid)));
+    result.commits_not_found = chosen;
     Ok(())
 }
 
@@ -425,20 +445,41 @@ fn committed_spans(segments: &[LineSegment]) -> Vec<LineSpan> {
     own.into_iter().chain(moved).collect()
 }
 
-/// Share the byte budget between the rows, newest commits first. Hunks are kept whole.
-fn fit_hunks(rows: &mut [LineHistoryRow], budget: usize) {
+/// Share the byte budget between the rows, newest commits first, then give what is left to
+/// the hunks that missed their row's share. Hunks are kept whole.
+fn fit_hunks(rows: &mut [LineHistoryRow], chosen: &[String], budget: usize) {
+    let rows = rows
+        .iter_mut()
+        .map(|row| {
+            let (wanted, other) = row
+                .commits
+                .iter_mut()
+                .partition::<Vec<_>, _>(|commit| chosen.is_empty() || chosen.iter().any(|oid| commit.is(oid)));
+            other.into_iter().for_each(|commit| commit.hunks = None);
+            wanted
+        })
+        .filter(|wanted| !wanted.is_empty())
+        .collect::<Vec<_>>();
     let mut remaining = budget;
-    let mut waiting = rows.iter().filter(|row| !row.commits.is_empty()).count();
-    for row in rows.iter_mut().filter(|row| !row.commits.is_empty()) {
+    let mut waiting = rows.len();
+    let mut over = Vec::new();
+    for wanted in rows {
         let mut share = remaining / waiting;
         waiting -= 1;
-        for commit in &mut row.commits {
+        for commit in wanted {
             if commit.hunk_bytes <= share {
                 share -= commit.hunk_bytes;
                 remaining -= commit.hunk_bytes;
             } else {
-                commit.hunks = None;
+                over.push(commit);
             }
+        }
+    }
+    for commit in over {
+        if commit.hunk_bytes <= remaining {
+            remaining -= commit.hunk_bytes;
+        } else {
+            commit.hunks = None;
         }
     }
 }

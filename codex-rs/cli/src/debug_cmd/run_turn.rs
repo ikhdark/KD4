@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use codex_protocol::protocol::ReplayDisposition;
 use codex_utils_cli::CliConfigOverrides;
 use serde_json::json;
 
@@ -59,6 +60,13 @@ pub(crate) struct DebugRunTurnCommand {
     /// "workers": {"<task_name>": [[item, ...], ...]} answers the workers that the turn starts.
     /// {{<call ID>#<JSON pointer>}} inserts a value from an earlier JSON result of the same
     /// thread. Calls are call_<entry>_<item>, and call_<task_name>_<entry>_<item> in a worker.
+    ///
+    /// A reply that does not complete is {"items": [...], "close": 1012}, which closes the
+    /// connection with that code, {"items": [...], "close": "drop"}, which loses it, or
+    /// {"items": [...], "error": {"status": 503, "error": {"code": "server_is_overloaded"}}},
+    /// which sends this error event, with optional "headers". Without items it ends before the
+    /// response starts. Add an entry for each request that recovery should send. See
+    /// /interruptions, /end/replay_disposition and reply_end in /requests/items.
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 
@@ -240,6 +248,16 @@ impl Drop for IsolatedHome {
 /// Shape shared by every document, so that a pointer resolves even in a failed run.
 const DOCUMENT_SCHEMA: &str = "kd4_offline_turn_v1";
 
-fn end_value(end: EndState, detail: Option<String>) -> serde_json::Value {
-    json!({"state": end.as_str(), "finished": end.finished(), "detail": detail})
+/// A missing replay disposition means that the turn reported none, not that sending again is safe.
+fn end_value(
+    end: EndState,
+    detail: Option<String>,
+    replay_disposition: Option<ReplayDisposition>,
+) -> serde_json::Value {
+    json!({
+        "state": end.as_str(),
+        "finished": end.finished(),
+        "detail": detail,
+        "replay_disposition": replay_disposition,
+    })
 }

@@ -53,7 +53,6 @@ pub(super) async fn read_ranges(
     ).await?;
     let mut result = deliver(invocation, output).await?;
     if let Some(scan) = scan
-        && result.value()["file_bytes"].as_u64().is_some_and(|size| size > super::MAX_FILE_BYTES as u64)
         && let Some(read) = scan.delivered(result.value())
     {
         result = result.with_sampling_request_signal(serde_json::json!({"live_line_read": read}));

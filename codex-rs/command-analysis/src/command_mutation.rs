@@ -8,6 +8,7 @@ mod workspace_access;
 
 pub use git_reads::command_is_read_only_git;
 pub use git_reads::command_reads_repository_history;
+pub(crate) use git_reads::git_argv_only_observes;
 pub use workspace_access::CommandWorkspaceAccess;
 pub use workspace_access::command_workspace_access;
 use format_check::is_format_only_tokens;

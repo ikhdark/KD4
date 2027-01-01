@@ -54,7 +54,7 @@ impl Command {
             let run = process.launch.runs.last()?;
             let asked = process.asked.iter().max_by_key(|asked| asked.at).map(AsRef::as_ref);
             let started = Started { command: self, process, index, asked };
-            (!matches!(run.code, Code::Unknown) && !self.forwards_entry(index)
+            (!matches!(run.code, Code::Unknown | Code::Installed) && !self.forwards_entry(index)
                 && self.outcome(process) == Outcome::Passed && started.result(run).is_ok())
                 .then(|| run.text.clone())
         })
@@ -295,6 +295,7 @@ impl Started<'_> {
                 (files.contains(&edit.key) || named || edit.is_run_directly_by(words)).then(|| result(current))
             }
             Code::Unknown => (current && edit.is_near(&run.place)).then_some(Err(Miss::Unseen)),
+            Code::Installed => None,
         }
     }
 

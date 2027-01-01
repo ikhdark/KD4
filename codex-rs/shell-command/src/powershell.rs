@@ -22,8 +22,10 @@ use crate::shell_detect::is_pwsh_executable;
 pub use script_wrapping::NATIVE_EXIT_CODE_EPILOGUE;
 pub use script_wrapping::NATIVE_EXIT_CODE_PROLOGUE;
 pub use script_wrapping::UTF8_OUTPUT_PREFIX;
+pub use script_wrapping::exit_deciding_powershell_pipeline;
 pub use script_wrapping::prefix_powershell_script_with_utf8;
 pub use script_wrapping::preserve_powershell_native_exit_code;
+pub use script_wrapping::report_powershell_native_exit_code;
 pub use script_wrapping::script_with_native_exit_code;
 pub use script_wrapping::script_with_utf8_output;
 pub(crate) use native_executable::trusted_native_executable;
@@ -37,7 +39,7 @@ use native_executable::same_windows_path;
 use native_executable::uses_legacy_windows_native_arguments;
 use script_wrapping::has_powershell_preamble;
 
-/// One command invocation of bare words and literal single-quoted strings: no
+/// One command invocation of bare words and literal quoted strings: no escapes,
 /// expansion, grouping, operators, redirection, comments or statement breaks,
 /// and no preamble keyword whose placement rules a prologue would break.
 fn is_plain_powershell_command_line(script: &str) -> bool {
@@ -45,29 +47,34 @@ fn is_plain_powershell_command_line(script: &str) -> bool {
     if script.is_empty() || has_powershell_preamble(script) {
         return false;
     }
-    let mut in_single_quote = false;
-    for ch in script.chars() {
+    let mut quote = None;
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
         // PowerShell treats smart quotes as delimiters, even when mixed with ASCII quotes.
         // Leave such scripts unchanged rather than treating the enclosed syntax as literal.
         if matches!(ch, '\u{2018}'..='\u{201f}') {
             return false;
         }
-        if in_single_quote {
+        if let Some(open) = quote {
             match ch {
-                '\'' => in_single_quote = false,
                 '\n' | '\r' => return false,
+                '$' | '`' if open == '"' => return false,
+                '"' if open == '"' && chars.peek() == Some(&'"') => return false,
+                _ if ch == open => quote = None,
                 _ => {}
             }
             continue;
         }
         match ch {
-            '\'' => in_single_quote = true,
-            '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '@' | '#'
+            // A doubled quote is an escape, as above, or an empty argument that is easily lost.
+            '"' if chars.peek() == Some(&'"') => return false,
+            '\'' | '"' => quote = Some(ch),
+            '`' | '$' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '@' | '#'
             | ',' | '[' | ']' | '\n' | '\r' => return false,
             _ => {}
         }
     }
-    !in_single_quote
+    quote.is_none()
 }
 
 struct ExtractedPowershellCommand<'a> {

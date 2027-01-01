@@ -273,6 +273,7 @@ impl WriteStdinHandler {
                 input: &args.chars,
                 close_stdin: args.close_stdin,
                 acknowledge_only: args.acknowledge_only,
+                until_exit: args.intent().passive && args.wait_for_output == Some(false),
                 yield_time_ms,
                 max_output_tokens: args.max_output_tokens,
                 truncation_policy: turn.model_info.truncation_policy.into(),

@@ -13,6 +13,12 @@ function liveFileRevision(read) {
     return read.file_revision;
 }
 
+// The file length at that revision. A page of a file that grew while it was
+// read ends earlier, at file_bytes.
+function liveFileLength(read) {
+  return read.grown_to_bytes ?? read.file_bytes;
+}
+
 function readIdentity(read) {
   const revision = liveFileRevision(read);
   return revision === undefined ? { source_sha256: read.source_sha256 } : { file_revision: revision };

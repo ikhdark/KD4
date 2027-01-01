@@ -128,6 +128,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
             };
             let original = input.clone();
             let (declared_id, patch) = operations::split(input)?;
+            let is_declared = declared_id.is_some();
             let operation_id = declared_id.unwrap_or_else(|| invocation.call_id.clone());
             let binding =
                 operations::binding(original, &invocation.step_context.environments);
@@ -165,6 +166,9 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 let receipt = match &mut result {
                     Ok(output) => {
                         output.operation_id = operation_id;
+                        if is_declared {
+                            output.bind_to_declared_operation();
+                        }
                         Some(output.structured_result())
                     }
                     Err(_) if cancelled_waiting_for_workspace => {
@@ -365,7 +369,7 @@ impl ApplyPatchHandler {
                 Ok(permit) => permit,
                 // Keep the text: sending it again costs the model as much as writing it did. A retry is
                 // kept as it was submitted, with its amendments, so it gets an id of its own.
-                Err(PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message)))
+                Err(PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message) | AdmissionRefusal::Unanswered(message)))
                     if retry_id.is_some() || retries::can_offer_retry(&requested_hunks, false) =>
                 {
                     let kept = match &retry_id {

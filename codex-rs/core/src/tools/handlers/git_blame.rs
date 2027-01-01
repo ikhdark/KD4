@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use codex_git_utils::DEFAULT_HISTORY_PATCH_BYTES;
 use codex_git_utils::HistoryRange;
 use codex_git_utils::LineHistoryRequest;
 use codex_git_utils::LineHistoryStatus;
+use codex_git_utils::MAX_HISTORY_COMMITS;
 use codex_git_utils::MAX_HISTORY_PATCH_BYTES;
 use codex_git_utils::MAX_HISTORY_RANGES;
 use codex_git_utils::SegmentKind;
@@ -29,11 +29,11 @@ use crate::tools::registry::ToolExecutor;
 
 const GIT_BLAME_DESCRIPTION: &str = concat!(
     "To check why lines exist before removing or weakening them, pass every {path,start,end} of the edit in ranges. ",
-    "Each row then answers separately: the commits that touched the range (newest first: hash, date, subject, hunks), following renames and text moved or split from another file. ",
+    "Each row then answers separately: the commits that touched the range (newest first: commit_oid, date, subject, hunk_bytes, hunks), following renames and text moved or split from another file. ",
     "Its lines count in the working tree and are compared with HEAD, returned as commit_oid. segments say which lines are unchanged, edited, added, removed or moved_or_copied. ",
     "New files, uncommitted lines and bad ranges are answers (status), not failures. ",
     "history_complete excludes shallow history, unanswered rows, incomplete move searches and omitted commits. ",
-    "Move matching is heuristic; hunk text has a separate byte budget. ",
+    "Move matching is heuristic. hunks is one diff string, whole or absent: absent means over the byte budget or not in commits. ",
     "Files with filter/working-tree-encoding/ident attributes are unavailable. ",
     "A missing repository or object is an explicit unavailable_reason, not a no-change result. ",
     "No fetching, filters/textconv, hooks, writes to the repository or author-intent inference. ",
@@ -45,10 +45,12 @@ const GIT_BLAME_START_DESCRIPTION: &str = "First line, inclusive, one-based.";
 const GIT_BLAME_END_DESCRIPTION: &str = "Last line, inclusive.";
 const GIT_BLAME_RANGES_DESCRIPTION: &str = "1-64 line ranges whose commit history to return.";
 const GIT_BLAME_PATCH_BYTES_DESCRIPTION: &str =
-    "Hunk bytes shared by all rows; default 16384, at most 131072. Hunks that do not fit are left out whole; hunk_bytes keeps their size.";
+    "Hunk bytes shared by all rows; default and maximum 131072. Hunks that do not fit are left out whole; hunk_bytes keeps their size.";
+const GIT_BLAME_COMMITS_DESCRIPTION: &str =
+    "Up to 64 full commit_oid values that alone get hunks, to fetch hunks of at most 131072 bytes that an earlier answer left out. Values no row lists come back in commits_not_found.";
 const GIT_BLAME: &str = "inspect_git/blame";
 const CANCELLED: &str = "inspect_git/blame was cancelled; it writes nothing";
-const _: () = assert!(MAX_HISTORY_RANGES == 64 && DEFAULT_HISTORY_PATCH_BYTES == 16384 && MAX_HISTORY_PATCH_BYTES == 131072);
+const _: () = assert!(MAX_HISTORY_RANGES == 64 && MAX_HISTORY_COMMITS == 64 && MAX_HISTORY_PATCH_BYTES == 131072);
 
 pub(crate) struct GitBlameHandler;
 
@@ -56,6 +58,8 @@ pub(crate) struct GitBlameHandler;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     ranges: Vec<HistoryRange>,
+    #[serde(default)]
+    commits: Vec<String>,
     max_patch_bytes: Option<usize>,
 }
 
@@ -66,6 +70,7 @@ fn output_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{
         "repository_root":nullable_string,"commit_oid":nullable_string,
         "shallow":{"type":"boolean"},"history_complete":{"type":"boolean"},"unavailable_reason":nullable_string,
+        "commits_not_found":{"type":"array","items":{"type":"string"}},
         "rows":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{
             "path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},
             "status":{"type":"string","enum":LineHistoryStatus::ALL},
@@ -104,6 +109,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                     ("start".into(), JsonSchema::integer(Some(GIT_BLAME_START_DESCRIPTION.into()))),
                     ("end".into(), JsonSchema::integer(Some(GIT_BLAME_END_DESCRIPTION.into()))),
                 ]), Some(vec!["path".into(), "start".into(), "end".into()]), Some(false.into())), Some(GIT_BLAME_RANGES_DESCRIPTION.into())) }),
+                ("commits".into(), JsonSchema { max_items: Some(MAX_HISTORY_COMMITS as u64), ..JsonSchema::array(JsonSchema::string(None), Some(GIT_BLAME_COMMITS_DESCRIPTION.into())) }),
                 ("max_patch_bytes".into(), JsonSchema { minimum: Some(0.into()), ..JsonSchema::integer(Some(GIT_BLAME_PATCH_BYTES_DESCRIPTION.into())) }),
             ]), Some(vec!["ranges".into()]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(output_schema()).into()),
@@ -119,7 +125,8 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
             let cwd = prepare_git_read(&invocation, GIT_BLAME).await?;
             let history = codex_git_utils::line_history(cwd, LineHistoryRequest {
                 ranges: args.ranges,
-                max_patch_bytes: args.max_patch_bytes.unwrap_or(DEFAULT_HISTORY_PATCH_BYTES).min(MAX_HISTORY_PATCH_BYTES),
+                commits: args.commits,
+                max_patch_bytes: args.max_patch_bytes.unwrap_or(MAX_HISTORY_PATCH_BYTES).min(MAX_HISTORY_PATCH_BYTES),
             });
             let history = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(CANCELLED.into())),

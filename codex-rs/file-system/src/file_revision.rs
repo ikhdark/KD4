@@ -1,4 +1,49 @@
-//! Owns the results that tie file bytes to the exact revision they were read from.
+//! Owns the results that tie file bytes to the exact revision they were read from, and the form of its token.
+
+use std::fmt;
+
+use crate::NativeFileIdentity;
+
+/// One opened file object and its metadata, behind the opaque revision token.
+pub struct FileRevision {
+    pub identity: NativeFileIdentity,
+    pub length: u64,
+    pub created: u64,
+    pub written: u64,
+    pub changed: i64,
+    pub attributes: u32,
+}
+
+impl fmt::Display for FileRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "v2:{:x}:{:032x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+            self.identity.volume_serial_number,
+            u128::from_be_bytes(self.identity.file_id),
+            self.length,
+            self.created,
+            self.written,
+            self.changed,
+            self.attributes
+        )
+    }
+}
+
+impl FileRevision {
+    /// Whether two tokens name the same file object by volume, file ID and creation time, whatever
+    /// its length and times are now. Says nothing about content. False for a token of another form.
+    pub fn same_file(left: &str, right: &str) -> bool {
+        fn object(token: &str) -> Option<[&str; 3]> {
+            let fields = token.strip_prefix("v2:")?.split(':').collect::<Vec<_>>();
+            let &[volume, id, _length, created, _written, _changed, _attributes] = fields.as_slice() else {
+                return None;
+            };
+            Some([volume, id, created])
+        }
+        object(left).is_some_and(|left| Some(left) == object(right))
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileRangeRead {

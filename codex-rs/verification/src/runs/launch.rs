@@ -80,6 +80,8 @@ pub(super) enum Code {
     Open { files: BTreeSet<String>, words: Words, endings: &'static [&'static str] },
     /// Nothing shows which files it uses.
     Unknown,
+    /// An installed tool that was given nothing of the project. What it prints is still its own.
+    Installed,
 }
 
 /// Files that a program loads, all by their keys.

@@ -15,6 +15,7 @@ use std::sync::TryLockError;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::script_commands::LastPipeline;
 use crate::script_commands::ScriptCommands;
 use crate::script_commands::Statement;
 use crate::shell_detect::installed_pwsh_path;
@@ -432,8 +433,8 @@ pub(crate) fn try_parse_powershell_ast_commands(
 /// What a valid script starts, for recognition. Never use it for safety or direct execution.
 pub(crate) fn powershell_script_commands(executable: &str, script: &str) -> Option<ScriptCommands> {
     match parse_with_powershell_ast(executable, script) {
-        PowershellParseOutcome::Analysis(PowershellParseAnalysis { commands, statements, .. }) => {
-            Some(ScriptCommands { commands, statements })
+        PowershellParseOutcome::Analysis(PowershellParseAnalysis { commands, statements, last_pipeline, .. }) => {
+            Some(ScriptCommands { commands, statements, last_pipeline })
         }
         PowershellParseOutcome::Unsupported(script) => Some(script),
         PowershellParseOutcome::SyntaxError(_) | PowershellParseOutcome::Failed => None,
@@ -451,6 +452,7 @@ pub struct PowershellDirectArgvCandidate {
 pub(crate) struct PowershellParseAnalysis {
     pub commands: Vec<Vec<String>>,
     pub statements: Vec<Statement>,
+    pub last_pipeline: LastPipeline,
     pub direct_argv: Option<PowershellDirectArgvCandidate>,
     /// Resource inspection only; not a direct-execution or runner-receipt proof.
     pub inspection_argv: Option<Vec<String>>,
@@ -515,9 +517,17 @@ impl PowershellParseOutcome {
             commands.capacity() * std::mem::size_of::<Vec<String>>()
                 + commands.iter().map(argv_size).sum::<usize>()
         }
+        fn pipeline_size(pipeline: &LastPipeline) -> usize {
+            pipeline.iter().map(|words| {
+                std::mem::size_of::<Vec<Option<String>>>()
+                    + words.capacity() * std::mem::size_of::<Option<String>>()
+                    + words.iter().flatten().map(String::capacity).sum::<usize>()
+            }).sum()
+        }
         match self {
             Self::Analysis(analysis) => {
                 commands_size(&analysis.commands)
+                    + pipeline_size(&analysis.last_pipeline)
                     + analysis.statements.capacity() * std::mem::size_of::<Statement>()
                     + analysis.inspection_argv.as_ref().map_or(0, argv_size)
                     + analysis.direct_argv.as_ref().map_or(0, |candidate| {
@@ -528,6 +538,7 @@ impl PowershellParseOutcome {
             }
             Self::Unsupported(script) => {
                 commands_size(&script.commands)
+                    + pipeline_size(&script.last_pipeline)
                     + script.statements.capacity() * std::mem::size_of::<Statement>()
             }
             Self::SyntaxError(diagnostic) => diagnostic.capacity(),

@@ -37,6 +37,8 @@ pub struct UnifiedExecRequest {
     /// approval caching when `command` contains an encoded runtime payload.
     pub command_for_approval: Vec<String>,
     pub shell_wrapper_is_owned: bool,
+    /// Its last search decides the exit code, so the launch has to report that code exactly.
+    pub ends_with_search: bool,
 
     pub normalization_cwd: std::path::PathBuf,
 
@@ -96,6 +98,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
                 env: &env,
                 approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
                 proof_cwd: &req.normalization_cwd,
+                ends_with_search: req.ends_with_search,
             })
             .await
         } else {

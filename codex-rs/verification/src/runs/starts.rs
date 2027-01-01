@@ -15,10 +15,19 @@ use super::launch::Files;
 use super::names;
 use super::names::file_key;
 use super::names::keys;
+use super::packages::is_installed;
 use super::script::Loaded;
 
 pub(super) fn existing(folder: &Path, name: &str) -> Option<PathBuf> {
     std::path::absolute(folder.join(name)).ok().filter(|file| file.is_file())
+}
+
+/// Whether an argument, or the value of an option, is a file or folder that no package manager installed.
+pub(super) fn names_own_path(arg: &str, folder: &Path) -> bool {
+    let value = arg.split_once('=').map(|(_, value)| value);
+    std::iter::once(arg).chain(value).filter(|name| !name.is_empty()).any(|name| {
+        std::path::absolute(folder.join(name)).is_ok_and(|path| path.exists() && !is_installed(&path))
+    })
 }
 
 /// Whether a command that looks like a test starts a script of the project after all: a folder above

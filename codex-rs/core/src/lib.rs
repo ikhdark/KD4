@@ -162,7 +162,7 @@ pub use client::validate_request_effort_for_model;
 pub use client::X_CODEX_INSTALLATION_ID_HEADER;
 pub use client::X_CODEX_ROUTING_HINT_HEADER;
 pub use client::X_CODEX_TURN_METADATA_HEADER;
-pub use codex_model_client::{ScriptedModel, ScriptedReply, ScriptedReplyFuture, ScriptedRequest};
+pub use codex_model_client::{ScriptedInterruption, ScriptedModel, ScriptedReply, ScriptedReplyFuture, ScriptedRequest};
 pub use client_common::Prompt;
 pub use client_common::ResponseEvent;
 pub use client_common::ResponseStream;

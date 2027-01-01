@@ -30,6 +30,7 @@ pub use model::ProjectsPage;
 /// Preferred entrypoint: owns configuration and metrics.
 pub use runtime::StateRuntime;
 pub use runtime::InputReceipt;
+pub use runtime::check_queue_db_authority;
 pub use runtime::connect_sqlite_pool_with_retry;
 
 pub use audit::ThreadStateAuditRow;
@@ -57,6 +58,7 @@ pub use runtime::ExplicitThreadGitFields;
 pub use runtime::LOG_DB_LABEL;
 pub use runtime::LogReader;
 pub use runtime::PROJECT_NOT_FOUND;
+pub use runtime::QUEUE_DB_LABEL;
 pub use runtime::RemoteControlEnrollmentRecord;
 pub use runtime::RuntimeDbBackup;
 pub use runtime::RuntimeDbPath;
@@ -85,6 +87,8 @@ pub use runtime::is_project_move_error;
 pub use runtime::is_sqlite_corruption_error;
 pub use runtime::logs_db_path;
 pub use runtime::project_not_found;
+pub use runtime::queue_db_is_required;
+pub use runtime::queue_db_path;
 pub use runtime::runtime_db_path_for_corruption_error;
 pub use runtime::runtime_db_paths;
 pub use runtime::sqlite_error_detail_is_corruption;

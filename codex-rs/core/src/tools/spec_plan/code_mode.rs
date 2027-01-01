@@ -27,7 +27,8 @@ use eager_contract::shorten_eager_contract;
 const NATIVE_LINE_HISTORY: &str = concat!(
     "- For line history, use one `inspect_git` operation `blame` with `ranges: [{path,start,end}, ...]` per batch. ",
     "Use repository-relative paths and one-based inclusive working-tree lines. ",
-    "Check history_complete and individual rows for gaps.",
+    "Check history_complete and individual rows for gaps. ",
+    "A row's commits hold commit_oid, date, subject and hunks: one diff string, absent when over budget; `commits: [commit_oid]` gets it if hunk_bytes is at most 131072.",
 );
 const NATIVE_GIT_DIFF: &str = concat!(
     "- For tracked changes use `inspect_git` operation `diff` with `comparison`: `unstaged`, `staged` or `revisions` (base and head). ",

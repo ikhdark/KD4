@@ -10,6 +10,9 @@ use codex_file_system::FILE_READ_CHUNK_SIZE;
 use codex_file_system::FileRangeChanged;
 use crate::regular_file;
 
+/// How often a page that names no revision is read again when a writer changed the file during it.
+const UNPINNED_RANGE_ATTEMPTS: usize = 8;
+
 /// No persistent handles or retained file bytes: each page reopens under its
 /// caller's policy, compares the revision, and reads only the bounded range.
 /// Default sharing never blocks other processes' writers or deleters, so a
@@ -24,6 +27,24 @@ pub(super) fn read_file_range_sync(
     expected: Option<&str>,
     cancel: &CancellationToken,
 ) -> io::Result<codex_file_system::FileRangeRead> {
+    // Each attempt is a complete page under the same rules, never a looser one.
+    let attempts = if expected.is_some() { 1 } else { UNPINNED_RANGE_ATTEMPTS };
+    for _ in 0..attempts {
+        if let Some(read) = read_stable_range(path, start, len, expected, cancel)? {
+            return Ok(read);
+        }
+    }
+    Err(io::Error::other(FileRangeChanged::DuringPage))
+}
+
+/// One attempt. `None` reports a change while the page was read.
+fn read_stable_range(
+    path: &Path,
+    start: u64,
+    len: usize,
+    expected: Option<&str>,
+    cancel: &CancellationToken,
+) -> io::Result<Option<codex_file_system::FileRangeRead>> {
     check_file_system_cancelled(cancel)?;
     let (file, metadata) = regular_file::open_sync(path)?;
     let revision = file_range_revision(&file, &metadata)?;
@@ -45,13 +66,13 @@ pub(super) fn read_file_range_sync(
         read == read_len && read_full_at(&file, start, &mut check)? == read_len && bytes == check;
     check_file_system_cancelled(cancel)?;
     if !agreed || revision != file_range_revision(&file, &file.metadata()?)? {
-        return Err(io::Error::other(FileRangeChanged::DuringPage));
+        return Ok(None);
     }
-    Ok(codex_file_system::FileRangeRead {
+    Ok(Some(codex_file_system::FileRangeRead {
         bytes,
         file_bytes: metadata.len(),
         revision,
-    })
+    }))
 }
 
 /// Fill `buffer` from `offset`, stopping early only at end of file.
@@ -269,16 +290,15 @@ fn file_range_revision(file: &std::fs::File, metadata: &std::fs::Metadata) -> io
     }
     // SAFETY: the successful call initialized the output.
     let basic = unsafe { basic.assume_init() };
-    Ok(format!(
-        "v2:{:x}:{:032x}:{:x}:{:x}:{:x}:{:x}:{:x}",
-        identity.volume_serial_number,
-        u128::from_be_bytes(identity.file_id),
-        metadata.len(),
-        metadata.creation_time(),
-        metadata.last_write_time(),
-        basic.ChangeTime,
-        basic.FileAttributes
-    ))
+    Ok(codex_file_system::FileRevision {
+        identity,
+        length: metadata.len(),
+        created: metadata.creation_time(),
+        written: metadata.last_write_time(),
+        changed: basic.ChangeTime,
+        attributes: basic.FileAttributes,
+    }
+    .to_string())
 }
 
 struct NativeFileState {

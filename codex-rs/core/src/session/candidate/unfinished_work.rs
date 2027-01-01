@@ -100,8 +100,11 @@ impl UnfinishedWork {
         if self.seen().asked.is_empty() {
             return false;
         }
+        let files = files.into_iter().collect::<BTreeSet<_>>();
+        let count = files.len();
+        // One that cannot be read now is missing here, and nobody knows that it is the same.
         let now = content_digests(files).await;
-        !now.is_empty() && unchanged(&now, &self.seen().asked).count() == now.len()
+        count > 0 && unchanged(&now, &self.seen().asked).count() == count
     }
 
     fn saved(&self) -> Option<Value> {

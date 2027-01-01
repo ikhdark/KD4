@@ -12,6 +12,7 @@ use super::TrustedPowershellHost;
 use super::encode_powershell_base64;
 use super::windows_process;
 use super::windows_process::Child;
+use crate::script_commands::LastPipeline;
 use crate::script_commands::ScriptCommands;
 use crate::script_commands::Statement;
 use crate::shell_detect::installed_pwsh_path;
@@ -411,6 +412,8 @@ struct PowershellParserResponse {
     #[serde(default)]
     statements: Vec<Statement>,
     #[serde(default)]
+    last_pipeline: LastPipeline,
+    #[serde(default)]
     standalone_command: bool,
     direct_argv: Option<Vec<String>>,
     #[serde(default)]
@@ -461,6 +464,7 @@ impl PowershellParserResponse {
                 PowershellParseOutcome::Analysis(PowershellParseAnalysis {
                     commands: self.commands,
                     statements: self.statements,
+                    last_pipeline: self.last_pipeline,
                     direct_argv,
                     inspection_argv,
                     resolved_application: None,
@@ -469,6 +473,7 @@ impl PowershellParserResponse {
             ParserStatus::Ok | ParserStatus::Unsupported => PowershellParseOutcome::Unsupported(ScriptCommands {
                 commands: self.commands,
                 statements: self.statements,
+                last_pipeline: self.last_pipeline,
             }),
             ParserStatus::ParseErrors => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())

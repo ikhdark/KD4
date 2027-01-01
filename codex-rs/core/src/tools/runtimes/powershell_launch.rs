@@ -8,6 +8,7 @@ use codex_shell_command::powershell::extract_powershell_command;
 use codex_shell_command::powershell::prefix_powershell_script_with_utf8;
 use codex_shell_command::powershell::preserve_powershell_native_exit_code;
 use codex_shell_command::powershell::prove_noprofile_powershell_command_as_direct_argv;
+use codex_shell_command::powershell::report_powershell_native_exit_code;
 
 pub(crate) async fn prove_noprofile_powershell_direct_argv_async(
     command: &[String],
@@ -31,6 +32,9 @@ pub(crate) struct ShellCommandPreparation<'a> {
     pub(crate) env: &'a HashMap<String, String>,
     pub(crate) approved_powershell_direct_argv: Option<&'a Vec<String>>,
     pub(crate) proof_cwd: &'a Path,
+    /// `pwsh` reports every failure as 1. A search that could not read a path must not look like one
+    /// that found nothing, so such a script keeps the code of its last native command.
+    pub(crate) ends_with_search: bool,
 }
 
 /// Prepares the shared PowerShell handoff used by direct shell and unified exec launches.
@@ -69,7 +73,11 @@ pub(crate) async fn prepare_shell_command(input: ShellCommandPreparation<'_>) ->
         [proof_command, command]
             .into_iter()
             .filter_map(|candidate| extract_powershell_command(candidate).map(|(_, script)| script))
-            .find_map(|script| preserve_powershell_native_exit_code(&prepared, script))
+            .find_map(|script| if input.ends_with_search {
+                report_powershell_native_exit_code(&prepared, script)
+            } else {
+                preserve_powershell_native_exit_code(&prepared, script)
+            })
             .unwrap_or(prepared)
     };
     if encoded {

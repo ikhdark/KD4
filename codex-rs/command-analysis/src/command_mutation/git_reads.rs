@@ -94,10 +94,10 @@ pub(super) fn git_argv_is_read_only(command: &[String], subcommand: &str, allow_
     }
 }
 
-/// Lease sharing only. Configured helpers (textconv, signature verifiers, clean
+/// Lease sharing, and the commands beside a search. Configured helpers (textconv, signature verifiers, clean
 /// filters) stay possible, so refuse just what argv itself asks for: a written
 /// file, a named program, or configuration that could supply either.
-pub(super) fn git_argv_only_observes(command: &[String]) -> bool {
+pub(crate) fn git_argv_only_observes(command: &[String]) -> bool {
     let Some((program, args)) = command.split_first() else {
         return false;
     };

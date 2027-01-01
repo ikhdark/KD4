@@ -18,6 +18,7 @@ pub use elicitation::elicitation_response_undelivered;
 pub use resource_client::McpResourceReadResult;
 pub use rmcp_client::DEFAULT_TOOL_TIMEOUT;
 pub use rmcp_client::MCP_SANDBOX_STATE_META_CAPABILITY;
+pub use rmcp_client::McpCatalogGap;
 pub use runtime::McpRuntimeContext;
 pub use runtime::SandboxState;
 pub use tools::ToolInfo;

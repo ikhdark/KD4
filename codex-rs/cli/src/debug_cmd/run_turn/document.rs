@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use codex_protocol::protocol::ReplayDisposition;
 use serde_json::Value;
 use serde_json::json;
 
@@ -24,11 +25,12 @@ const RUN_IDENTITY_FIELDS: [&str; 4] =
 /// Request members with an own digest.
 const SEPARATE_FIELDS: [&str; 3] = ["input", "instructions", "tools"];
 /// Diagnostic members that name one run or measure time.
-const RUN_FACTS: [&str; 8] = [
+const RUN_FACTS: [&str; 9] = [
     "call_id",
     "elapsed_ms",
     "operation_id",
     "physical_attempt_id",
+    "response_id",
     "sampling_request_id",
     "since_full_upload_ms",
     "turn_id",
@@ -68,7 +70,7 @@ impl EndState {
 
 /// The document of a run that could not report anything itself.
 pub(super) fn unavailable(end: EndState, detail: &str) -> Value {
-    json!({"schema": DOCUMENT_SCHEMA, "end": end_value(end, Some(detail.to_string()))})
+    json!({"schema": DOCUMENT_SCHEMA, "end": end_value(end, Some(detail.to_string()), None)})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +182,13 @@ impl Observed {
             self.prompt = prompt;
         }
         self.previous_input = input;
+    }
+
+    /// How the source ends its reply to the latest request.
+    pub(super) fn reply_end(&mut self, end: String) {
+        if let Some(request) = self.requests.last_mut() {
+            request["reply_end"] = Value::String(end);
+        }
     }
 
     /// One item that the turn added to its history.
@@ -299,7 +308,7 @@ impl Observed {
         };
         json!({
             "schema": DOCUMENT_SCHEMA,
-            "end": end_value(facts.end, facts.detail.map(|detail| normalizer.text(&detail))),
+            "end": end_value(facts.end, facts.detail.map(|detail| normalizer.text(&detail)), facts.replay_disposition),
             "source": {
                 "kind": if facts.recording.is_some() { "recording" } else { "script" },
                 "model": facts.model,
@@ -336,6 +345,8 @@ impl Observed {
                 "fired": diagnostics(&["steering"]),
                 "notices": self.notices,
             },
+            // Streams that stopped the turn. `/requests/items` also shows the ones it continued from.
+            "interruptions": diagnostics(&["sampling_stream_interrupted", "client_only_stream_interrupted"]),
             "gates": diagnostics(&["terminal_generation", "terminal_tool_call_refused"]),
             "relief": diagnostics(&["context_pressure_relief", "context_relief_outcome"]),
             "warnings": self.warnings,
@@ -352,6 +363,7 @@ impl Observed {
 pub(super) struct RunFacts {
     pub(super) end: EndState,
     pub(super) detail: Option<String>,
+    pub(super) replay_disposition: Option<ReplayDisposition>,
     pub(super) model: String,
     pub(super) tools: ToolSource,
     pub(super) tool_log: ToolLog,

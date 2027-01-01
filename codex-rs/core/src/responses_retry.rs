@@ -66,11 +66,13 @@ impl ResponsesRecoveryWait {
     }
 }
 
-/// A sampling stream whose outcome nobody knows, so nothing replays it.
-pub(crate) struct StoppedStream<'a> {
-    pub(crate) attempt: &'a ResponseAttemptIdentity,
+/// What is known about a request whose outcome stayed unknown.
+pub(crate) struct UnknownOutcome {
+    /// None when the send failed before a stream could name its attempt.
+    pub(crate) source: Option<ResponseAttemptIdentity>,
     pub(crate) trigger: RetryTrigger,
-    /// How the stream itself broke. None if the provider sent an error over an intact one.
+    pub(crate) http_status: Option<u16>,
+    /// None when the provider reported an error instead of losing the stream.
     pub(crate) failure: Option<RetryStreamFailure>,
 }
 
@@ -116,19 +118,15 @@ impl<'a> ResponsesStreamRetryState<'a> {
         self.failed_sampling_source = source;
     }
 
+    /// Every error that tells clients the outcome is unknown, whatever caused it.
     /// Only a stopped replay retains its failed stream's identity. Never
-    /// attribute a local error to the most recent dispatch on this turn.
-    pub(crate) fn stopped_sampling_stream(
-        &self,
-        error: &CodexErr,
-    ) -> Option<StoppedStream<'_>> {
-        let CodexErr::ResponseDispatchOutcomeUnknown { source } = error else {
-            return None;
-        };
-        Some(StoppedStream {
-            attempt: self.failed_sampling_source.as_ref()?,
-            trigger: retry_trigger(source),
-            failure: retry_stream_failure(source),
+    /// attribute an error to the most recent dispatch on this turn.
+    pub(crate) fn unknown_outcome(&self, error: &CodexErr) -> Option<UnknownOutcome> {
+        error.is_outcome_unknown().then(|| UnknownOutcome {
+            source: self.failed_sampling_source.clone(),
+            trigger: retry_trigger(error),
+            http_status: error.http_status_code_value(),
+            failure: retry_stream_failure(error),
         })
     }
 

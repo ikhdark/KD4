@@ -15,7 +15,7 @@ use coverage::set_recovery;
 use coverage::update_range_coverage;
 
 mod citations;
-pub use citations::{LineScan, LiveLineRead, ReadGap};
+pub use citations::{LineScan, LiveLineRead, ReadGap, SnapshotRead};
 mod coverage;
 mod live;
 mod scan;
@@ -95,6 +95,21 @@ fn live_output(path: &PathUri, revision: &str, size: u64) -> Value {
     })
 }
 
+const GREW_WHILE_READ_NOTE: &str =
+    "The file grew while it was read: another process is appending to it. Results, line numbers and EOF describe its first file_bytes bytes, which read the same again at the end. Its last line may be unfinished. Later bytes, up to grown_to_bytes, were not read.";
+
+/// Bind a settled page to the revision its bytes were last seen in, and say what it leaves out.
+fn bind_settled(output: &mut Value, reader: &scan::Reader<'_>) {
+    let Some(grown_to) = reader.grown_to() else { return };
+    output["file_revision"] = json!(reader.revision);
+    output["grown_to_bytes"] = json!(grown_to);
+    output["delivery_note"] = json!(format!("{GREW_WHILE_READ_NOTE} {LIVE_RANGES_NOTE}"));
+    let rows = output["results"].as_array_mut().into_iter().flatten();
+    for recipe in rows.filter_map(|row| row.get_mut("binary_recovery")?.as_array_mut()).flatten() {
+        recipe["arguments"]["if_file_revision"] = json!(reader.revision);
+    }
+}
+
 /// Reuse the already acquired oversize diagnostic. Never display a binary
 /// prefix, split a scalar or claim that the rest of the file is text.
 pub fn text_preview(
@@ -123,12 +138,12 @@ const LARGE_FILE_NEEDS_BYTES: &str =
 const SOURCE_HASH_NEEDS_SNAPSHOT: &str =
     "if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.";
 
-/// Reads of a file that is being written. Writers append in bursts with quiet
-/// time between them, so a read that met one starts over after a short wait.
+/// Attempts at one thing in a file that is being written. Writers append in bursts
+/// with quiet time between them, so the next attempt follows a short wait.
 pub const SOURCE_READ_ATTEMPTS: usize = 3;
 const SOURCE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// A restart scans the file again. After this long another one would mostly
-/// multiply the wait, because a slow scan rarely fits between two appends.
+/// multiply the wait.
 const SOURCE_RESTART_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Waits before the next attempt. False when the caller was cancelled.
@@ -140,16 +155,24 @@ pub async fn source_settled(cancellation_token: &CancellationToken) -> bool {
     }
 }
 
-fn source_kept_changing(cause: &str, attempts: usize) -> String {
-    format!("{cause}. The file changed during every attempt ({attempts} made), so it is still being written. Nothing was delivered.")
+fn source_kept_changing(cause: &str, waits: usize) -> String {
+    format!("{cause}. Its writer left no quiet moment, also after {waits} waits. Nothing was delivered.")
+}
+fn source_kept_being_rewritten(cause: &str, attempts: usize) -> String {
+    format!("{cause}. It was rewritten again in each of {attempts} attempts. Nothing was delivered.")
 }
 const READ_A_GROWING_FILE: &str =
     "Repeat the read when the writer is quiet, or use tail or bytes selectors: they do not scan the whole file. Byte offsets and line numbers of an append-only file stay valid.";
 const RESTART_WITHOUT_REVISION: &str =
     "Repeat the remaining selectors without if_file_revision. Byte offsets and line numbers of an append-only file stay valid; otherwise discard the earlier pages.";
+const READ_THE_NEW_VERSION: &str =
+    "Discard earlier pages of this file, then repeat the read for its new content.";
 
-/// A read without a caller revision starts over when the file changes under it.
-/// Every attempt is bound to one revision, so no page mixes two of them.
+/// A read without a caller revision accepts a file that only grows under it: the
+/// reader keeps to the size it started with. After any other change the read starts
+/// over on the new version, a limited number of times. Nothing of an abandoned attempt
+/// remains, so no page or read evidence mixes two versions. A caller revision names one
+/// version, possibly of earlier pages, so that read never starts over.
 pub async fn read_ranges(
     mut args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
@@ -159,37 +182,35 @@ pub async fn read_ranges(
     let started = std::time::Instant::now();
     let mut attempt = 1;
     loop {
-        let mut reader = scan::Reader {
-            fs, path, cancellation_token,
-            revision: args.if_file_revision.map(str::to_owned), size: None, changed: false,
-        };
-        let result = read_attempt(&mut args, &mut reader).await;
+        let mut reader = scan::Reader::new(fs, path, cancellation_token, args.if_file_revision);
+        let result = select_ranges(&mut args, &mut reader).await;
+        let Some(change) = reader.change else { return result };
         let Err(FunctionCallError::Structured(mut failure)) = result else { return result };
-        if !reader.changed {
-            return Err(FunctionCallError::Structured(failure));
-        }
-        if args.if_file_revision.is_some() {
-            failure.safe_next_actions = vec![RESTART_WITHOUT_REVISION.into()];
-            return Err(FunctionCallError::Structured(failure));
-        }
-        if attempt < SOURCE_READ_ATTEMPTS && started.elapsed() < SOURCE_RESTART_BUDGET {
-            if !source_settled(cancellation_token).await {
-                failure.message = READ_FILE_CANCELLED.into();
-                return Err(FunctionCallError::Structured(failure));
+        let next_action = if args.if_file_revision.is_some() {
+            RESTART_WITHOUT_REVISION
+        } else if change == scan::Change::Busy {
+            failure.message = source_kept_changing(&failure.message, reader.waits);
+            READ_A_GROWING_FILE
+        } else if attempt < SOURCE_READ_ATTEMPTS && started.elapsed() < SOURCE_RESTART_BUDGET {
+            if source_settled(cancellation_token).await {
+                attempt += 1;
+                if let Some(scan) = args.line_scan.as_deref_mut() {
+                    *scan = LineScan::default();
+                }
+                continue;
             }
-        } else {
-            failure.message = source_kept_changing(&failure.message, attempt);
-            failure.safe_next_actions = vec![READ_A_GROWING_FILE.into()];
+            failure.message = READ_FILE_CANCELLED.into();
             return Err(FunctionCallError::Structured(failure));
-        }
-        attempt += 1;
-        if let Some(scan) = args.line_scan.as_deref_mut() {
-            *scan = LineScan::default();
-        }
+        } else {
+            failure.message = source_kept_being_rewritten(&failure.message, attempt);
+            READ_THE_NEW_VERSION
+        };
+        failure.safe_next_actions = vec![next_action.into()];
+        return Err(FunctionCallError::Structured(failure));
     }
 }
 
-async fn read_attempt(
+async fn select_ranges(
     args: &mut RangeReadOptions<'_>,
     reader: &mut scan::Reader<'_>,
 ) -> Result<serde_json::Value, FunctionCallError> {
@@ -286,11 +307,13 @@ async fn read_attempt(
     if cancellation_token.is_cancelled() {
         return Err(cancelled());
     }
+    reader.settle().await.map_err(error)?;
     let size = reader.size.ok_or_else(missing_size)?;
     let revision = reader.revision.as_deref().ok_or_else(|| error("missing byte-range revision".into()))?;
     let mut output = live_output(path, revision, size);
     output["results"] = Value::Array(results);
-    if let Some(hash) = readback_sha256 {
+    bind_settled(&mut output, reader);
+    if let Some(hash) = readback_sha256 && reader.grown_to().is_none() {
         output["readback_sha256"] = json!(hash);
     }
     if let Some(encoding) = args.encoding {

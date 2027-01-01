@@ -4,6 +4,7 @@ mod limits;
 mod predicate;
 mod projection;
 mod record_framing;
+mod references;
 mod row_decode;
 mod row_page;
 mod top_rows;
@@ -25,6 +26,7 @@ use projection::finite_number;
 use projection::project_fields;
 use record_framing::RecordFraming;
 use record_framing::Step;
+use references::{ReferenceReader, Row};
 use row_decode::decode_row;
 use row_page::{Continuation, Position, RowPage, STALE, Totals};
 use top_rows::TopRows;
@@ -118,6 +120,7 @@ impl Query {
         cancel: CancellationToken,
     ) -> Result<Value> {
         let QueryPlan { paths, patterns, by, limit } = self.plan()?;
+        let mut references = ReferenceReader::new(&self, &paths)?;
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         let mut groups = Groups::default();
         let mut pins = json!({});
@@ -156,11 +159,18 @@ impl Query {
                     framing.clear_record();
                     continue;
                 }
-                let parsed = decode_row(&framing.buf, begin, &paths);
-                framing.clear_record();
                 if prior.is_none() {
                     totals.scanned += 1;
                 }
+                let parsed = match references.row(source, &framing.buf, self.filter.as_ref(), &patterns, bytes)? {
+                    Row::Line => decode_row(&framing.buf, begin, &paths),
+                    Row::Record(record) => decode_row(record.as_bytes(), begin, &paths),
+                    Row::Excluded => {
+                        framing.clear_record();
+                        continue;
+                    }
+                };
+                framing.clear_record();
                 let loc = json!({"source":name,"line":first,"byte_start":begin,"byte_end":end});
                 let row = match parsed {
                     Ok(v) => v,
@@ -206,7 +216,10 @@ impl Query {
         let groups = groups.finish()?;
         let population = row_page::digest(&(&self, &prefixes))?;
         let pinned_bytes = prefixes.into_iter().map(|(_, size, _)| size).collect();
-        let Totals { matched, scanned, malformed } = totals;
+        if prior.is_none() {
+            totals.references = references.counts;
+        }
+        let Totals { matched, scanned, malformed, references } = totals;
         let evidence = json!({
             "feature":"structured_query.population",
             "source_sha256":hex::encode(Sha256::digest(concat!(
@@ -216,6 +229,7 @@ impl Query {
                 include_str!("structured_query/predicate.rs"),
                 include_str!("structured_query/projection.rs"),
                 include_str!("structured_query/record_framing.rs"),
+                include_str!("structured_query/references.rs"),
                 include_str!("structured_query/row_decode.rs"),
                 include_str!("structured_query/top_rows.rs"),
                 include_str!("structured_query/row_page.rs"),
@@ -226,11 +240,14 @@ impl Query {
             "reduced_rows":if prior.is_none() { matched } else { 0 },
             "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified
         });
-        let result = json!({
+        let mut result = json!({
             "feature_evidence":evidence,"derived":true,"pins":pins,
             "scanned":scanned,"matched":matched,"malformed":malformed,
             "errors":errors,"groups":groups,"top":top.top,
         });
+        if !references.is_empty() {
+            result["references"] = json!(references);
+        }
         let result = page.finish(result, prior, population, pinned_bytes, totals)?;
         if cancel.is_cancelled() {
             return Err("cancelled".into());

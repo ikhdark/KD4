@@ -17,6 +17,7 @@ use super::document::item_text;
 use super::recording::is_tool_output;
 use super::source::ModelFacts;
 use super::source::ModelStep;
+use super::source::ReplyEnd;
 use super::source::Usage;
 
 const RUN_ENDED: &str = "the offline run has ended";
@@ -69,10 +70,16 @@ pub(super) fn compaction_reply(ordinal: usize, body: &Value) -> ScriptedReply {
 
 /// The reply of one script step, and how long the model takes before it sends it.
 pub(super) fn scripted_reply(step: ModelStep, body: &Value) -> (Duration, ScriptedReply) {
-    let ModelStep { mut items, usage, delay } = step;
+    let ModelStep { mut items, end, delay } = step;
     items.iter_mut().for_each(|item| fill_references(item, body));
-    let usage = usage.unwrap_or_else(|| estimated_usage(body, &items)).wire();
-    (delay, ScriptedReply::Response { items, usage })
+    let answer = match end {
+        ReplyEnd::Completed(usage) => {
+            let usage = usage.unwrap_or_else(|| estimated_usage(body, &items)).wire();
+            ScriptedReply::Response { items, usage }
+        }
+        ReplyEnd::Interrupted(by) => ScriptedReply::Interrupted { items, by },
+    };
+    (delay, answer)
 }
 
 /// A script cannot know the identities that the run creates, such as an assignment ID.

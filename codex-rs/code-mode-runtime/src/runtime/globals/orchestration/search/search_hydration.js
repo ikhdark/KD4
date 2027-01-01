@@ -100,7 +100,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
                 (revision ? !liveFileRevision(split) : !split.source_sha256)) {
               reasons.push("source_unavailable");
             } else if (source.canonical_uri !== split.canonical_uri ||
-                (revision ? revision !== split.file_revision || source.file_bytes !== split.file_bytes :
+                (revision ? revision !== split.file_revision || liveFileLength(source) !== liveFileLength(split) :
                   source.source_sha256 !== split.source_sha256 || source.canonical_sha256 !== split.canonical_sha256)) {
               reasons.push("source_changed");
             } else {

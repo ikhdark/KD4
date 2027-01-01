@@ -276,13 +276,22 @@ impl ApplyPatchToolOutput {
         self
     }
 
+    /// The result is kept under an Operation ID that the patch declared. The same call again only
+    /// returns it and applies nothing.
+    pub(crate) fn bind_to_declared_operation(&mut self) {
+        if let Some(failure) = &mut self.tool_failure {
+            failure.retry_safe = false;
+        }
+    }
+
     pub(crate) fn failure(&self) -> Option<codex_protocol::tool_failure::ToolFailure> {
         use codex_protocol::tool_failure::{ToolEffectsState, ToolFailure, ToolFailureCode};
         if self.success && self.changes_exact { return None; }
         let mut failure = self.tool_failure.clone().unwrap_or_else(||
             ToolFailure::new(ToolFailureCode::Failed, PATCH_FAILED));
-        failure.retry_safe = false;
         let cleanup = self.manifest.iter().any(|entry| !entry.cleanup_required.is_empty());
+        // Only the refusing owner can offer the same patch again, and only if nothing was written.
+        failure.retry_safe &= self.changes_exact && self.changes.is_empty() && !cleanup;
         failure.effects = if !self.changes_exact {
             // The cause remains in the existing details, but uncertainty wins
             // over an otherwise correctable input classification.

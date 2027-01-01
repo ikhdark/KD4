@@ -17,7 +17,7 @@ mod scope;
 mod home_registry;
 mod write_contract;
 pub use write_contract::{WriteProhibition, SourceWriteOperation,
-    SourceManifest, authorize_source_write, capture_source_manifest, dispatch_manifest,
+    SourceManifest, Unhashed, authorize_source_write, capture_source_manifest, dispatch_manifest,
     normalize_absolute_source_path, require_write_contract};
 
 pub use error::StoreError;

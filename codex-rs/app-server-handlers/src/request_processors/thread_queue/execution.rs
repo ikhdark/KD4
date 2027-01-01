@@ -10,6 +10,7 @@ use super::QueueOrigin;
 use super::QueuePauseSnapshot;
 use super::RefusedQueueStart;
 use super::ThreadQueueRequestProcessor;
+use super::decode_row;
 use super::model::SUBMISSION_NOT_FOUND;
 use super::parse_thread_id_for_request;
 use super::queue_error;
@@ -519,7 +520,7 @@ impl ThreadQueueRequestProcessor {
         let (has_queued, snapshot) = match db.read_thread_queue(id).await {
             Ok(Some(payload)) => {
                 let preflight = self.queue_codec(move || {
-                    let queue: Queue = serde_json::from_str(&payload)?;
+                    let queue = decode_row(&payload)?;
                     let has_queued = !queue.submissions.is_empty() || queue.pending_start.is_some();
                     // Retain only one bounded preflight and re-read visibility
                     // and the row under admission before using it for mutation.
@@ -529,7 +530,7 @@ impl ThreadQueueRequestProcessor {
                             queue,
                         }
                     });
-                    Ok::<_, serde_json::Error>((has_queued, snapshot))
+                    Ok::<_, JSONRPCErrorError>((has_queued, snapshot))
                 }).await;
                 match preflight {
                     Ok(Ok(snapshot)) => snapshot,

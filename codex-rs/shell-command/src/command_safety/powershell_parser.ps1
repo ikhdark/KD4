@@ -22,11 +22,13 @@ $ProgressPreference = 'SilentlyContinue'
 # Syntax replies describe AST evidence, never executable lookup:
 #   { "id": <same>, "status": "ok", "commands": [["git", "status"]],
 #     "statements": [{ "commands": 1, "leaves": "no", "keeps_exit": false }],
+#     "last_pipeline": [["git", "status"]],
 #     "standalone_command": true, "direct_argv": ["git", "status"],
 #     "inspection_argv": ["git", "status"], "native_argument_mode": "Standard",
 #     "powershell_version": "7.5.2" }
 #   { "id": <same>, "status": "unsupported", "commands": [["pytest", "$folder"]],
-#     "statements": [{ "commands": 1, "leaves": "last_code", "keeps_exit": true }] }
+#     "statements": [{ "commands": 1, "leaves": "last_code", "keeps_exit": true }],
+#     "last_pipeline": [] }
 #   { "id": <same>, "status": "parse_failed" | "parse_errors",
 #     "syntax_error": "bounded parser diagnostics, only for parse_errors" }
 # Resolution replies contain only the current application result (or null):
@@ -274,6 +276,7 @@ function Invoke-ParseRequest {
         status = 'ok'
         commands = $commands
         statements = @(Get-StatementEnds $ast.EndBlock.Statements $counts @{})
+        last_pipeline = Get-LastPipeline $ast
         standalone_command = $standaloneCommand -ne $null
         direct_argv = $directArgv
         inspection_argv = $inspectionArgv
@@ -395,7 +398,98 @@ function New-UnsupportedResponse {
         status = 'unsupported'
         commands = $commands.ToArray()
         statements = @(Get-StatementEnds $statements $counts $functions)
+        last_pipeline = Get-LastPipeline $ast
     }
+}
+
+# The commands of the last pipeline, or an empty list unless the script always reaches it, its
+# commands alone decide the exit code, and none of them hides its errors. A computed word is null.
+# A folder that could not be entered must not stay unnoticed either: the search would run elsewhere.
+# What the other commands do is not judged here, but a program that a method starts is no command.
+# What cannot be told from the text counts against it: a name that is computed, or one whose
+# meaning the script can change.
+$endsOrSilences = @(
+    '--%', 'RIPGREP_CONFIG_PATH', 'PSDefaultParameterValues', 'ErrorActionPreference', 'SetEnvironmentVariable',
+    'SetShouldExit', 'FailFast', 'SetError\b', '::\s*Error\b', '\b(?:Exit|Start|Run|Exec|Create|Invoke|InvokeScript)\s*\(',
+    '\$PID\b', '\b(?:alias|function|variable):'
+) -join '|'
+$loudPreference = '(?m)\$(?:global:|script:)?ErrorActionPreference\s*=\s*([''"]?)(?:Stop|Continue)\1(?=\s*(?:;|$))'
+$redefines = @(
+    'iex', 'invoke-expression', 'set-alias', 'sal', 'new-alias', 'nal', 'import-alias', 'ipal',
+    'import-module', 'ipmo', 'set-variable', 'sv', 'new-variable', 'nv'
+)
+$entersFolder = @('cd', 'chdir', 'set-location', 'sl', 'push-location', 'pushd', 'pop-location', 'popd')
+
+function Test-SilencesErrors {
+    param($command)
+    foreach ($redirection in $command.Redirections) {
+        if ($redirection.FromStream -in 'Error', 'All') { return $true }
+    }
+    foreach ($part in $command.CommandElements) {
+        if (($part -is [System.Management.Automation.Language.CommandParameterAst] -and
+                $part.ParameterName -match '^(?:ea|errora.*)$') -or
+            ($part -is [System.Management.Automation.Language.VariableExpressionAst] -and $part.Splatted)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-LastPipeline {
+    param($ast)
+
+    $none = [object[]]@()
+    if ($null -eq $ast.EndBlock -or $ast.EndBlock.Statements.Count -eq 0) { return ,$none }
+    $last = $ast.EndBlock.Statements[-1]
+    if ($last -isnot [System.Management.Automation.Language.PipelineAst] -or $last.Background -or
+        ($ast.Extent.Text -replace $loudPreference, '') -match $endsOrSilences) { return ,$none }
+    $unsafe = $ast.Find({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.CommandAst]) {
+            if ($node.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot) { return $true }
+            $name = $node.GetCommandName()
+            if ($null -eq $name) {
+                return $node.CommandElements[0] -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]
+            }
+            $name = $name -replace '^.*[\\/]', ''
+            if ($name -in $entersFolder) {
+                for ($outer = $node.Parent; $null -ne $outer; $outer = $outer.Parent) {
+                    if ($outer -is [System.Management.Automation.Language.TryStatementAst]) { return $true }
+                }
+                return Test-SilencesErrors $node
+            }
+            return $name -in $redefines
+        }
+        $node -is [System.Management.Automation.Language.ExitStatementAst] -or
+        $node -is [System.Management.Automation.Language.ThrowStatementAst] -or
+        $node -is [System.Management.Automation.Language.ReturnStatementAst] -or
+        $node -is [System.Management.Automation.Language.BreakStatementAst] -or
+        $node -is [System.Management.Automation.Language.ContinueStatementAst] -or
+        $node -is [System.Management.Automation.Language.TrapStatementAst] -or
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    }, $true)
+    if ($null -ne $unsafe) { return ,$none }
+
+    $pipeline = [System.Collections.Generic.List[object]]::new()
+    foreach ($element in $last.PipelineElements) {
+        if ($element -isnot [System.Management.Automation.Language.CommandAst] -or
+            $element.Redirections.Count -gt 0 -or (Test-SilencesErrors $element)) { return ,$none }
+        # A command inside an argument or a script block can fail on its own.
+        $inner = $element.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and $node -ne $element
+        }, $true)
+        if ($null -ne $inner) { return ,$none }
+        $words = [System.Collections.Generic.List[object]]::new()
+        foreach ($part in $element.CommandElements) {
+            $literal = @(Convert-CommandElement $part @{})
+            if ($literal.Count -eq 0 -or ($part -is [System.Management.Automation.Language.CommandParameterAst] -and
+                    $null -ne $part.Argument)) { $literal = @($null) }
+            foreach ($word in $literal) { $words.Add($word) }
+        }
+        $pipeline.Add($words.ToArray())
+    }
+    return ,$pipeline.ToArray()
 }
 
 function ConvertTo-RecognizedWord {

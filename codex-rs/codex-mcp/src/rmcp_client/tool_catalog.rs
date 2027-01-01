@@ -18,8 +18,11 @@ use super::MCP_SANDBOX_STATE_META_CAPABILITY;
 use super::MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC;
 use super::ToolListDuration;
 use super::CatalogRefresh;
+use super::CatalogUse;
 use super::catalog_refresh::Repeats;
 use super::ManagedClient;
+use super::McpCatalogGap;
+use crate::connection_manager::DeferredCatalogState;
 use crate::runtime::emit_duration;
 use crate::tools::ToolFilter;
 use crate::tools::ToolInfo;
@@ -248,30 +251,38 @@ impl AsyncManagedClient {
     }
 
     pub(crate) async fn observe_catalog_listing(&self) -> ManagedCatalogListing {
-        let (tools, supports_resources) = if self.cancel_token.is_cancelled() {
+        if self.cancel_token.is_cancelled() {
             return ManagedCatalogListing::Unavailable;
-        } else if let Some(catalog) = self.observed_deferred_snapshot().await {
-            (
+        }
+        let (tools, supports_resources) = match self.settled_deferred_state(CatalogUse::Listing).await {
+            DeferredCatalogState::Current(catalog) => (
                 filter_tools(catalog.tools.clone(), &self.tool_filter),
                 catalog.server_supports_resources_capability,
-            )
-        } else if !self.startup_complete.load(Ordering::Acquire) {
+            ),
+            DeferredCatalogState::Refreshing(metadata) => {
+                return ManagedCatalogListing::Pending {
+                    supports_resources: metadata.server_supports_resources_capability,
+                };
+            }
             // The donor can become invalid while building. Reporting pending
             // here avoids blocking this aggregate on a newly started client.
-            return ManagedCatalogListing::Pending { supports_resources: false };
-        } else {
-            let Some(client) = self.healthy_client().await else {
-                return ManagedCatalogListing::Unavailable;
-            };
-            let Some(catalog) = client.settled_catalog().await else {
-                return match client.negotiated_catalog() {
-                    Some(metadata) => ManagedCatalogListing::Pending {
-                        supports_resources: metadata.server_supports_resources_capability,
-                    },
-                    None => ManagedCatalogListing::Unavailable,
+            DeferredCatalogState::Retired if !self.startup_complete.load(Ordering::Acquire) => {
+                return ManagedCatalogListing::Pending { supports_resources: false };
+            }
+            DeferredCatalogState::Retired => {
+                let Some(client) = self.healthy_client().await else {
+                    return ManagedCatalogListing::Unavailable;
                 };
-            };
-            (catalog.tools.clone(), catalog.server_supports_resources_capability)
+                let Ok(catalog) = client.settled_catalog(CatalogUse::Listing).await else {
+                    return match client.negotiated_catalog() {
+                        Some(metadata) => ManagedCatalogListing::Pending {
+                            supports_resources: metadata.server_supports_resources_capability,
+                        },
+                        None => ManagedCatalogListing::Unavailable,
+                    };
+                };
+                (catalog.tools.clone(), catalog.server_supports_resources_capability)
+            }
         };
         ManagedCatalogListing::Ready {
             tools: tools.into_iter().map(|tool| self.prepare_tool_for_model(tool)).collect(),
@@ -279,20 +290,21 @@ impl AsyncManagedClient {
         }
     }
 
-    pub(crate) async fn tool_info(&self, tool_name: &str) -> Option<ToolInfo> {
-        let tool = if let Some(catalog) = self.observed_deferred_snapshot().await {
-            if !self.tool_filter.allows(tool_name) {
-                return None;
-            }
-            catalog.tools.iter().find(|tool| tool.tool.name == tool_name)?.clone()
+    /// None means the current list does not offer the tool.
+    pub(crate) async fn tool_info(&self, tool_name: &str) -> Result<Option<ToolInfo>, McpCatalogGap> {
+        let named = |tool: &&ToolInfo| tool.tool.name == tool_name;
+        let state = self.settled_deferred_state(CatalogUse::Call).await;
+        let tool = if let DeferredCatalogState::Current(catalog) = state {
+            catalog.tools.iter().find(named).filter(|_| self.tool_filter.allows(tool_name)).cloned()
         } else {
-            self.healthy_client().await?.settled_catalog().await?
-                .tools
-                .iter()
-                .find(|tool| tool.tool.name == tool_name)?
-                .clone()
+            if let DeferredCatalogState::Refreshing(_) = state {
+                // A call is worth an own connection when the donor stays behind.
+                self.revoke_deferred_snapshot();
+            }
+            let client = self.healthy_client().await.ok_or(McpCatalogGap::Unavailable)?;
+            client.settled_catalog(CatalogUse::Call).await?.tools.iter().find(named).cloned()
         };
-        Some(self.prepare_tool_for_model(tool))
+        Ok(tool.map(|tool| self.prepare_tool_for_model(tool)))
     }
 
     pub(crate) fn prepare_tool_for_model(&self, mut tool: ToolInfo) -> ToolInfo {

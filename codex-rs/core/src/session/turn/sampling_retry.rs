@@ -341,82 +341,63 @@ pub(super) fn run_sampling_request<'a>(
                     // Keep its snapshot, but do not resend after a reset or login.
                     if attempt_progress.response_started {
                         client_session.replace_websocket_for_recovery();
-                        let error = response_stream_failure(
+                        Some(response_stream_failure(
                             CodexErr::UsageLimitReached(e),
                             attempt_progress.response_started,
-                        );
-                        interruption::record(
-                            &sess,
-                            &turn_context,
-                            &retry_state,
-                            &error,
-                            outer_attempt_ordinal,
-                            &attempt_progress,
-                            /*client_only_interruption*/ false,
+                        ))
+                    } else {
+                        // An account switch or limit reset makes the same request
+                        // succeed; it does not spend the stream retry budget.
+                        if !wait_for_account_change(
+                            AccountChangeWait::UsageLimit(&e, client_session.dispatched_account()),
+                            &mut retry_state,
+                            sess.as_ref(),
+                            turn_context.as_ref(),
+                            &cancellation_token,
                         )
-                        .await;
-                        return Err(error);
+                        .await?
+                        {
+                            return Err(CodexErr::UsageLimitReached(e));
+                        }
+                        None
                     }
-                    // An account switch or limit reset makes the same request
-                    // succeed; it does not spend the stream retry budget.
-                    if !wait_for_account_change(
-                        AccountChangeWait::UsageLimit(&e, client_session.dispatched_account()),
-                        &mut retry_state,
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &cancellation_token,
-                    )
-                    .await?
-                    {
-                        return Err(CodexErr::UsageLimitReached(e));
-                    }
-                    None
                 }
                 Err(err) => Some(err),
             };
 
             if let Some(err) = err {
-                if !err.is_retryable() {
-                    interruption::record(
-                        &sess,
-                        &turn_context,
-                        &retry_state,
-                        &err,
-                        outer_attempt_ordinal,
-                        &attempt_progress,
-                        /*client_only_interruption*/ false,
-                    )
-                    .await;
-                    return Err(err);
-                }
-
                 let client_only_interruption = err.is_response_connection_interrupted()
                     && !attempt_progress.accepted_output
                     && !attempt_progress.provider_action_possible
                     && client_session.request_may_have_been_dispatched()
                     && client_session.client_executed_tools_only();
-                let retry_result = handle_retryable_response_stream_error(
-                    &mut retry_state,
-                    max_retries,
-                    err,
-                    client_session,
-                    &sess,
-                    &turn_context,
-                    ResponsesStreamRequest::Sampling,
-                    &cancellation_token,
-                )
-                .await;
-                if let Err(error) = retry_result {
-                    interruption::record(
+                let retry_result = if err.is_retryable() {
+                    handle_retryable_response_stream_error(
+                        &mut retry_state,
+                        max_retries,
+                        err,
+                        client_session,
                         &sess,
                         &turn_context,
-                        &retry_state,
-                        &error,
-                        outer_attempt_ordinal,
-                        &attempt_progress,
-                        client_only_interruption,
+                        ResponsesStreamRequest::Sampling,
+                        &cancellation_token,
                     )
-                    .await;
+                    .await
+                } else {
+                    Err(err)
+                };
+                if let Err(error) = retry_result {
+                    if let Some(unknown) = retry_state.unknown_outcome(&error) {
+                        interruption::record(
+                            &sess,
+                            &turn_context,
+                            unknown,
+                            outer_attempt_ordinal,
+                            &attempt_progress,
+                            client_only_interruption,
+                        )
+                        .await;
+                    }
                     return Err(error);
                 }
             }

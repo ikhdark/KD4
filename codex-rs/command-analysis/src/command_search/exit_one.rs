@@ -3,17 +3,13 @@
 use std::path::Path;
 
 use codex_shell_command::git::GlobalOption;
+use codex_shell_command::launch::CommandClass;
+use codex_shell_command::launch::FoundCommand;
 
+use crate::command_mutation::git_argv_only_observes;
 use crate::command_syntax::rg_argv_commands;
-use crate::shell_output_summary::powershell_command_segments;
 use super::rg_arguments::RgArgumentRoles;
 
-/// Behind a search in its pipeline they leave the exit code of the search.
-const KEEPS_EXIT: &[&str] =
-    &["out-string", "rg", "rg.exe", "select", "select-object", "select-string", "sls", "sort", "sort-object"];
-/// They can end a script before its last statement.
-const ENDS_SCRIPT: &[&str] = &["break", "continue", "exit", "return", "throw", "trap"];
-const DISCARDED_ERRORS: &str = "2>$null";
 /// Windows starts it beside a console program.
 const CONSOLE_HOST: &str = "conhost.exe";
 const SEARCH_IMAGE: &str = "rg.exe";
@@ -54,33 +50,68 @@ pub fn rg_search_no_match_for_launch(
                 && codex_shell_command::is_safe_command::plain_rg_status_candidate(argv)))
 }
 
-/// Whether the last statement of a PowerShell script is an rg search. PowerShell turns any failing code
-/// into 1, and something before the search can have failed too, so this alone proves no empty search: the
-/// command owner also needs the exit codes of the programs that ran.
-pub fn ends_with_rg_search(script: &str) -> bool {
-    let script = script.trim_end_matches(|char: char| char == ';' || char.is_whitespace());
-    let Some(segments) = powershell_command_segments(script) else { return false };
-    let first_word = |segment: &str| {
-        segment.split_whitespace().next().unwrap_or_default().trim_end_matches(['}', ')']).to_ascii_lowercase()
-    };
-    if segments.iter().any(|segment| ENDS_SCRIPT.contains(&first_word(segment).as_str())) {
+/// Cmdlets that only pick, order, count or print the rows of a search. They write what goes wrong to
+/// stderr, and the parser has refused the forms that do not.
+const ROW_CMDLETS: &[&str] = &[
+    "select-object", "select", "sort-object", "sort", "measure-object", "measure",
+    "where-object", "where", "?", "foreach-object", "%", "select-string", "sls", "out-string",
+];
+
+/// Commands that only read, shape, print or move data, and say on stderr when they cannot. None
+/// starts a program that its arguments name, and none gives a verdict through its exit code alone.
+const DATA_COMMANDS: &[&str] = &[
+    "add-content", "compare-object", "convertfrom-csv", "convertfrom-json", "convertto-csv", "convertto-json",
+    "copy-item", "export-csv", "format-hex", "format-list", "format-table", "format-wide", "get-acl", "get-childitem",
+    "get-ciminstance", "get-command", "get-content", "get-date", "get-filehash", "get-item", "get-itemproperty",
+    "get-location", "get-member", "get-nettcpconnection", "get-process", "get-psdrive", "get-service", "get-unique",
+    "get-variable", "get-winevent", "group-object", "import-csv", "join-path", "move-item", "new-item", "out-file",
+    "out-host", "out-null", "remove-item", "rename-item", "resolve-path", "set-content",
+    "split-path", "start-sleep", "tee-object", "test-path", "write-host", "write-output",
+    "cat", "copy", "cp", "del", "dir", "echo", "findstr", "fl", "foreach", "ft", "gc", "gci", "gi", "gp", "gps",
+    "grep", "group", "head", "ls", "md", "mkdir", "move", "mv", "ps", "pwd", "rg", "ri", "rm", "sleep", "tail",
+    "tee", "type", "wc", "write",
+];
+
+/// Whether nothing of a command is left open when a later search decides the exit code. Anything
+/// that is not known to work on data alone may be a check or a build, whose failure would be lost.
+fn leaves_no_verdict(found: &FoundCommand) -> bool {
+    const GIT_VERDICTS: &[&str] = &["--exit-code", "--no-index", "--quiet"];
+    let Some(program) = found.argv.first().map(|program| program.to_ascii_lowercase()) else { return false };
+    // A name with a path can be a program of the project.
+    let name = program.strip_suffix(".exe").unwrap_or(&program);
+    found.class == CommandClass::Utility
+        && match name {
+            "git" => git_argv_only_observes(&found.argv)
+                && !found.argv.iter().any(|arg| GIT_VERDICTS.contains(&arg.as_str())),
+            _ => DATA_COMMANDS.contains(&name) || ROW_CMDLETS.contains(&name),
+        }
+}
+
+/// Whether exit code 1 of an owned PowerShell script is the answer of the search that ends it, and
+/// `contents`, all that the script starts, leaves no other verdict open. That holds only for a
+/// launch that reports the code of its last native command, with empty stderr and closed stdin.
+pub fn script_ends_with_rg_search(command: &[String], contents: &[FoundCommand]) -> bool {
+    if !contents.iter().all(leaves_no_verdict) {
         return false;
     }
-    let before = |segment: &str| script[..segment.as_ptr() as usize - script.as_ptr() as usize].chars().next_back();
-    let starts_statement = |segment: &&str| matches!(before(segment), None | Some(';' | '\n' | '\r'));
-    let Some((search, rest)) = segments.iter().rposition(starts_statement).and_then(|at| segments[at..].split_first())
-    else {
+    let Some(pipeline) = codex_shell_command::powershell::exit_deciding_powershell_pipeline(command) else {
         return false;
     };
-    let keeps_exit = |segment: &&str| before(segment) == Some('|') && KEEPS_EXIT.contains(&first_word(segment).as_str());
-    if !rest.iter().all(keeps_exit) || closes_block(search) || rest.iter().any(|segment| closes_block(segment)) {
-        return false;
-    }
-    let search = search.trim();
-    let search = search.strip_suffix(DISCARDED_ERRORS).unwrap_or(search);
-    codex_shell_command::launch::standalone_argv(search).is_some_and(|argv| {
-        let roles = RgArgumentRoles::parse_with_input(&argv, /*stdin_may_be_readable*/ true);
-        native_rg_argv(&argv) && !roles.uses_stdin && !roles.has_path_list
+    pipeline.into_iter().enumerate().all(|(index, words)| {
+        let is_row_cmdlet = words.first().and_then(Option::as_deref).is_some_and(|name| {
+            ROW_CMDLETS.iter().any(|cmdlet| name.eq_ignore_ascii_case(cmdlet))
+        });
+        if is_row_cmdlet {
+            return index > 0;
+        }
+        // A computed word can be an option that hides errors.
+        let Some(argv) = words.into_iter().collect::<Option<Vec<_>>>() else { return false };
+        let roles = RgArgumentRoles::parse_with_input(&argv, index > 0);
+        codex_shell_command::is_safe_command::plain_rg_status_candidate(&argv)
+            && roles.searches
+            && !roles.hides_errors
+            && !roles.has_path_list
+            && (index > 0 || !roles.uses_stdin)
     })
 }
 
@@ -99,22 +130,6 @@ pub fn only_searches_missed<'a>(programs: impl IntoIterator<Item = (&'a Path, Op
         }
     }
     last_missed
-}
-
-/// Whether a bracket outside quotes ends here that began in an earlier command.
-fn closes_block(segment: &str) -> bool {
-    let mut quote = None;
-    segment.chars().any(|char| match quote {
-        Some(open) => {
-            if char == open { quote = None; }
-            false
-        }
-        None if matches!(char, '\'' | '"') => {
-            quote = Some(char);
-            false
-        }
-        None => matches!(char, '}' | ')'),
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

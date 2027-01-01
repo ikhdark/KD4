@@ -14,6 +14,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::connection_manager::DeferredCatalogKey;
+use crate::connection_manager::DeferredCatalogState;
 use crate::connection_manager::LiveDeferredCatalog;
 use crate::connection_manager::McpDiagnostics;
 use crate::elicitation::ElicitationRequestManager;
@@ -41,7 +42,8 @@ mod startup;
 mod tool_catalog;
 
 pub(crate) use catalog_refresh::CatalogRefresh;
-use catalog_refresh::SETTLE_TIMEOUT;
+pub(crate) use catalog_refresh::CatalogUse;
+pub use catalog_refresh::McpCatalogGap;
 pub(crate) use tool_catalog::ManagedCatalogListing;
 pub(crate) use tool_catalog::NegotiatedCatalog;
 use tool_catalog::ToolDiscoveryTimeout;
@@ -74,17 +76,29 @@ pub(crate) struct ManagedClient {
 }
 
 impl ManagedClient {
-    pub(crate) fn current_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
+    pub(crate) fn current_catalog(
+        &self,
+        purpose: CatalogUse,
+    ) -> Result<Arc<NegotiatedCatalog>, McpCatalogGap> {
         if self.catalog_refresh_cancel.is_cancelled() {
-            return None;
+            return Err(McpCatalogGap::Unavailable);
         }
-        self.tool_catalog_refresh.current(&self.catalog)
+        self.tool_catalog_refresh.observe(purpose, &self.catalog)
     }
 
     /// The same after a refresh that is under way. Only the check at the dispatch itself cannot wait.
-    pub(crate) async fn settled_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
-        self.tool_catalog_refresh.settled(SETTLE_TIMEOUT, &self.catalog_refresh_cancel).await;
-        self.current_catalog()
+    pub(crate) async fn settled_catalog(
+        &self,
+        purpose: CatalogUse,
+    ) -> Result<Arc<NegotiatedCatalog>, McpCatalogGap> {
+        self.tool_catalog_refresh
+            .settled(purpose, purpose.limit(), &self.catalog_refresh_cancel)
+            .await;
+        let observed = self.current_catalog(purpose);
+        if observed.is_err() && !self.client.is_healthy().await {
+            return Err(McpCatalogGap::Unavailable);
+        }
+        observed
     }
 
     /// Initialize-time metadata remains valid while the tool list refreshes.
@@ -124,6 +138,7 @@ pub(crate) struct AsyncManagedClient {
     /// deferred client advertises it and starts only for an actual operation.
     deferred_catalog: Option<Arc<crate::connection_manager::BorrowedDeferredCatalog>>,
     deferred_revoked: Arc<AtomicBool>,
+    deferred_refreshing: Arc<AtomicBool>,
     // A ready RMCP service can terminate but is never reopened in place.
     catalog_transport_closed: Arc<OnceLock<()>>,
     revision: Arc<AtomicU64>,
@@ -141,33 +156,55 @@ impl AsyncManagedClient {
 
     /// Deferred and not yet started: the cached catalog stands in for discovery.
     pub(crate) fn is_deferred_unstarted(&self) -> bool {
-        self.startup_driver.get().is_none() && self.deferred_snapshot().is_some()
+        self.startup_driver.get().is_none()
+            && !matches!(self.deferred_state(), DeferredCatalogState::Retired)
     }
 
-    pub(crate) fn deferred_snapshot(&self) -> Option<&NegotiatedCatalog> {
-        let borrowed = self.deferred_catalog.as_ref()?;
+    fn deferred_state(&self) -> DeferredCatalogState<'_> {
+        let Some(borrowed) = self.deferred_catalog.as_ref() else {
+            return DeferredCatalogState::Retired;
+        };
         if self.cancel_token.is_cancelled()
             || self.startup_complete.load(Ordering::Acquire)
             || self.deferred_revoked.load(Ordering::Acquire)
         {
-            return None;
+            return DeferredCatalogState::Retired;
         }
-        if let Some(snapshot) = borrowed.current() {
-            return Some(snapshot);
+        let state = borrowed.state();
+        let refreshing = match state {
+            DeferredCatalogState::Current(_) => false,
+            DeferredCatalogState::Refreshing(_) => true,
+            DeferredCatalogState::Retired => {
+                self.revoke_deferred_snapshot();
+                return state;
+            }
+        };
+        // Aggregates are cached by revision, so they must see both transitions.
+        if self.deferred_refreshing.swap(refreshing, Ordering::AcqRel) != refreshing {
+            self.revision.fetch_add(1, Ordering::AcqRel);
         }
-        self.revoke_deferred_snapshot();
-        None
+        state
     }
 
-    pub(crate) async fn observed_deferred_snapshot(&self) -> Option<&NegotiatedCatalog> {
+    pub(crate) async fn observed_deferred_state(&self) -> DeferredCatalogState<'_> {
         // Only inspect the already-running donor. Do not start a valid deferred client.
-        self.deferred_snapshot()?;
-        let donor = self.deferred_catalog.as_ref()?;
-        if !donor.donor_is_healthy().await {
+        if let Some(donor) = self.deferred_catalog.as_ref()
+            && !matches!(self.deferred_state(), DeferredCatalogState::Retired)
+            && !donor.donor_is_healthy().await
+        {
             self.revoke_deferred_snapshot();
-            return None;
         }
-        self.deferred_snapshot()
+        self.deferred_state()
+    }
+
+    /// The same after a refresh of the donor that is under way.
+    pub(crate) async fn settled_deferred_state(&self, purpose: CatalogUse) -> DeferredCatalogState<'_> {
+        if let Some(donor) = self.deferred_catalog.as_ref()
+            && matches!(self.deferred_state(), DeferredCatalogState::Refreshing(_))
+        {
+            donor.settle(purpose).await;
+        }
+        self.observed_deferred_state().await
     }
 
     fn revoke_deferred_snapshot(&self) {
@@ -245,6 +282,7 @@ impl AsyncManagedClient {
             manager_lease: Arc::new(std::sync::Mutex::new(None)),
             deferred_catalog: None,
             deferred_revoked: Arc::new(AtomicBool::new(false)),
+            deferred_refreshing: Arc::new(AtomicBool::new(false)),
             catalog_transport_closed: Arc::new(OnceLock::new()),
             revision: tool_catalog_revision,
             startup_driver: Arc::new(OnceLock::new()),
@@ -290,12 +328,8 @@ impl AsyncManagedClient {
     /// Started, and with its tools as they are now if they arrive within the limit.
     pub(crate) async fn ready(&self, limit: Duration) -> Result<ManagedClient, StartupOutcomeError> {
         let client = self.client().await?;
-        self.tool_catalog_refresh.settled(limit, &self.cancel_token).await;
+        self.tool_catalog_refresh.settled(CatalogUse::Listing, limit, &self.cancel_token).await;
         Ok(client)
-    }
-
-    pub(crate) fn is_refreshing(&self) -> bool {
-        self.startup_complete.load(Ordering::Acquire) && self.tool_catalog_refresh.is_pending()
     }
 
     pub(crate) fn invalidate_tool_catalog(&self) {

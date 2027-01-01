@@ -32,7 +32,10 @@ enum McpFailureState {
 #[serde(rename_all = "snake_case")]
 pub(super) enum McpFailurePhase {
     CatalogContractChanged,
-    CatalogUnavailable,
+    CatalogRefreshing,
+    CatalogRefreshFailed,
+    ToolNotOffered,
+    ServerUnavailable,
     ApprovalDeclined,
     ApprovalCancelled,
     ApprovalClientUnavailable,
@@ -58,7 +61,10 @@ impl McpFailurePhase {
             }
             Self::OutputContract | Self::ResponseFailure => McpFailureState::ResponseReceived,
             Self::CatalogContractChanged
-            | Self::CatalogUnavailable
+            | Self::CatalogRefreshing
+            | Self::CatalogRefreshFailed
+            | Self::ToolNotOffered
+            | Self::ServerUnavailable
             | Self::ApprovalDeclined
             | Self::ApprovalCancelled
             | Self::ApprovalClientUnavailable
@@ -149,11 +155,13 @@ impl McpToolCallOutcome {
             result: Err(message),
             failure: Some(failure),
             duration: Duration::ZERO,
-            // A stale catalog on entry is not an MCP request failure.
+            // A stale or unknown catalog is not an MCP request failure.
             metric: match failure.phase {
-                McpFailurePhase::CatalogContractChanged | McpFailurePhase::CatalogUnavailable => {
-                    McpCallMetricOutcome::StaleCatalog
-                }
+                McpFailurePhase::CatalogContractChanged
+                | McpFailurePhase::CatalogRefreshing
+                | McpFailurePhase::CatalogRefreshFailed
+                | McpFailurePhase::ToolNotOffered
+                | McpFailurePhase::ServerUnavailable => McpCallMetricOutcome::StaleCatalog,
                 _ => McpCallMetricOutcome::RequestFailure,
             },
             metric_duration: None,

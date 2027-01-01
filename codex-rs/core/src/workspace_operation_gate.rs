@@ -25,13 +25,18 @@ const RESOLVE_ADMISSION: &str =
 const RETRY_WHEN_FREE: &str =
     "Submit the same call again once the operation named in the message has finished; nothing of it was started. Until then continue with work that does not edit this repository. Do not split, shorten or reroute the call to get around the wait.";
 
+const RETRY_WHEN_ANSWERED: &str =
+    "Submit the same call again once the filesystem of the workspace answers, for example when its folder can be listed. Nothing of the call was started, and no other operation has to finish first.";
+
 /// Why an operation was not admitted. It started nothing in either case. The caller names itself.
 #[derive(Debug)]
 pub(crate) enum AdmissionRefusal {
     /// The workspace is not known, and waiting does not change that.
     Unidentified(String),
-    /// Others held the workspace, or its filesystem did not answer, for the whole time.
+    /// Others held the workspace for the whole time.
     Busy(String),
+    /// Its filesystem did not answer for the whole time, so nobody is known to hold it.
+    Unanswered(String),
 }
 
 impl AdmissionRefusal {
@@ -43,6 +48,9 @@ impl AdmissionRefusal {
             ),
             Self::Busy(reason) => {
                 (ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message(&reason)), RETRY_WHEN_FREE)
+            }
+            Self::Unanswered(reason) => {
+                (ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message(&reason)), RETRY_WHEN_ANSWERED)
             }
         };
         failure.safe_next_actions = vec![action.into()];
@@ -121,7 +129,7 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
         }
         _ => {
             record.finish(ToolLifecycleWakeReason::Timeout);
-            return Err(AdmissionRefusal::Busy(format!(
+            return Err(AdmissionRefusal::Unanswered(format!(
                 "workspace discovery timed out after {} seconds before reaching the patch gate; check that the workspace filesystem is responsive before retrying.",
                 PATCH_GATE_TIMEOUT.as_secs()
             )));

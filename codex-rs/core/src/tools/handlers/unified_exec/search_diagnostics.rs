@@ -14,6 +14,9 @@ fn hidden_directories_skipped(directories: impl std::fmt::Display) -> String {
     )
 }
 
+const LAST_SEARCH_NO_MATCH: &str =
+    "Exit code 1: the last search of this script found no match. That says nothing about the commands before it.";
+
 /// Only probe a native local cwd. Bounded failure handbacks omit the
 /// workspace so they do not start the second, Git-backed advisory.
 pub(super) async fn attach_search_advisories(
@@ -22,6 +25,11 @@ pub(super) async fn attach_search_advisories(
     workspace: Option<&crate::git_workspace::GitWorkspaceCache>,
 ) {
     attach_missing_rg_path_advisory(response, cwd).await;
+    let is_script = response.hook_command.as_deref()
+        .is_some_and(|script| codex_shell_command::launch::standalone_argv(script).is_none());
+    if is_script && response.search_no_match_is_success() {
+        super::append_notice(&mut response.repair_notice, "\n\n", LAST_SEARCH_NO_MATCH);
+    }
     if let Some(workspace) = workspace {
         attach_hidden_rg_directory_advisory(response, cwd, workspace).await;
     }

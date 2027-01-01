@@ -152,10 +152,6 @@ impl Tracked {
             "command":self.launch.invocation.text(), "result":verdict,
             "expected_exit":expected,
         });
-        if verdict == Verdict::NotRun {
-            row["last_call_id"] = json!(self.second.as_ref().unwrap_or(&self.first).call);
-            return row;
-        }
         row["first"] = self.first.evidence(expected);
         if let Some(before) = &self.before {
             row["before"] = before.evidence(expected);
@@ -188,7 +184,6 @@ pub enum Verdict {
     Changed,
     Unknown,
     Varies,
-    NotRun,
 }
 
 /// The turn whose finish reported something. A hook can send that turn back, and
@@ -295,12 +290,14 @@ impl Programs {
             .map(|run| run.launch.program.clone()).collect()
     }
 
+    /// What the newest runs showed, unstable results first. A rebuilt or removed executable only ends
+    /// what its runs can be compared with: the caller saw those runs, so it gets no row of its own.
     pub fn rows(
         &self,
         turn: &str,
         epoch: u64,
         versions: &BTreeMap<PathBuf, Option<Version>>,
-    ) -> Vec<Value> {
+    ) -> Vec<(Verdict, Value)> {
         let mut state = self.state();
         let State { launches, tracked, .. } = &mut *state;
         let mut subcommands = BTreeMap::new();
@@ -313,35 +310,30 @@ impl Programs {
             let stale = *current != Some(run.launch.version) && !launches.iter().any(|(_, active)| {
                 active.epoch == epoch && active.invocation == run.launch.invocation
             });
-            if !run.pending && !stale {
+            run.stale = stale;
+            if !run.pending {
                 continue;
             }
             let first = run.launch.invocation.command.get(1).cloned().unwrap_or_default();
             let newer = subcommands.entry((run.launch.program.clone(), first)).or_insert(0usize);
-            due.push((*newer, run, stale));
+            due.push((run.verdict(), *newer, run));
             *newer += 1;
         }
-        due.sort_by_key(|(newer, ..)| *newer);
-        let mut rows = Vec::new();
-        for (_, run, stale) in due.into_iter().take(MAX_REPEATS) {
-            if run.pending {
-                rows.push(run.row(run.verdict()));
-                run.pending = false;
-            }
-            if stale {
-                rows.push(run.row(Verdict::NotRun));
-                run.stale = true;
-            }
-        }
-        rows
+        due.sort_by_key(|(verdict, newer, _)| (*verdict != Verdict::Varies, *newer));
+        due.into_iter().take(MAX_REPEATS).map(|(verdict, _, run)| {
+            run.pending = false;
+            (verdict, run.row(verdict))
+        }).collect()
     }
+
     pub fn hand_over(&self, turn: &str, differing: BTreeSet<String>) {
         self.state()
             .handed_over
             .insert(turn.to_owned(), (differing, Reported::default()));
     }
 
-    /// The commands whose newest repeat differed, as far as this turn's finish reports them.
+    /// The commands that gave different results under one executable version, as far as this turn's
+    /// finish reports them. Another result after a rebuild is what a rebuild is for.
     pub fn differing(&self, turn: &str, epoch: u64) -> BTreeSet<String> {
         let mut state = self.state();
         let mut differing = BTreeSet::new();
@@ -353,7 +345,7 @@ impl Programs {
             mine
         });
         for run in &state.tracked {
-            if run.current(turn, epoch) && !run.stale && run.verdict() == Verdict::Changed {
+            if run.current(turn, epoch) && run.verdict() == Verdict::Varies {
                 differing.insert(run.launch.invocation.text());
             }
         }

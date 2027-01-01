@@ -9,6 +9,7 @@ use anyhow::Context;
 use codex_builtin_extensions::install_builtin_extensions;
 use codex_code_mode::SCRIPT_RUNNING;
 use codex_core::CodexThread;
+use codex_core::ScriptedInterruption;
 use codex_core::ScriptedReply;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
@@ -23,6 +24,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ReplayDisposition;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::timing::observations;
@@ -54,6 +56,7 @@ use super::scripted::is_compaction;
 use super::scripted::scripted_reply;
 use super::source::ModelStep;
 use super::source::Recording;
+use super::source::ReplyEnd;
 use super::source::TurnSource;
 use super::source::WAIT_TOOL;
 use super::tool_side::RecordedAnswers;
@@ -139,6 +142,7 @@ pub(super) async fn run(
         matched: 0,
         difference: None,
         end: None,
+        replay_disposition: None,
         completed: None,
     };
     let result = turn.drive(&manager, requests, deadline).await;
@@ -289,6 +293,8 @@ struct TurnRun {
     matched: usize,
     difference: Option<Value>,
     end: Option<(EndState, String)>,
+    /// What the turn's error told clients about sending its request again.
+    replay_disposition: Option<ReplayDisposition>,
     completed: Option<TurnCompleteEvent>,
 }
 
@@ -357,6 +363,7 @@ impl TurnRun {
             EventMsg::Warning(warning) => self.observed.warning(&warning.message),
             EventMsg::StreamError(error) => self.observed.warning(&error.message),
             EventMsg::Error(error) if error.affects_turn_status() && self.end.is_none() => {
+                self.replay_disposition = error.replay_disposition;
                 self.end = Some((EndState::Failed, error.message));
             }
             EventMsg::ExecApprovalRequest(request) => {
@@ -375,6 +382,7 @@ impl TurnRun {
                 if let Some(error) = &event.error
                     && self.end.is_none()
                 {
+                    self.replay_disposition = error.replay_disposition;
                     self.end = Some((EndState::Failed, error.message.clone()));
                 }
                 self.completed = Some(event);
@@ -428,6 +436,7 @@ impl TurnRun {
         }
         if is_compaction(body) {
             self.observed.request(RequestKind::Compaction, body);
+            self.observed.reply_end("completed".to_string());
             return Err(compaction_reply(self.observed.sampling_requests(), body));
         }
         let index = self.observed.sampling_requests();
@@ -445,6 +454,14 @@ impl TurnRun {
                 if let Some(cell) = &self.running_cell {
                     step.items.iter_mut().for_each(|item| name_running_cell(item, cell));
                 }
+                self.observed.reply_end(match &step.end {
+                    ReplyEnd::Completed(_) => "completed".to_string(),
+                    ReplyEnd::Interrupted(ScriptedInterruption::Close(code)) => format!("closed with {code}"),
+                    ReplyEnd::Interrupted(ScriptedInterruption::Dropped) => "connection dropped".to_string(),
+                    ReplyEnd::Interrupted(ScriptedInterruption::Error(event)) => {
+                        format!("error event with status {}", event["status"])
+                    }
+                });
                 Ok(step)
             }
             None => Err(self.refuse(
@@ -455,6 +472,7 @@ impl TurnRun {
     }
 
     fn refuse(&mut self, end: EndState, message: String) -> ScriptedReply {
+        self.observed.reply_end("refused".to_string());
         self.end = Some((end, message.clone()));
         ScriptedReply::Refused { message }
     }
@@ -562,6 +580,7 @@ impl TurnRun {
         let document = self.observed.into_document(RunFacts {
             end,
             detail,
+            replay_disposition: self.replay_disposition,
             model: self.source.model.slug,
             tools,
             tool_log,

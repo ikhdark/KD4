@@ -1,7 +1,10 @@
 //! Owns durable thread-queue storage and its migration from the disposable catalog.
 
+use super::RuntimeDbPath;
 use super::StateRuntime;
 use super::connections::read_existing;
+use super::open_read_only_state_pool;
+use super::state_db_path;
 use codex_protocol::ThreadId;
 use log::LevelFilter;
 use sqlx::ConnectOptions as _;
@@ -18,6 +21,49 @@ const QUEUE_DATABASE: &str = "thread-queues.sqlite";
 // An update starts the new version while the old one may still be closing.
 const OLDER_VERSION_EXIT_WAIT: Duration = Duration::from_secs(5);
 const QUEUES_HELD_BY_OLDER_VERSION: &str = "queued prompts are unavailable: an older KD4 version is still using this home. Close it, then restart this one";
+/// Names the queue database in diagnostics.
+pub const QUEUE_DB_LABEL: &str = "queue DB";
+
+const CATALOG_IS_BOUND: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'thread_queue_binding')";
+const AUTHORITY_MATCHES: &str = "SELECT EXISTS(SELECT 1 FROM main.queue_authority q
+         JOIN catalog.thread_queue_binding b ON q.identity = b.identity
+         JOIN catalog.backfill_state s ON s.id = 1
+         WHERE q.id = 1 AND (q.rollout_root IS NULL OR q.rollout_root = s.rollout_root))";
+const AUTHORITY_MISMATCH: &str = "queue authority does not match the catalog or rollout home";
+
+// Not one of `runtime_db_paths`: those can be quarantined and rebuilt, this one cannot.
+pub fn queue_db_path(home: &Path) -> RuntimeDbPath {
+    RuntimeDbPath { label: QUEUE_DB_LABEL, path: home.join(QUEUE_DATABASE) }
+}
+
+/// Whether startup refuses to run without the queue database. Writes nothing.
+pub async fn queue_db_is_required(home: &Path) -> anyhow::Result<bool> {
+    let catalog = state_db_path(home);
+    if !tokio::fs::try_exists(&catalog).await? {
+        return Ok(false);
+    }
+    let pool = open_read_only_state_pool(&catalog).await?;
+    let bound = sqlx::query_scalar(CATALOG_IS_BOUND).fetch_one(&pool).await;
+    pool.close().await;
+    Ok(bound?)
+}
+
+/// Fails where startup would refuse an intact queue database as not the catalog's own. Writes nothing.
+pub async fn check_queue_db_authority(home: &Path) -> anyhow::Result<()> {
+    let pool = open_read_only_state_pool(&home.join(QUEUE_DATABASE)).await?;
+    let matched = async {
+        let catalog = state_db_path(home);
+        let catalog = catalog.to_str().ok_or_else(|| anyhow::anyhow!("invalid catalog path"))?;
+        let mut connection = pool.acquire().await?;
+        sqlx::query("ATTACH DATABASE ? AS catalog").bind(catalog).execute(&mut *connection).await?;
+        anyhow::Ok(sqlx::query_scalar::<_, bool>(AUTHORITY_MATCHES).fetch_one(&mut *connection).await?)
+    }
+    .await;
+    pool.close().await;
+    anyhow::ensure!(matched?, AUTHORITY_MISMATCH);
+    Ok(())
+}
 
 impl StateRuntime {
     fn queues(&self) -> anyhow::Result<&SqlitePool> {
@@ -182,11 +228,7 @@ pub(super) async fn open_queue_pool(
 }
 
 async fn open_authority(home: &Path, catalog: &SqlitePool) -> anyhow::Result<SqlitePool> {
-    let bound: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'thread_queue_binding')",
-    )
-    .fetch_one(catalog)
-    .await?;
+    let bound: bool = sqlx::query_scalar(CATALOG_IS_BOUND).fetch_one(catalog).await?;
     let catalog_path = catalog
         .connect_options()
         .get_filename()
@@ -227,15 +269,8 @@ async fn initialize(queues: &SqlitePool, bound: bool) -> anyhow::Result<()> {
     if !bound {
         migrate(queues).await?;
     }
-    let matched: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM main.queue_authority q
-         JOIN catalog.thread_queue_binding b ON q.identity = b.identity
-         JOIN catalog.backfill_state s ON s.id = 1
-         WHERE q.id = 1 AND (q.rollout_root IS NULL OR q.rollout_root = s.rollout_root))",
-    )
-    .fetch_one(queues)
-    .await?;
-    anyhow::ensure!(matched, "queue authority does not match the catalog or rollout home");
+    let matched: bool = sqlx::query_scalar(AUTHORITY_MATCHES).fetch_one(queues).await?;
+    anyhow::ensure!(matched, AUTHORITY_MISMATCH);
 
     // Never infer deletion from an empty, rebuilding or incomplete catalog.
     sqlx::query(

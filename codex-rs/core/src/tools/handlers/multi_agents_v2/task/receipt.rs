@@ -45,7 +45,7 @@ const RECONCILE_CRITERION: &str = concat!(
     "If blocked, report the affected criteria and actual evidence; do not claim a pass.",
 );
 const RECONCILE_DRAFT: &str =
-    "Use agent_task/get with both IDs omitted to read your active contract. Correct the reported draft defect using the repository-relative net-delta paths named in the error. Do not claim changes attributed to another writer. If scope or attribution remains blocked, report it instead of retrying unchanged.";
+    "Use agent_task/get with both IDs omitted to read your active contract. Correct the reported draft defect using the repository-relative net-delta paths named in the error. Do not claim paths this attempt did not patch. If scope or attribution remains blocked, report it instead of retrying unchanged.";
 const INSPECT_RECEIPT_SCOPE: &str =
     "Use agent_task/get with both IDs omitted to confirm your write_scope. If the assigned scope cannot be sealed within the reported limit, submit status=blocked with the blocker and available evidence instead of retrying unchanged or omitting changes.";
 const NOTHING_TO_CITE: &str = concat!(

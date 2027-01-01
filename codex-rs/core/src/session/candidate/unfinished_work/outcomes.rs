@@ -19,6 +19,8 @@ pub(in crate::session::candidate) struct History {
     pub(in crate::session::candidate) covered: BTreeSet<PathBuf>,
     pub(in crate::session::candidate) failed: BTreeMap<PathBuf, (String, Miss)>,
     pub(in crate::session::candidate) advisories: Vec<(String, Miss)>,
+    /// For an open file: another file that had the same content when a command ran it.
+    pub(in crate::session::candidate) elsewhere: BTreeMap<PathBuf, (PathBuf, String)>,
 }
 
 /// An old layout chain must still be provable, including after a classifier upgrade.
@@ -137,6 +139,14 @@ impl UnfinishedWork {
                 seen.outcomes.push(run.clone());
             }
             history.outcomes.push(run);
+        }
+        for (path, sha) in contents.iter().filter(|(path, sha)| sha.is_some() && !history.covered.contains(*path)) {
+            // Newest first. This names a run for the reader and never covers the file.
+            let twin = history.outcomes.iter().chain(&seen.outcomes)
+                .find(|run| run.covers() && run.path != *path && run.source_sha256 == *sha);
+            if let Some(run) = twin {
+                history.elsewhere.insert(path.clone(), (run.path.clone(), run.command.clone()));
+            }
         }
         history.outcomes.reverse();
         let is_current = |run: &Ran| contents.get(&run.path).is_some_and(|sha| {

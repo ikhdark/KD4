@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use codex_command_analysis::checks::CommandChecks;
 use codex_command_analysis::command_preflight::preflight_invocation_in_environment;
 use codex_command_analysis::command_search::rg_search_no_match_for_launch;
+use codex_command_analysis::command_search::script_ends_with_rg_search;
 use codex_command_analysis::command_shape::CommandInvocation;
 use codex_command_analysis::launch::launch_contents;
 use codex_command_analysis::launch::refusal;
@@ -40,6 +41,9 @@ pub(super) struct LaunchAnalysis {
     pub(super) contents: LaunchContents,
     pub(super) checks: Option<CommandChecks>,
     pub(super) search_no_match_eligible: bool,
+    /// Exit 1 of the script is the answer of its last search. Unlike the field above, this says
+    /// nothing about how long the script runs.
+    pub(super) ends_with_search: bool,
     pub(super) managed_build: bool,
 }
 
@@ -107,15 +111,19 @@ pub(super) async fn analyze_launch(
         original_resolved_command
     };
     let shell_wrapper_is_owned = !command_invocation.is_argv();
-    let search_no_match_eligible = {
+    let (search_no_match_eligible, ends_with_search) = {
         let command = resolved_command.safety_command.clone();
         let stdin_closed = !args.tty && !args.pipe_stdin;
-        crate::tools::run_blocking_command_analysis(move || {
-            rg_search_no_match_for_launch(&command, shell_wrapper_is_owned, stdin_closed)
+        let plain_environment = CommandAttemptKey::plain_search_environment(&effective_environment);
+        let script_contents = (plain_environment && shell_wrapper_is_owned && stdin_closed)
+            .then(|| contents.commands.clone());
+        let (sole, last) = crate::tools::run_blocking_command_analysis(move || {
+            let sole = rg_search_no_match_for_launch(&command, shell_wrapper_is_owned, stdin_closed);
+            (sole, script_contents.is_some_and(|contents| script_ends_with_rg_search(&command, &contents)))
         })
         .await
-        .map_err(|error| analysis_failure("search", error))?
-            && CommandAttemptKey::plain_search_environment(&effective_environment)
+        .map_err(|error| analysis_failure("search", error))?;
+        (sole && plain_environment, last)
     };
     if contents.commands.iter().any(|found| found.class.is_check() || found.class == CommandClass::Tooling) {
         args.allow_long_run();
@@ -133,6 +141,7 @@ pub(super) async fn analyze_launch(
         contents,
         checks,
         search_no_match_eligible,
+        ends_with_search,
         managed_build,
     })))
 }

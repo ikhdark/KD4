@@ -185,6 +185,7 @@ impl ExecCommandHandler {
             shell_wrapper_is_owned,
             contents,
             checks,
+            ends_with_search,
             ..
         } = *analysis;
         let command = resolved_command.command;
@@ -312,6 +313,7 @@ impl ExecCommandHandler {
                     managed_build_wait_key: attempt.managed_build_wait_key,
                     raw_output_artifact: raw_output_artifact.clone(),
                     shell_wrapper_is_owned,
+                    ends_with_search,
                     hook_command: hook_command.clone(),
                     process_id,
                     yield_time_ms,

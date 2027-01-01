@@ -56,6 +56,8 @@ const READ_FILE_OUTPUT_CLASSIFICATION_SCOPE_DESCRIPTION: &str =
     "Bytes inspected for a non-display classification, not a format guarantee. Per-result live-page classification covers only canonical_range.";
 const READ_FILE_OUTPUT_FILE_REVISION_DESCRIPTION: &str =
     "Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot. Pass as if_file_revision on later live pages.";
+const READ_FILE_OUTPUT_GROWN_TO_BYTES_DESCRIPTION: &str =
+    "Present only if the file grew while it was read: its length at file_revision. The result covers the first file_bytes bytes, which read the same again; total_lines and EOF refer to them, the last line may be unfinished, and file_complete is false.";
 const READ_FILE_OUTPUT_RANGE_RECOVERY_DESCRIPTION: &str =
     "Exact undelivered live byte extents, including oversized line suffixes. Pass arguments to read_file, NOT read_tool_output; a change refuses the page. Check separate search cursors and missing_context. No snapshot was retained.";
 const READ_FILE_OUTPUT_SOURCE_SHA256_DESCRIPTION: &str =
@@ -194,6 +196,7 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
     output["properties"]["classification_scope"] = json!({"enum":[ClassificationScope::CompleteFile, ClassificationScope::Prefix], "description":READ_FILE_OUTPUT_CLASSIFICATION_SCOPE_DESCRIPTION});
     output["properties"]["inspected_bytes"] = json!({"type":"integer", "minimum":0});
     output["properties"]["file_revision"] = json!({"type":"string", "description":READ_FILE_OUTPUT_FILE_REVISION_DESCRIPTION});
+    output["properties"]["grown_to_bytes"] = json!({"type":"integer", "minimum":1, "description":READ_FILE_OUTPUT_GROWN_TO_BYTES_DESCRIPTION});
     output["properties"]["range_recovery"] = json!({"type":"object", "properties":{
         "tool":{"const":"read_file"}, "arguments":{"type":"object", "properties":{
             "path":{"type":"string"}, "if_file_revision":{"type":"string"},

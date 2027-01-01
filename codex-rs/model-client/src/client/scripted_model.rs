@@ -21,6 +21,7 @@ use serde_json::json;
 use tokio::io::DuplexStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::CurrentClientSetup;
@@ -42,8 +43,21 @@ pub enum ScriptedReply {
         /// Responses `usage` object.
         usage: Value,
     },
+    /// The response starts, unless there is no item, and ends without completing.
+    Interrupted { items: Vec<Value>, by: ScriptedInterruption },
     /// Nothing answers this request. The consumer gets a terminal provider error.
     Refused { message: String },
+}
+
+/// What ends a response that does not complete.
+#[derive(Clone, Debug)]
+pub enum ScriptedInterruption {
+    /// The service closes the socket with this code.
+    Close(u16),
+    /// The connection is lost without a close frame.
+    Dropped,
+    /// The members of a wire `error` event besides its type. The socket stays open.
+    Error(serde_json::Map<String, Value>),
 }
 
 pub type ScriptedReplyFuture = Pin<Box<dyn Future<Output = ScriptedReply> + Send>>;
@@ -94,12 +108,17 @@ async fn serve(model: Arc<dyn ScriptedModel>, thread_id: ThreadId, stream: Duple
             }
             Err(message) => (ScriptedReply::Refused { message }, Vec::new()),
         };
+        let mut interruption = None;
         let events = match reply {
             (ScriptedReply::Response { items, usage }, mut history) => {
                 let events = response_events(&response_id, &items, &usage);
                 history.extend(items);
                 accepted = Some(AcceptedResponse { id: response_id, history });
                 events
+            }
+            (ScriptedReply::Interrupted { items, by }, _) => {
+                interruption = Some(by);
+                if items.is_empty() { Vec::new() } else { started_events(&response_id, &items) }
             }
             (ScriptedReply::Refused { message }, _) => vec![json!({
                 "type": "response.failed",
@@ -113,6 +132,22 @@ async fn serve(model: Arc<dyn ScriptedModel>, thread_id: ThreadId, stream: Duple
             if socket.send(Message::text(event.to_string())).await.is_err() {
                 return;
             }
+        }
+        let last = match interruption {
+            None => continue,
+            Some(ScriptedInterruption::Error(mut event)) => {
+                event.insert("type".to_string(), json!("error"));
+                Message::text(Value::Object(event).to_string())
+            }
+            Some(ScriptedInterruption::Close(code)) => {
+                Message::Close(Some(CloseFrame { code: code.into(), reason: "scripted".into() }))
+            }
+            // Dropping the service half ends the stream after the events already sent.
+            Some(ScriptedInterruption::Dropped) => return,
+        };
+        // A close frame also ends this loop: the client's reply to it is the last message.
+        if socket.send(last).await.is_err() {
+            return;
         }
     }
 }
@@ -140,11 +175,16 @@ fn restore_history(text: &str, accepted: Option<AcceptedResponse>) -> Result<Val
     Ok(body)
 }
 
-fn response_events(response_id: &str, items: &[Value], usage: &Value) -> Vec<Value> {
+fn started_events(response_id: &str, items: &[Value]) -> Vec<Value> {
     let mut events = vec![json!({"type": "response.created", "response": {"id": response_id}})];
     events.extend(items.iter().enumerate().map(|(index, item)| {
         json!({"type": "response.output_item.done", "output_index": index, "item": item})
     }));
+    events
+}
+
+fn response_events(response_id: &str, items: &[Value], usage: &Value) -> Vec<Value> {
+    let mut events = started_events(response_id, items);
     events.push(json!({
         "type": "response.completed",
         "response": {"id": response_id, "status": "completed", "usage": usage},

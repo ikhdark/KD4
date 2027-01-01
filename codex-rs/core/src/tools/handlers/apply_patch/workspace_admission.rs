@@ -28,7 +28,8 @@ fn not_patched(reason: &str) -> String {
     format!("apply_patch: no files were changed by this attempt. {reason}")
 }
 
-/// Others held the claimed files until the deadline, and nothing is wrong with the patch itself.
+/// The claimed files were not free, or their filesystem did not answer, until the deadline. Nothing is
+/// wrong with the patch itself.
 pub(super) fn patch_workspace_busy(message: String, kept: bool) -> ToolFailure {
     let mut failure = ToolFailure::no_effects(ToolFailureCode::RetryableFailure, not_patched(&message));
     failure.safe_next_actions = vec![
@@ -56,7 +57,7 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
     fn from(error: PatchWorkspaceWaitError) -> Self {
         match error {
             PatchWorkspaceWaitError::Cancelled => Self::structured(patch_workspace_cancelled()),
-            PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message)) =>
+            PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message) | AdmissionRefusal::Unanswered(message)) =>
                 Self::structured(patch_workspace_busy(message, /*kept*/ false)),
             PatchWorkspaceWaitError::Admission(refusal) => patch_admission_refused(refusal),
         }

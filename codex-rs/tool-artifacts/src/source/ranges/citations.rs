@@ -1,7 +1,7 @@
 //! Bind live line selections and text continuations to rechecked source and body hashes.
 use std::collections::BTreeMap;
 
-use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES};
+use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileRevision};
 use codex_utils_path_uri::PathUri;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,7 @@ use crate::{ToolOutputSelector as Selector, ToolOutputSelectorResult as Row, Too
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LiveLineRead {
     pub uri: String,
-    // Provenance only. The digests decide whether the read still applies.
+    /// Names the file object that was read. The digests decide whether its content still applies.
     revision: String,
     bytes: u64,
     scan_sha256: Option<String>,
@@ -35,10 +35,18 @@ enum Delivery {
     Bytes,
 }
 
+/// Ranges delivered from a recorded whole-file snapshot, with the length and hash of that file.
+/// It names content only: a record has no file identity.
+pub struct SnapshotRead<'a> {
+    pub sha256: &'a str,
+    pub bytes: u64,
+    pub ranges: &'a [(u64, u64)],
+}
+
 /// Why earlier reads do not support cited lines of the current file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadGap {
-    /// The bytes before the end of the file that was read are not the same now.
+    /// The file is another one now, or its bytes up to the end that was read are not the same.
     Changed,
     /// The file changed during every attempt to check it.
     Changing,
@@ -48,7 +56,7 @@ pub enum ReadGap {
 
 impl ReadGap {
     fn of_read(reader: &Reader<'_>) -> Self {
-        if reader.changed { Self::Changing } else { Self::Unreadable }
+        if reader.change.is_some() { Self::Changing } else { Self::Unreadable }
     }
 }
 
@@ -125,21 +133,23 @@ impl LineScan {
 }
 
 impl LiveLineRead {
-    /// Rebuild requested line boundaries and hash all candidate bodies in
-    /// one bounded, revision-checked pass. No whole-file credit or snapshot.
-    /// A file may grow after a read: its first bytes, up to the size that was
-    /// read, must still have the hash of that read. Returns the current hash.
+    /// The hash of the current file and whether all of it was read, if the reads support
+    /// the lines. Without lines, all of the file must have been read.
+    ///
+    /// One bounded pass rebuilds the line boundaries, hashes all candidate bodies, and
+    /// hashes the file up to the length that each read saw. A file may grow after a read:
+    /// its first bytes, up to that length, must still have the hash of that read, and a
+    /// cited line must end inside them. Live pages never make a file fully read.
     /// The caller passes only reads of this file; they may name it differently.
     pub async fn covered_revision(
-        fs: &dyn ExecutorFileSystem, path: &PathUri, reads: &[&Self], lines: &[(usize, usize)],
-    ) -> Result<String, ReadGap> {
+        fs: &dyn ExecutorFileSystem, path: &PathUri, reads: &[&Self], snapshots: &[SnapshotRead<'_>],
+        lines: &[(usize, usize)],
+    ) -> Result<(String, bool), ReadGap> {
         let cancel = CancellationToken::new();
         let mut attempt = 1;
         loop {
-            let mut reader = Reader {
-                fs, path, cancellation_token: &cancel, revision: None, size: None, changed: false,
-            };
-            let result = Self::cover(&mut reader, reads, lines).await;
+            let mut reader = Reader::new(fs, path, &cancel, None);
+            let result = Self::cover(&mut reader, reads, snapshots, lines).await;
             if result != Err(ReadGap::Changing) || attempt == SOURCE_READ_ATTEMPTS { return result; }
             source_settled(&cancel).await;
             attempt += 1;
@@ -147,26 +157,37 @@ impl LiveLineRead {
     }
 
     async fn cover(
-        reader: &mut Reader<'_>, reads: &[&Self], lines: &[(usize, usize)],
-    ) -> Result<String, ReadGap> {
-        if lines.is_empty() || lines.iter().any(|&(start, end)| start == 0 || start > end) {
+        reader: &mut Reader<'_>, reads: &[&Self], snapshots: &[SnapshotRead<'_>], lines: &[(usize, usize)],
+    ) -> Result<(String, bool), ReadGap> {
+        if lines.iter().any(|&(start, end)| start == 0 || start > end) {
             return Err(ReadGap::Uncovered);
         }
-        let selectors = lines.iter().map(|&(start, end)| FileSelector::Exact(
-            Selector::Lines { start, end },
-        )).collect::<Vec<_>>();
+        // The scan hashes only for a line selection. Any line will do for a whole file.
+        let selectors = if lines.is_empty() { &[(1, 1)] } else { lines }.iter()
+            .map(|&(start, end)| FileSelector::Exact(Selector::Lines { start, end }))
+            .collect::<Vec<_>>();
         let first = match reader.read(0, FILE_RANGE_MAX_BYTES).await {
             Ok(first) => first,
             Err(_) => return Err(ReadGap::of_read(reader)),
         };
         let size = reader.size.ok_or(ReadGap::Unreadable)?;
-        if size > SCAN_BYTES || reader.revision.as_deref().is_none_or(str::is_empty) {
+        let Some(revision) = reader.revision.clone().filter(|revision| size <= SCAN_BYTES && !revision.is_empty())
+        else {
             return Err(ReadGap::Unreadable);
+        };
+        if snapshots.is_empty() && !reads.iter().any(|read| read.scan_sha256.is_some()) {
+            return Err(ReadGap::Uncovered);
         }
-        if !reads.iter().any(|read| read.scan_sha256.is_some()) { return Err(ReadGap::Uncovered); }
+        // A file that replaced the one that was read is not a later state of it.
+        let stands = |read: &Self| read.bytes <= size && FileRevision::same_file(&read.revision, &revision);
         let mut scan = LineScan::default();
-        for read in reads.iter().filter(|read| read.bytes <= size) {
-            if read.scan_sha256.is_some() { scan.prefixes.insert(read.bytes, None); }
+        let mut hash_prefix = |bytes: u64| {
+            // The scan has no chunk that ends at zero.
+            scan.prefixes.insert(bytes, (bytes == 0).then(|| hex::encode(Sha256::digest([]))));
+        };
+        for read in snapshots.iter().filter(|read| read.bytes <= size) { hash_prefix(read.bytes); }
+        for read in reads.iter().filter(|read| stands(read) && read.scan_sha256.is_some()) { hash_prefix(read.bytes); }
+        for read in reads.iter().filter(|read| stands(read)) {
             for &Window(lo, hi, _, _) in &read.windows {
                 if lo >= hi || hi > read.bytes || hi - lo > MAX_SERIALIZED_RANGE_BYTES as u64 {
                     return Err(ReadGap::Uncovered);
@@ -186,10 +207,21 @@ impl LiveLineRead {
         let mut selected = Vec::new();
         let mut matched = Vec::new();
         let mut changed = false;
+        let starts_file = |bytes: u64, digest: &str|
+            scan.prefixes.get(&bytes).and_then(Option::as_deref) == Some(digest);
+        for read in snapshots {
+            if starts_file(read.bytes, read.sha256) {
+                selected.extend_from_slice(read.ranges);
+            } else {
+                changed = true;
+            }
+        }
+        let snapshot_bytes = crate::normalize_byte_ranges_with_fit(selected.clone(), |_, _| true);
+        matched.extend_from_slice(&snapshot_bytes);
+        // Only a read of the file at its present length can reach its end.
+        let whole = snapshot_bytes == [(0, size)];
         for read in reads {
-            if read.bytes > size || read.scan_sha256.as_ref().is_some_and(|digest|
-                scan.prefixes.get(&read.bytes).and_then(Option::as_ref) != Some(digest))
-            {
+            if !stands(read) || read.scan_sha256.as_ref().is_some_and(|digest| !starts_file(read.bytes, digest)) {
                 changed = true;
                 continue;
             }
@@ -211,19 +243,26 @@ impl LiveLineRead {
         }
         let selected = crate::normalize_byte_ranges_with_fit(selected, |_, _| true);
         let covered = crate::normalize_byte_ranges_with_fit(matched, |_, _| true);
-        let complete = lines.iter().copied().all(|(start, end)| end <= index.lines
-            && index.range(start, end, size).is_some_and(|range| {
-                [&selected, &covered].iter().all(|windows| windows.iter()
-                    .any(|&(lo, hi)| lo <= range.start && range.end <= hi))
-            }));
+        let complete = if lines.is_empty() { whole } else {
+            lines.iter().copied().all(|(start, end)| end <= index.lines
+                && index.range(start, end, size).is_some_and(|range| {
+                    [&selected, &covered].iter().all(|windows| windows.iter()
+                        .any(|&(lo, hi)| lo <= range.start && range.end <= hi))
+                }))
+        };
         if !complete {
-            return Err(if changed { ReadGap::Changed } else { ReadGap::Uncovered });
+            // Something still stands, so the rest of the file was not read.
+            let partly = lines.is_empty() && !snapshot_bytes.is_empty();
+            return Err(if changed && !partly { ReadGap::Changed } else { ReadGap::Uncovered });
         }
-        // A replacement while the last page's handle was open is only
-        // observable on reopen. Check the same revision before accepting.
-        match reader.read(0, 1).await {
-            Ok(_) => Ok(hash),
-            Err(_) => Err(ReadGap::of_read(reader)),
+        // A replacement while the last page's handle was open is only observable on reopen.
+        // The chunks of a file that grew during the scan must read the same again.
+        if reader.read(0, 1).await.is_err() || reader.settle().await.is_err() {
+            return Err(ReadGap::of_read(reader));
         }
+        // It is longer than `size` by now, so nobody has read all of it.
+        let grown = reader.grown_to().is_some();
+        if lines.is_empty() && grown { return Err(ReadGap::Changing); }
+        Ok((hash, whole && !grown))
     }
 }

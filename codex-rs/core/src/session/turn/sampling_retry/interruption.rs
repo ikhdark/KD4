@@ -1,15 +1,13 @@
 //! Carry a non-replayed sampling interruption into terminal evidence and history.
 
-use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::TurnTiming;
 use serde::Serialize;
 use serde_json::json;
 
 use super::SamplingAttemptProgress;
-use crate::client_common::ResponseAttemptIdentity;
+use crate::responses_retry::UnknownOutcome;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::responses_retry::ResponsesStreamRetryState;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,23 +36,19 @@ impl From<&SamplingAttemptProgress> for Progress {
 }
 
 struct InterruptedStream {
-    source: ResponseAttemptIdentity,
     progress: Progress,
     evidence: serde_json::Value,
 }
 
-/// Nothing to record unless the error says that the outcome of the request is unknown.
 pub(super) async fn record(
     sess: &Session,
     turn: &TurnContext,
-    retry_state: &ResponsesStreamRetryState<'_>,
-    error: &CodexErr,
+    unknown: UnknownOutcome,
     attempt: u64,
     observed: &SamplingAttemptProgress,
     client_only_interruption: bool,
 ) {
-    let Some(stopped) = retry_state.stopped_sampling_stream(error) else { return };
-    let source = stopped.attempt;
+    let UnknownOutcome { source, trigger, http_status, failure } = unknown;
     let progress = Progress::from(observed);
     // This is a session snapshot, not a claim that the interrupted request
     // launched these calls. History and the process ledger can name the same call.
@@ -62,12 +56,13 @@ pub(super) async fn record(
     pending.extend(sess.services.unified_exec_manager.pending_launch_calls().await);
     let evidence = json!({
         "turn_id": turn.sub_id,
-        "sampling_request_id": source.sampling_request_id,
-        "physical_attempt_id": source.physical_attempt_id,
+        "sampling_request_id": source.as_ref().map(|source| &source.sampling_request_id),
+        "physical_attempt_id": source.as_ref().map(|source| &source.physical_attempt_id),
         "response_id": observed.response_id,
         "attempt": attempt,
-        "trigger": stopped.trigger,
-        "failure": stopped.failure,
+        "trigger": trigger,
+        "http_status": http_status,
+        "failure": failure,
         "progress": progress,
         "provider_action_possible": observed.provider_action_possible,
         "session_pending_calls_at_stop": pending.len(),
@@ -76,7 +71,6 @@ pub(super) async fn record(
         "automatic_replay": false,
     });
     turn.extension_data.insert(InterruptedStream {
-        source: source.clone(),
         progress,
         evidence: evidence.clone(),
     });
@@ -98,8 +92,8 @@ impl TurnContext {
         let interrupted = self.extension_data.get::<InterruptedStream>()?;
         // Only local identity and the observed stage enter the developer message.
         let attempt = json!({
-            "sampling_request_id": interrupted.source.sampling_request_id,
-            "physical_attempt_id": interrupted.source.physical_attempt_id,
+            "sampling_request_id": interrupted.evidence["sampling_request_id"],
+            "physical_attempt_id": interrupted.evidence["physical_attempt_id"],
             "progress": interrupted.progress,
             "session_pending_calls_at_stop": interrupted.evidence["session_pending_calls_at_stop"],
         });

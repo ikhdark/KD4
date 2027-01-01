@@ -238,6 +238,7 @@ pub(super) async fn select(
     if reader.cancellation_token.is_cancelled() {
         return Err(super::READ_FILE_CANCELLED.into());
     }
+    reader.settle().await?;
     let update_status = |output: &mut Value| {
         let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();
         let complete = rows.iter().all(Row::is_complete_row);
@@ -246,7 +247,7 @@ pub(super) async fn select(
         // cursors advance matches, not context; keep them on their own rows.
         let pending = rows.iter().filter_map(|row| row.get("continuation"))
             .filter(|next| next["kind"] == "bytes").cloned().collect();
-        output["file_complete"] = json!(super::live_file_complete(rows, size));
+        output["file_complete"] = json!(super::live_file_complete(output, size));
         super::set_recovery(output, pending, None);
         output["complete"] = json!(complete);
         output["delivered_selection_complete"] = json!(complete);
@@ -255,13 +256,21 @@ pub(super) async fn select(
         ));
     };
     output["results"] = Value::Array(results);
+    if output["binary_recovery"].is_array() {
+        output["binary_recovery"] = super::binary_recovery(reader.path, 0, size, reader.revision.as_deref());
+    }
+    super::bind_settled(&mut output, reader);
     update_status(&mut output);
     if args.fits(&output) {
         let extended = with_excerpts(reader, &output, remaining).await.filter(|extended| args.fits(extended));
         return Ok(extended.unwrap_or(output));
     }
 
-    output["delivery_note"] = json!(LIVE_SELECTION_OVER_BUDGET);
+    output["delivery_note"] = if reader.grown_to().is_some() {
+        json!(format!("{} {LIVE_SELECTION_OVER_BUDGET}", super::GREW_WHILE_READ_NOTE))
+    } else {
+        json!(LIVE_SELECTION_OVER_BUDGET)
+    };
     for (i, request) in selectors.iter().enumerate().rev() {
         let row = &mut output["results"][i];
         if Row::row_status(row).is_some_and(Status::is_resumable) {

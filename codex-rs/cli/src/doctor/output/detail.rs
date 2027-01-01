@@ -399,6 +399,7 @@ fn state_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Hu
     push_row_if_present(&mut out, parsed, state::SQLITE_HOME_LABEL, "sqlite home");
     push_database_row(&mut out, parsed, codex_state::STATE_DB_LABEL, options);
     push_database_row(&mut out, parsed, codex_state::LOG_DB_LABEL, options);
+    push_database_row(&mut out, parsed, codex_state::QUEUE_DB_LABEL, options);
     for (source, label) in [
         (state::ACTIVE_ROLLOUTS_LABEL, "active rollouts"),
         (state::ARCHIVED_ROLLOUTS_LABEL, "archived rollouts"),
@@ -421,8 +422,10 @@ fn state_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Hu
             state::SQLITE_HOME_LABEL,
             codex_state::STATE_DB_LABEL,
             codex_state::LOG_DB_LABEL,
+            codex_state::QUEUE_DB_LABEL,
             &state::integrity_label(codex_state::STATE_DB_LABEL),
             &state::integrity_label(codex_state::LOG_DB_LABEL),
+            &state::integrity_label(codex_state::QUEUE_DB_LABEL),
             state::ACTIVE_ROLLOUTS_LABEL,
             state::ARCHIVED_ROLLOUTS_LABEL,
         ],

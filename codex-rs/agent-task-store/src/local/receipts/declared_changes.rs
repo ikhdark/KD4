@@ -55,16 +55,44 @@ fn declared_changes_unobserved(unchanged: impl std::fmt::Debug, observed: impl s
     format!("declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {observed:?}")
 }
 
-fn declared_changes_by_another_writer(claimed_foreign: impl std::fmt::Debug) -> String {
-    format!("receipt declares source changes not written by this attempt: {claimed_foreign:?}")
+/// An assigned scratch folder can hold files that the host does not hash.
+fn why_not_observed<'a>(
+    paths: impl IntoIterator<Item = &'a String>, before: &crate::SourceManifest, after: &crate::SourceManifest,
+) -> String {
+    let reasons = paths.into_iter().filter_map(|path| after.why_unhashed(path).or_else(|| before.why_unhashed(path)));
+    reasons.map(|reason| format!(". {reason}")).collect()
 }
 
-fn foreign_changes_note(paths: impl std::fmt::Display) -> String {
-    format!("Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {paths}")
+// The ledger holds only what this attempt wrote through apply_patch. A file that its own
+// commands wrote looks the same here as one from somebody else.
+fn declared_changes_not_patched(unattributed: impl std::fmt::Debug) -> String {
+    format!("declared changes name paths that were not written through this attempt's patches, so the host cannot tell who wrote them: {unattributed:?}. Leave them out of declared_changes; the receipt lists them as a risk")
+}
+
+fn unattributed_changes_note(paths: impl std::fmt::Display) -> String {
+    format!("Scoped paths changed since dispatch, but not through this attempt's patches. A command of this attempt or another writer can have written them, so their author is unknown: {paths}")
 }
 
 fn changed_after_patch(path: &str) -> String {
     format!("This attempt patched {path}, but the file changed again after its last patch: by a command of this attempt or by another writer. Check the net change before attributing it.")
+}
+
+fn large_after_patch(path: &str) -> String {
+    format!("This attempt patched {path}, which is now too large to hash. Whether it changed again after the patch was not compared.")
+}
+
+fn build_folders_not_compared(folders: impl std::fmt::Display) -> String {
+    format!("Nothing in these build output folders was compared, so changes there are not listed, also to files that were patched or present at dispatch: {folders}")
+}
+
+/// The first paths, and how many more there are.
+fn listed(paths: &[&str]) -> String {
+    const LISTED: usize = 12;
+    let mut text = paths.iter().take(LISTED).copied().collect::<Vec<_>>().join(", ");
+    if paths.len() > LISTED {
+        text.push_str(&format!(", and {} more", paths.len() - LISTED));
+    }
+    text
 }
 
 fn validate_completion_manifest_delta(
@@ -79,11 +107,14 @@ fn validate_completion_manifest_delta(
 ) -> StoreResult<()> {
     let mut authorizer = crate::write_contract::SourceWriteAuthorizer::new(root, assignment, attempt.amendment.as_ref())?;
     let changed = before.changes_to(after);
+    let unread_folders = before.unread_folders().chain(after.unread_folders()).collect::<BTreeSet<_>>();
+    if !unread_folders.is_empty() {
+        draft.risks.push(build_folders_not_compared(listed(&unread_folders.into_iter().collect::<Vec<_>>())));
+    }
 
-    let written = ledger.complete().then_some(&ledger.postimages);
     let paths = changed.iter().map(|(path, _)| (*path).to_owned())
         .chain(declared.iter().cloned())
-        .chain(written.into_iter().flat_map(|rows| rows.keys()).cloned()).collect::<Vec<_>>();
+        .chain(ledger.postimages.keys().cloned()).collect::<Vec<_>>();
     let identities = crate::scope::ownership_path_identity_keys(root, &paths)?;
     let by_path = paths.iter().zip(&identities)
         .map(|(path, key)| (path.as_str(), key.as_str())).collect::<BTreeMap<_, _>>();
@@ -95,7 +126,14 @@ fn validate_completion_manifest_delta(
         }
     }
     let observed = changed.iter().map(|(path, _)| key_of(path)).collect::<BTreeSet<_>>();
-    let Some(written) = written else {
+    let written = ledger.postimages.iter().map(|(path, hash)| (key_of(path), hash)).collect::<BTreeMap<_, _>>();
+    // The patch is known. What the file holds now is not, as it is too large to hash.
+    for (path, _) in changed.iter().filter(|(path, _)| written.contains_key(key_of(path))) {
+        if after.why_unhashed(path).is_some() {
+            draft.risks.push(large_after_patch(path));
+        }
+    }
+    if !ledger.complete() {
         // Without ownership evidence, keep the existing unattributed, all-delta
         // comparison and enforce the contract conservatively on every operation.
         for (path, _) in &changed {
@@ -103,34 +141,50 @@ fn validate_completion_manifest_delta(
         }
         if observed != declared_keys {
             let expected = changed.iter().map(|(path, _)| *path).collect::<Vec<_>>();
-            return Err(StoreError::InvalidAssignment(declared_changes_must_match_delta(&expected, declared)));
+            let unobserved = declared.iter().filter(|path| !observed.contains(key_of(path)));
+            let reasons = why_not_observed(unobserved, before, after);
+            return Err(StoreError::InvalidAssignment(declared_changes_must_match_delta(&expected, declared) + &reasons));
         }
         return Ok(());
-    };
-    let unchanged = declared.iter().filter(|path| !observed.contains(key_of(path))).collect::<Vec<_>>();
+    }
+    // In build output only the patch record shows what this attempt wrote.
+    let unread = |path: &str| !observed.contains(key_of(path)) && (before.is_unread(path) || after.is_unread(path));
+    for path in ledger.postimages.keys().filter(|path| unread(path)) {
+        authorizer.authorize(path)?;
+        if !declared_keys.contains(key_of(path)) {
+            draft.declared_changes.push(host_recorded::patched(path.clone()));
+        }
+    }
+    let unchanged = declared.iter()
+        .filter(|path| !observed.contains(key_of(path)) && !(unread(path) && written.contains_key(key_of(path))))
+        .collect::<Vec<_>>();
     if !unchanged.is_empty() {
-        return Err(StoreError::InvalidAssignment(declared_changes_unobserved(unchanged, observed)));
+        let reasons = why_not_observed(unchanged.iter().copied(), before, after);
+        return Err(StoreError::InvalidAssignment(declared_changes_unobserved(unchanged, observed) + &reasons));
     }
-    let written = written.iter().map(|(path, hash)| (key_of(path), hash)).collect::<BTreeMap<_, _>>();
-    let claimed_foreign = declared.iter().filter(|path| !written.contains_key(key_of(path))).collect::<Vec<_>>();
-    if !claimed_foreign.is_empty() {
-        return Err(StoreError::InvalidAssignment(declared_changes_by_another_writer(claimed_foreign)));
+    let unattributed = declared.iter().filter(|path| !written.contains_key(key_of(path))).collect::<Vec<_>>();
+    if !unattributed.is_empty() {
+        return Err(StoreError::InvalidAssignment(declared_changes_not_patched(unattributed)));
     }
-    let mut foreign = Vec::new();
+    let mut unattributed = Vec::new();
     for (path, operation) in changed {
         let key = key_of(path);
         let Some(last_write) = written.get(key) else {
-            foreign.push(path);
+            unattributed.push(path);
             continue;
         };
-        // Typed prohibitions govern this actor's mutations, not another
-        // writer's workspace drift when the complete host ledger separates it.
+        // Typed prohibitions govern this actor's patches, not workspace drift
+        // that the complete host ledger separates from them.
         authorizer.authorize(path)?;
         let live = after.entries.binary_search_by(|entry| entry.path.as_str().cmp(path))
             .ok().and_then(|index| after.entries[index].content_hash.as_deref());
-        if last_write.as_deref() != live {
-            // A formatter that this attempt ran or a second writer changed this endpoint. The
-            // patch is known, but the operation from dispatch to handoff is not this patch's.
+        if after.why_unhashed(path).is_some() {
+            if !declared_keys.contains(key) {
+                draft.declared_changes.push(host_recorded::patched(path.to_owned()));
+            }
+        } else if last_write.as_deref() != live {
+            // Something changed this endpoint again. The patch is known, but
+            // the operation from dispatch to handoff is not this patch's.
             draft.risks.push(changed_after_patch(path));
             if !declared_keys.contains(key) {
                 draft.declared_changes.push(host_recorded::patched(path.to_owned()));
@@ -139,13 +193,8 @@ fn validate_completion_manifest_delta(
             draft.declared_changes.push(host_recorded::change(path, operation));
         }
     }
-    if !foreign.is_empty() {
-        const LISTED: usize = 12;
-        let mut note = foreign_changes_note(foreign.iter().take(LISTED).copied().collect::<Vec<_>>().join(", "));
-        if foreign.len() > LISTED {
-            note.push_str(&format!(", and {} more", foreign.len() - LISTED));
-        }
-        draft.risks.push(note);
+    if !unattributed.is_empty() {
+        draft.risks.push(unattributed_changes_note(listed(&unattributed)));
     }
     Ok(())
 }

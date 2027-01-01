@@ -10,7 +10,12 @@ pub(crate) struct ScriptCommands {
     pub commands: Vec<Vec<String>>,
     /// Those that can decide the exit code of the script.
     pub statements: Vec<Statement>,
+    pub last_pipeline: LastPipeline,
 }
+
+/// The commands of the last pipeline of a PowerShell script, with `None` for a computed word. Empty
+/// unless the script always reaches it, they alone decide the exit code, and none hides its errors.
+pub(crate) type LastPipeline = Vec<Vec<Option<String>>>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 pub(crate) struct Statement {
@@ -36,6 +41,6 @@ impl ScriptCommands {
     /// For a script whose parts are not told apart.
     pub(crate) fn one_statement(commands: Vec<Vec<String>>) -> Self {
         let statements = vec![Statement { commands: commands.len(), leaves: Leaves::No, keeps_exit: false }];
-        Self { commands, statements }
+        Self { commands, statements, last_pipeline: LastPipeline::new() }
     }
 }

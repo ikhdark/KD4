@@ -108,3 +108,4 @@ pub use executor::RemoveOptions;
 pub use file_revision::FileDigest;
 pub use file_revision::FileRangeChanged;
 pub use file_revision::FileRangeRead;
+pub use file_revision::FileRevision;

@@ -27,6 +27,13 @@ pub fn create_env(
     create_env_from_os_vars(std::env::vars_os(), policy, thread_id)
 }
 
+/// `cmd.exe` keeps its own state in hidden variables such as `=ExitCode`, which a terminal refuses
+/// to start with. Only `=C:`, the current folder of a drive, means something to another program.
+fn is_shell_state(name: &str) -> bool {
+    name.starts_with('=')
+        && !matches!(name.as_bytes(), [b'=', drive, b':'] if drive.is_ascii_alphabetic())
+}
+
 fn create_env_from_os_vars<I>(
     vars: I,
     policy: &ShellEnvironmentPolicy,
@@ -37,7 +44,8 @@ where
 {
     create_env_from_vars(
         vars.into_iter()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(key, _)| !is_shell_state(key)),
         policy,
         thread_id,
     )

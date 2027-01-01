@@ -65,8 +65,8 @@ fn file_over_snapshot_limit() -> String {
     format!("later metadata shows the file exceeds the {MAX_FILE_MIB} MiB snapshot limit; resolve the original read error before attempting a range read")
 }
 
-fn file_kept_changing(attempts: usize) -> String {
-    format!("the file changed while it was read, in each of {attempts} attempts, so no snapshot was taken. It is within the {MAX_FILE_MIB} MiB limit. Repeat the read when its writer is quiet. To read part of it now, pass bytes selectors with encoding hex or base64: they read only those bytes, whose offsets stay valid in an append-only file.")
+fn file_kept_changing(attempts: usize, bytes: u64) -> String {
+    format!("the file changed while it was read, in each of {attempts} attempts, so no snapshot was taken and nothing was returned. It is now {bytes} bytes, within the {MAX_FILE_MIB} MiB limit. Repeat the read when its writer is quiet. To read part of it now, select lines, bytes, the tail or a literal search: they read the part that exists when the read starts.")
 }
 
 /// Reads an ordinary path of the workspace's filesystem.
@@ -384,7 +384,14 @@ pub(super) async fn read_environment_file(
                 }
                 return Err(diagnostic_error(file_over_snapshot_limit()));
             }
-            return Err(FunctionCallError::RespondToModel(primary_error.unwrap_or_else(|| file_kept_changing(attempt))));
+            // No two whole-file reads agreed. Live ranges only need the selected part to hold still.
+            if failure.is_ok() && args.reads_live_ranges() {
+                return ranges::read_ranges(invocation, args, fs.as_ref(), &path)
+                    .await.map(EnvironmentFileRead::Ranges);
+            }
+            return Err(FunctionCallError::RespondToModel(
+                primary_error.unwrap_or_else(|| file_kept_changing(attempt, metadata.size)),
+            ));
         }
     };
     let file_bytes = contents.len();

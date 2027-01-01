@@ -18,8 +18,10 @@ use crate::elicitation::ElicitationRequestManager;
 use crate::elicitation::ElicitationRequestRouter;
 use crate::mcp::ToolPluginProvenance;
 use crate::rmcp_client::AsyncManagedClient;
+use crate::rmcp_client::CatalogUse;
 use crate::rmcp_client::ManagedCatalogListing;
 use crate::rmcp_client::ManagedClient;
+use crate::rmcp_client::McpCatalogGap;
 use crate::rmcp_client::StartupOutcomeError;
 use crate::server::McpServerMetadata;
 use crate::tools::ToolInfo;
@@ -47,6 +49,7 @@ mod tool_calls;
 
 pub(crate) use deferred_catalog::BorrowedDeferredCatalog;
 pub(crate) use deferred_catalog::DeferredCatalogKey;
+pub(crate) use deferred_catalog::DeferredCatalogState;
 pub(crate) use deferred_catalog::LiveDeferredCatalog;
 pub use resources::McpServerCollection;
 pub use resources::McpServerCollectionError;
@@ -208,7 +211,7 @@ impl McpConnectionManager {
     pub async fn tool_catalog_revision(&self) -> u64 {
         for (_, client) in self.admitted_clients() {
             // Revoke invalid donor snapshots before reusing an aggregate.
-            client.observed_deferred_snapshot().await;
+            client.observed_deferred_state().await;
             client.observe_catalog_unavailable().await;
         }
         self.tool_catalog_revision.load(Ordering::Acquire)
@@ -349,7 +352,7 @@ impl McpConnectionManager {
                 err if err.is_timeout() => "MCP initialization or tool discovery timed out",
                 _ => "MCP initialization or tool discovery failed",
             }))?;
-            if !client.client.is_healthy().await || client.current_catalog().is_none() {
+            if !client.client.is_healthy().await || client.current_catalog(CatalogUse::Listing).is_err() {
                 return Err(diagnostic("MCP tool catalog is unavailable after startup"));
             }
             Ok(())
@@ -486,21 +489,21 @@ impl McpConnectionManager {
         )
     }
 
-    /// Whether its tool list was invalidated and the new one has not arrived. Nothing says that
-    /// a tool which cannot be found meanwhile is gone.
-    pub fn is_refreshing_tools(&self, server_name: &str) -> bool {
-        self.clients.get(server_name).is_some_and(AsyncManagedClient::is_refreshing)
-    }
-
     /// Returns the current information for one raw tool name without rebuilding
-    /// the aggregate catalog for every configured server.
-    pub async fn tool_info(&self, server_name: &str, tool_name: &str) -> Option<ToolInfo> {
-        if !self.tool_plugin_provenance.admits(server_name) { return None; }
-        let managed_client = self.clients.get(server_name)?;
-        managed_client
-            .tool_info(tool_name)
-            .await
-            .map(|tool| self.with_server_metadata(tool))
+    /// the aggregate catalog for every configured server. None means that the
+    /// server does not offer the tool; a gap means that this is not known.
+    pub async fn tool_info(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+    ) -> Result<Option<ToolInfo>, McpCatalogGap> {
+        let client = self
+            .clients
+            .get(server_name)
+            .filter(|_| self.tool_plugin_provenance.admits(server_name))
+            .ok_or(McpCatalogGap::Unavailable)?;
+        let tool = client.tool_info(tool_name).await?;
+        Ok(tool.map(|tool| self.with_server_metadata(tool)))
     }
 
     pub async fn server_supports_sandbox_state_meta_capability(

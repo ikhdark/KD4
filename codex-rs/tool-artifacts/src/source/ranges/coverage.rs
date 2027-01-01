@@ -8,7 +8,12 @@ use super::ByteEncoding;
 
 // Live text and raw pages share the same exact-coverage rule. Coordinates
 // on omitted rows and search matches without a delivered body do not count.
-pub(super) fn live_file_complete(rows: &[Value], size: u64) -> bool {
+pub(super) fn live_file_complete(output: &Value, size: u64) -> bool {
+    // A page of a file that grew ends before the file does.
+    if !output["grown_to_bytes"].is_null() {
+        return false;
+    }
+    let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut delivered = Vec::new();
     let mut include = |row: &Value| {
         if (row["text"].is_string() || row["data_base64"].is_string() || row["data_hex"].is_string())
@@ -49,7 +54,7 @@ pub(super) fn update_range_coverage(
         json!({"kind":"bytes", "start":start, "end":end})
     }));
 
-    let file_complete = live_file_complete(results, size);
+    let file_complete = live_file_complete(output, size);
     let complete = pending.is_empty();
     output["complete"] = json!(complete);
     output["delivered_selection_complete"] = json!(complete);

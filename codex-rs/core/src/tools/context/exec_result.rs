@@ -86,7 +86,7 @@ pub struct ExecCommandToolOutput {
     /// Whether the process has exited, even if its output pipe is still draining
     /// or the platform did not provide an exit code.
     pub process_exited: bool,
-    /// Exit 1 from a classified standalone search means no matches.
+    /// Exit 1 from a classified search, alone or at the end of a script, means no matches.
     pub search_no_match: bool,
     pub original_token_count: Option<usize>,
     pub hook_command: Option<String>,
