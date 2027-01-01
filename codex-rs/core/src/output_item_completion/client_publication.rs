@@ -19,6 +19,8 @@ use super::turn_items::assistant_message_text;
 
 const STOPPED_WHILE_CHECKED: &str =
     "_This turn was stopped before KD4 finished checking this answer._";
+const SENT_BACK: &str =
+    "_KD4 sent this answer back for more work, and the turn ended before there was another one. It may be incomplete._";
 
 /// Turn-local client publication only. Authored history and finalized facts
 /// retain their existing owner; rejected candidates never become completed UI items.
@@ -40,15 +42,37 @@ impl DeferredFinalOutput {
 
     /// A repair may reuse the rejected candidate's provider ID. Only the
     /// accepted text and phase may reach the UI, and only once.
-    async fn take(&self, accepted: &AcceptedFinalMessage) -> Option<TurnItem> {
-        let items = std::mem::take(&mut *self.items.lock().await);
-        items.into_iter().rev().find(|item| {
-            let TurnItem::AgentMessage(message) = item else { return false };
-            message.id == accepted.item_id
+    async fn take(&self, accepted: &AcceptedFinalMessage) -> Option<AgentMessageItem> {
+        find_answer(std::mem::take(&mut *self.items.lock().await), accepted)
+    }
+}
+
+fn find_answer(items: Vec<TurnItem>, answer: &AcceptedFinalMessage) -> Option<AgentMessageItem> {
+    items.into_iter().rev().find_map(|item| match item {
+        TurnItem::AgentMessage(message)
+            if message.id == answer.item_id
                 && (message.phase == Some(MessagePhase::FinalAnswer))
-                    == (accepted.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
-                && assistant_message_text(message) == accepted.text
-        })
+                    == (answer.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
+                && assistant_message_text(&message) == answer.text => Some(message),
+        _ => None,
+    })
+}
+
+/// The newest answer that went back to the model instead of to the client.
+struct SentBackAnswer(AgentMessageItem);
+
+/// Withdraws the held answer, because the model is asked for another one.
+pub(crate) fn send_back_held_answer(turn: &TurnContext) {
+    let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
+        return;
+    };
+    let held = buffer.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+    // The request that filled the buffer has ended, so nobody else holds it.
+    if let Some(answer) = held
+        && let Ok(mut items) = buffer.items.try_lock()
+        && let Some(message) = find_answer(std::mem::take(&mut *items), &answer)
+    {
+        turn.extension_data.insert(SentBackAnswer(message));
     }
 }
 
@@ -86,11 +110,13 @@ pub(crate) async fn publish_deferred_final_output(
     turn: &TurnContext,
     accepted: &AcceptedFinalMessage,
 ) {
+    turn.extension_data.remove::<SentBackAnswer>();
     let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
         return;
     };
     // Never hold the buffer lock while acquiring session/event locks.
-    if let Some(item) = buffer.take(accepted).await {
+    if let Some(message) = buffer.take(accepted).await {
+        let item = TurnItem::AgentMessage(message);
         emit_synthetic_item_start(sess, turn, &item).await;
         sess.emit_turn_item_completed(turn, item).await;
     }
@@ -101,23 +127,35 @@ pub(crate) async fn publish_deferred_final_output(
 /// whoever takes the buffer publishes, so the answer appears once. History keeps it as
 /// the model wrote it.
 pub(crate) async fn publish_interrupted_final_output(sess: &Session, turn: &TurnContext) {
-    let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
-        return;
-    };
-    let held = buffer.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() {
+        let held = buffer.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(answer) = held
+            && let Some(message) = buffer.take(&answer).await
+        {
+            publish_with_remark(sess, turn, message, STOPPED_WHILE_CHECKED).await;
+            return;
+        }
+    }
+    publish_sent_back_answer(sess, turn).await;
+}
+
+/// The turn ends without the answer that it asked for, so the one before it is what there is.
+pub(crate) async fn publish_sent_back_answer(sess: &Session, turn: &TurnContext) {
+    if let Some(answer) = turn.extension_data.remove::<SentBackAnswer>() {
+        publish_with_remark(sess, turn, answer.0.clone(), SENT_BACK).await;
+    }
+}
+
+async fn publish_with_remark(sess: &Session, turn: &TurnContext, mut message: AgentMessageItem, remark: &str) {
     // A caller that asked for a schema cannot read an answer with a remark.
     if turn.final_output_json_schema.is_some() {
         return;
     }
-    let Some(answer) = held else { return };
-    if let Some(TurnItem::AgentMessage(mut message)) = buffer.take(&answer).await {
-        message.content = vec![AgentMessageContent::Text {
-            text: format!("{}\n\n{STOPPED_WHILE_CHECKED}", answer.text.trim_end()),
-        }];
-        let item = TurnItem::AgentMessage(message);
-        emit_synthetic_item_start(sess, turn, &item).await;
-        sess.emit_turn_item_completed(turn, item).await;
-    }
+    let text = assistant_message_text(&message);
+    message.content = vec![AgentMessageContent::Text { text: format!("{}\n\n{remark}", text.trim_end()) }];
+    let item = TurnItem::AgentMessage(message);
+    emit_synthetic_item_start(sess, turn, &item).await;
+    sess.emit_turn_item_completed(turn, item).await;
 }
 
 /// An item that never streamed needs a

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::session::turn_context::TurnContext;
-use crate::output_item_completion::DeferredFinalOutput;
+use crate::output_item_completion::send_back_held_answer;
 use crate::output_item_completion::FinalizedAssistantOutput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -102,7 +102,7 @@ impl TurnOutputState {
         last_agent_message: &mut Option<String>,
     ) {
         self.invalidate_for_repair();
-        turn_context.extension_data.remove::<DeferredFinalOutput>();
+        send_back_held_answer(turn_context);
         *last_agent_message = None;
     }
 
