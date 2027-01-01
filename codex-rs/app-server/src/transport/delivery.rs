@@ -63,6 +63,7 @@ const TEXT_HEADROOM_BYTES: usize = STDIO_DELIVERY_BYTES / 4;
 // Account for each handoff node as well as its payload. A small-message burst
 // must not retire the entire stdio session at 128 frames while bytes are free.
 const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
+const LOCAL_WRITER_FRAMES: usize = 16;
 const REMOTE_PREPARED_JSON_BYTES: usize = 16 * 1024;
 
 impl StdioDelivery {
@@ -94,6 +95,13 @@ impl StdioDelivery {
             REMOTE_PREPARED_JSON_BYTES
         } else {
             STDIO_DELIVERY_BYTES
+        };
+        // What the writer holds can no longer be joined or withdrawn, so a local
+        // client that stops reading must not fill its whole channel.
+        let free_slots = if remote {
+            1
+        } else {
+            writer.max_capacity().saturating_sub(LOCAL_WRITER_FRAMES).max(1)
         };
         delivery_tasks.spawn(async move {
             // The lease also covers dequeued frames and frames already
@@ -197,8 +205,11 @@ impl StdioDelivery {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break false,
-                    result = writer.reserve() => {
-                        let Ok(slot) = result else { shutdown.cancel(); break false };
+                    result = writer.reserve_many(free_slots) => {
+                        let Some(slot) = result.ok().and_then(|mut slots| slots.next()) else {
+                            shutdown.cancel();
+                            break false;
+                        };
                         if remote {
                             codex_app_server_transport::observe_remote_response(
                                 "mobile_response_writer_admitted", connection_id.0, &message.message,

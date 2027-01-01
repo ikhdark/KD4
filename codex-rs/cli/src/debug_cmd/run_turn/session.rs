@@ -178,7 +178,8 @@ fn require_code_mode_host() -> anyhow::Result<()> {
         return Ok(());
     };
     let program = std::env::current_exe()?;
-    let build = program.parent().and_then(|folder| {
+    // Only a program in a target folder says where its host belongs.
+    let build = program.parent().filter(|folder| folder.join(".cargo-lock").exists()).and_then(|folder| {
         let profile = match folder.file_name()?.to_str()? {
             "debug" => "dev",
             profile => profile,
