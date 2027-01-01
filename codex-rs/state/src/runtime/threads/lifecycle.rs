@@ -82,6 +82,41 @@ impl StateRuntime {
         settlement
     }
 
+    /// Descendants that an archive of `root` took along. One that was archived earlier, on its
+    /// own, is not listed. If `root` itself went with an archived ancestor, that archive counts:
+    /// it can have taken the descendants shortly before `root`. Only the observed time is
+    /// compared, because `archived_at` can be rebuilt from a file time.
+    pub async fn descendants_archived_with(&self, root: ThreadId) -> anyhow::Result<Vec<ThreadId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            r#"
+WITH RECURSIVE above(id) AS (
+    SELECT id FROM threads WHERE id = ?1 AND archived = 1
+    UNION
+    SELECT parent.id FROM above
+    JOIN thread_spawn_edges AS edge ON edge.child_thread_id = above.id
+    JOIN threads AS parent ON parent.id = edge.parent_thread_id
+    WHERE parent.archived = 1
+), below(id) AS (
+    SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1
+    UNION
+    SELECT edge.child_thread_id FROM below
+    JOIN thread_spawn_edges AS edge ON edge.parent_thread_id = below.id
+)
+SELECT member.id FROM below
+JOIN threads AS member ON member.id = below.id
+WHERE member.id != ?1 AND member.archived = 1
+  AND member.archive_observed_at >= (
+      SELECT MIN(archive_observed_at) FROM threads WHERE id IN (SELECT id FROM above)
+  )
+ORDER BY member.id
+            "#,
+        )
+        .bind(root.to_string())
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        ids.into_iter().map(|id| Ok(ThreadId::try_from(id)?)).collect()
+    }
+
     /// Delete a thread and all associated state by id.
     pub async fn delete_thread(&self, thread_id: ThreadId) -> anyhow::Result<u64> {
         self.delete_threads_strict(&[thread_id]).await
