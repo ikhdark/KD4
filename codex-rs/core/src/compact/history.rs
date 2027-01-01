@@ -252,6 +252,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                 !(trusted
                     && matches!(part, ContentItem::InputText { text }
                 if text.starts_with(COMPACTION_PLAN_OPEN)
+                    || super::stored_keys::is_context_text(text)
                     // Stripped startup envelopes include the AGENTS.md body these diffs apply to.
                     || crate::context::world_state::AgentsMdState::is_update_text(text)
                     || crate::context::world_state::NestedAgentsMdState::is_delivery_text(text)

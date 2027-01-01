@@ -20,6 +20,11 @@ pub(crate) fn remember(sess: &Session, keys: &StoredKeys) {
     *seen.0.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(keys.clone());
 }
 
+/// The next compaction lists the store anew.
+pub(super) fn is_context_text(text: &str) -> bool {
+    text.starts_with(STORED_KEYS)
+}
+
 pub(super) fn context(sess: &Session) -> Option<ResponseItem> {
     let seen = sess.services.session_extension_data.get::<LastSeen>()?;
     let keys = Arc::clone(&seen.0.lock().unwrap_or_else(PoisonError::into_inner));
