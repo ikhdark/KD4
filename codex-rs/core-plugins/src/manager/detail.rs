@@ -397,6 +397,7 @@ impl PluginDetailSource {
             marketplace_category,
         );
         let manifest_paths = manifest.paths.clone();
+        let plugin_folder = format!("{}\\", source_path.display());
         // The read task owns the leases, including when the caller is cancelled
         // while its blocking hook read is still running.
         let ((hook_result, app_declarations, mcp_servers), manifest) =
@@ -437,6 +438,10 @@ impl PluginDetailSource {
             &app_declarations,
             mcp_servers.is_empty() && hook_sources.is_empty(),
         ));
+        // Files are named from the plugin's folder, which may be a temporary download.
+        for warning in &mut capability_warnings {
+            *warning = warning.replace(&plugin_folder, "");
+        }
         let hooks = plugin_hook_declarations(&hook_sources)
             .into_iter()
             .map(|hook| PluginHookSummary {
