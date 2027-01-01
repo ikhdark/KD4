@@ -13,6 +13,7 @@ use crate::request_processors::StoreClearableField;
 use crate::request_processors::StoreGitInfoPatch;
 use crate::request_processors::StoreReadThreadParams;
 use crate::request_processors::StoreThreadMetadataPatch;
+use crate::request_processors::StoredThread;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadMetadataGitInfoUpdateParams;
 use crate::request_processors::ThreadMetadataUpdateParams;
@@ -26,11 +27,39 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
+use crate::request_processors::warn;
 use tracing::Instrument;
 use codex_state::project_not_found;
 use codex_state::thread_not_found;
 
 impl ThreadRequestProcessor {
+    /// Commits a patch. A Git compatibility write that is still pending after the commit is
+    /// finished by the store itself, so the saved thread is the answer.
+    pub(super) async fn commit_thread_metadata(
+        &self,
+        thread_id: ThreadId,
+        patch: StoreThreadMetadataPatch,
+        include_archived: bool,
+    ) -> Result<StoredThread, CodexErr> {
+        let result = self
+            .thread_manager
+            .update_thread_metadata(thread_id, patch, include_archived)
+            .await;
+        if let Err(pending @ CodexErr::GitCompatibilityPending { .. }) = &result {
+            warn!(target: super::LOG_TARGET, %thread_id, %pending, "thread metadata is saved; the store finishes its Git compatibility write");
+            return self
+                .thread_store
+                .read_thread(StoreReadThreadParams {
+                    thread_id,
+                    include_archived: true,
+                    include_history: false,
+                })
+                .await
+                .map_err(|err| CodexErr::Fatal(format!("the change is saved, but the thread cannot be read: {err}")));
+        }
+        result
+    }
+
     pub(crate) async fn thread_set_name(
         &self,
         request_id: ConnectionRequestId,
@@ -77,8 +106,7 @@ impl ThreadRequestProcessor {
         name: String,
     ) -> Result<(ThreadSetNameResponse, ThreadNameUpdatedNotification), JSONRPCErrorError>
     {
-        self.thread_manager
-            .update_thread_metadata(
+        self.commit_thread_metadata(
                 thread_id,
                 StoreThreadMetadataPatch {
                     name: Some(Some(name.clone())),
@@ -207,19 +235,13 @@ impl ThreadRequestProcessor {
                         ..Default::default()
                     };
                     let update_result = processor
-                        .thread_manager
-                        .update_thread_metadata(thread_uuid, patch, /*include_archived*/ true)
+                        .commit_thread_metadata(thread_uuid, patch, /*include_archived*/ true)
                         .await;
                     drop(permit);
-                    let committed_project_id = match &update_result {
-                        Ok(updated_thread) => {
-                            project_update.as_ref().map(|_| &updated_thread.project_id)
-                        }
-                        // The requested project field is in the committed SQLite patch
-                        // even if the compatibility write has no receipt.
-                        Err(CodexErr::GitCompatibilityPending { .. }) => project_update.as_ref(),
-                        Err(_) => None,
-                    };
+                    let committed_project_id = update_result
+                        .as_ref()
+                        .ok()
+                        .and_then(|updated_thread| project_update.as_ref().map(|_| &updated_thread.project_id));
                     if let Some(project_id) = committed_project_id
                         && previous_project_id.as_ref() != Some(project_id)
                     {

@@ -27,7 +27,7 @@ use codex_app_server_protocol_projection::HistoryPageCursors;
 use codex_app_server_protocol_projection::parse_history_cursor;
 
 impl ThreadRequestProcessor {
-    async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {
+    pub(super) async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {
         let state = self.thread_state_manager.existing_thread_state(thread_id).await?;
         let loaded = self.thread_manager.get_thread(thread_id).await.ok()?;
         let generation = {

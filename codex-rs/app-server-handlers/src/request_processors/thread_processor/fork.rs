@@ -4,6 +4,7 @@ use super::core_thread_write_error;
 use super::persisted_settings::ReconstructedConfig;
 use super::persisted_settings::persisted_settings_fallback;
 use super::projection::set_thread_name_from_title;
+use super::projection::thread_from_stored_thread;
 use super::verify_prepared_thread_identity;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
@@ -26,6 +27,7 @@ use crate::request_processors::ThreadId;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::is_config_generation_changed;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::send_thread_token_usage_update_to_connection;
@@ -37,8 +39,58 @@ use crate::request_processors::warn;
 use codex_state::project_not_found;
 use codex_core::missing_persisted_history;
 
+const MAX_THREAD_FORK_ATTEMPTS: usize = 3;
+const SOURCE_CHANGED_REASON: &str = "forkSourceChanged";
+
+fn fork_source_changed() -> JSONRPCErrorError {
+    let mut error = invalid_request("fork source changed during preparation; retry the request");
+    error.data = Some(serde_json::json!({"reason": SOURCE_CHANGED_REASON, "retryable": true}));
+    error
+}
+
+/// Both are raised before the fork is admitted or after its confirmed rollback.
+fn may_fork_again(error: &JSONRPCErrorError) -> bool {
+    is_config_generation_changed(error)
+        || error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("reason"))
+            .is_some_and(|reason| reason == SOURCE_CHANGED_REASON)
+}
+
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_fork(
+        &self,
+        request_id: ConnectionRequestId,
+        params: ThreadForkParams,
+        app_server_client_name: Option<String>,
+        app_server_client_version: Option<String>,
+        supports_openai_form_elicitation: bool,
+        prepared_thread_id: Option<ThreadId>,
+    ) -> Result<(), JSONRPCErrorError> {
+        let mut attempt = 1;
+        loop {
+            let result = self
+                .thread_fork_attempt(
+                    request_id.clone(),
+                    params.clone(),
+                    app_server_client_name.clone(),
+                    app_server_client_version.clone(),
+                    supports_openai_form_elicitation,
+                    prepared_thread_id,
+                )
+                .await;
+            match result {
+                Err(error) if attempt < MAX_THREAD_FORK_ATTEMPTS && may_fork_again(&error) => {
+                    warn!(target: super::LOG_TARGET, attempt, message = %error.message, "preparing thread/fork again");
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn thread_fork_attempt(
         &self,
         request_id: ConnectionRequestId,
         params: ThreadForkParams,
@@ -61,9 +113,8 @@ impl ThreadRequestProcessor {
             base_instructions,
             developer_instructions,
             thread_source,
-            exclude_turns,
+            exclude_turns: _,
         } = params;
-        let include_turns = !exclude_turns;
         let parsed_thread_id = ParsedThreadId::parse(&thread_id);
         let mut source_thread = self
             .read_stored_thread_for_resume(
@@ -95,18 +146,14 @@ impl ThreadRequestProcessor {
             });
         }
         let history_items = Arc::new(source_history.items);
-        // Fork has no initial page parameter. Use the selected source prefix
-        // before core takes ownership, without rereading the fork's rollout.
-        let inherited_usage = if exclude_turns {
-            let items = Arc::clone(&history_items);
-            tokio::task::spawn_blocking(move || {
-                crate::request_processors::token_usage_replay::snapshot_without_turns(&items)
-            })
-            .await
-            .map_err(|error| internal_error(format!("fork usage projection failed: {error}")))?
-        } else {
-            None
-        };
+        // Use the selected source prefix before core takes ownership, without
+        // rereading the fork's rollout.
+        let items = Arc::clone(&history_items);
+        let inherited_usage = tokio::task::spawn_blocking(move || {
+            crate::request_processors::token_usage_replay::snapshot_without_turns(&items)
+        })
+        .await
+        .map_err(|error| internal_error(format!("fork usage projection failed: {error}")))?;
         let persisted_fallback = if use_head_metadata_fallback {
             persisted_settings_fallback(&source_thread)
         } else {
@@ -159,9 +206,7 @@ impl ThreadRequestProcessor {
                 || current.archived_at != source_thread.archived_at
                 || current.project_id.as_ref() != Some(id)
             {
-                return Err(invalid_request(
-                    "fork source changed during preparation; retry the request",
-                ));
+                return Err(fork_source_changed());
             }
             if self
                 .thread_store
@@ -244,8 +289,7 @@ impl ThreadRequestProcessor {
             )
             .await?;
             if source_thread.project_id.is_some() || source_thread_name.is_some() {
-                self.thread_manager
-                    .update_thread_metadata(
+                self.commit_thread_metadata(
                         thread_id,
                         StoreThreadMetadataPatch {
                             project_id: source_thread.project_id.clone().map(Some),
@@ -262,28 +306,13 @@ impl ThreadRequestProcessor {
 
             // Core materializes the forked rollout before returning it.
             let stored_thread = self
-                .read_stored_thread_for_new_fork(thread_id, include_turns)
+                .read_stored_thread_for_new_fork(thread_id)
                 .await?;
-            let (thread, token_usage_snapshot) = if include_turns {
-                let processor = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    processor.stored_thread_to_api_thread_with_token_usage(
-                        stored_thread,
-                        true,
-                    )
-                })
-                .await
-                .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?
-            } else {
-                self.stored_thread_to_api_thread_with_token_usage(
-                    stored_thread,
-                    false,
-                )
-            };
-            Ok::<_, JSONRPCErrorError>((instruction_sources, thread, token_usage_snapshot))
+            let (thread, _) = thread_from_stored_thread(stored_thread, &self.config.cwd);
+            Ok::<_, JSONRPCErrorError>((instruction_sources, thread))
         }
         .await;
-        let (instruction_sources, mut thread, token_usage_snapshot) =
+        let (instruction_sources, mut thread) =
             match fork_setup_result {
                 Ok(result) => result,
                 Err(err) => {
@@ -384,7 +413,7 @@ impl ThreadRequestProcessor {
         self.outgoing
             .send_response_with_thread_originator(request_id, response, thread_originator)
             .await;
-        if let Some(mut token_usage_snapshot) = token_usage_snapshot.or(inherited_usage) {
+        if let Some(mut token_usage_snapshot) = inherited_usage {
             // Preserve the inherited context estimate without charging the
             // source thread's historical usage to the fork.
             token_usage_snapshot.info = token_usage_snapshot.info.for_fork();

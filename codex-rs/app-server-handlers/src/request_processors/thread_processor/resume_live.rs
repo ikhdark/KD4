@@ -11,6 +11,7 @@ use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::HashMap;
 use crate::request_processors::IdleThreadShutdownResult;
 use crate::request_processors::JSONRPCErrorError;
+use crate::request_processors::Path;
 use crate::request_processors::Result;
 use crate::request_processors::ThreadConfigSnapshot;
 use crate::request_processors::ThreadId;
@@ -18,75 +19,29 @@ use crate::request_processors::ThreadResumeParams;
 use crate::request_processors::ThreadStatus;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::oneshot;
 use crate::request_processors::shutdown_idle_thread_for_resume;
 use crate::request_processors::thread_access::set_app_server_client_info;
+use crate::request_processors::thread_lifecycle::is_thread_closing;
 use crate::request_processors::warn;
 use codex_core::missing_persisted_history;
 
-fn collect_resume_override_mismatches(
+/// A permission profile is a safety choice, so it is never joined silently. Any name but the
+/// active full-access one has to be refused with its reason, which only loading does.
+fn refused_permissions(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
-) -> Vec<String> {
-    let mut mismatch_details = Vec::new();
-
-    if let Some(requested_model) = request.model.as_deref()
-        && requested_model != config_snapshot.model
+) -> Option<String> {
+    let requested = request.permissions.as_deref()?;
+    let active = config_snapshot.active_permission_profile.as_ref();
+    if requested == BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
+        && active.is_some_and(|active| active.id == requested)
     {
-        mismatch_details.push(format!(
-            "model requested={requested_model} active={}",
-            config_snapshot.model
-        ));
+        return None;
     }
-    if let Some(requested_service_tier) = request.service_tier.as_ref()
-        && requested_service_tier != &config_snapshot.service_tier
-    {
-        mismatch_details.push(format!(
-            "service_tier requested={requested_service_tier:?} active={:?}",
-            config_snapshot.service_tier
-        ));
-    }
-    if let Some(requested_cwd) = request.cwd.as_deref() {
-        let requested_cwd_path = std::path::PathBuf::from(requested_cwd);
-        if requested_cwd_path != config_snapshot.cwd().as_path() {
-            mismatch_details.push(format!(
-                "cwd requested={} active={}",
-                requested_cwd_path.display(),
-                config_snapshot.cwd().display()
-            ));
-        }
-    }
-    if let Some(requested_runtime_workspace_roots) = request.runtime_workspace_roots.as_ref() {
-        let requested_runtime_workspace_roots = requested_runtime_workspace_roots.to_vec();
-        if requested_runtime_workspace_roots != config_snapshot.workspace_roots {
-            mismatch_details.push(format!(
-                "runtime_workspace_roots requested={requested_runtime_workspace_roots:?} active={:?}",
-                config_snapshot.workspace_roots
-            ));
-        }
-    }
-    // Another name has to be refused with its reason, which only loading does.
-    if let Some(requested_permissions) = request.permissions.as_deref()
-        && !(requested_permissions == BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
-            && config_snapshot
-                .active_permission_profile
-                .as_ref()
-                .is_some_and(|active| active.id == requested_permissions))
-    {
-        mismatch_details.push(format!(
-            "permissions override {requested_permissions:?} requires a cold resume; active={:?}",
-            config_snapshot.active_permission_profile
-        ));
-    }
-    if let Some(requested_personality) = request.personality.as_ref()
-        && config_snapshot.personality.as_ref() != Some(requested_personality)
-    {
-        mismatch_details.push(format!(
-            "personality requested={requested_personality:?} active={:?}",
-            config_snapshot.personality
-        ));
-    }
-
-    mismatch_details
+    Some(format!(
+        "permissions override {requested:?} requires a cold resume; active={active:?}"
+    ))
 }
 
 fn collect_resume_ignored_overrides(
@@ -96,6 +51,26 @@ fn collect_resume_ignored_overrides(
     config_already_applied: bool,
 ) -> Vec<&'static str> {
     let mut ignored = Vec::new();
+    // The answer names the live values of these, so the client shows what really runs.
+    if request.model.as_ref().is_some_and(|model| *model != config_snapshot.model) {
+        ignored.push("model");
+    }
+    if request.service_tier.as_ref().is_some_and(|tier| *tier != config_snapshot.service_tier) {
+        ignored.push("serviceTier");
+    }
+    if request.cwd.as_deref().is_some_and(|cwd| Path::new(cwd) != config_snapshot.cwd().as_path()) {
+        ignored.push("cwd");
+    }
+    if request
+        .runtime_workspace_roots
+        .as_ref()
+        .is_some_and(|roots| *roots != config_snapshot.workspace_roots)
+    {
+        ignored.push("runtimeWorkspaceRoots");
+    }
+    if request.personality.is_some() && request.personality != config_snapshot.personality {
+        ignored.push("personality");
+    }
     // Desktop can resend approval defaults when attaching to a live
     // runtime. Only mismatches belong here: matching hints must not retire an idle cache.
     if let Some(requested_approval) = request.approval_policy.as_ref() {
@@ -127,10 +102,12 @@ fn collect_resume_ignored_overrides(
 
 /// Outcome of trying to satisfy a resume request from an already loaded thread.
 pub(super) enum RunningThreadResumeResult {
-    /// The request was delegated to the loaded thread.
-    Handled,
+    /// The loaded thread's listener answers, or hands the request back.
+    Queued(ThreadId, oneshot::Receiver<()>),
     /// No loaded thread handled the request.
     NotRunning,
+    /// The loaded thread is going away. Its stored history can be resumed after that.
+    Retiring(ThreadId),
 }
 
 impl ThreadRequestProcessor {
@@ -181,20 +158,7 @@ impl ThreadRequestProcessor {
             }
             Ok(())
         };
-        let running_thread = if params.history.is_some() {
-            if let Some(existing_thread_id) = parsed_thread_id.valid()
-                && self
-                    .thread_manager
-                    .get_thread(existing_thread_id)
-                    .await
-                    .is_ok()
-            {
-                return Err(invalid_request(format!(
-                    "cannot resume thread {existing_thread_id} with history while it is already running"
-                )));
-            }
-            None
-        } else if let Some(existing_thread_id) = parsed_thread_id.valid()
+        let (existing_thread_id, existing_thread, source_thread, history_path) = if let Some(existing_thread_id) = parsed_thread_id.valid()
             && let Ok(existing_thread) = self.thread_manager.get_thread(existing_thread_id).await
         {
             // A rejected path must not cause a lazy writer to publish a file.
@@ -208,7 +172,7 @@ impl ThreadRequestProcessor {
                     /*include_history*/ false,
                 )
                 .await?;
-            Some((existing_thread_id, existing_thread, source_thread, None))
+            (existing_thread_id, existing_thread, source_thread, None)
         } else {
             let source_thread = self
                 .read_stored_thread_for_resume(
@@ -220,7 +184,7 @@ impl ThreadRequestProcessor {
             let existing_thread_id = source_thread.thread_id;
             match self.thread_manager.get_thread(existing_thread_id).await {
                 Ok(existing_thread) => {
-                    Some((existing_thread_id, existing_thread, source_thread, params.path.as_ref()))
+                    (existing_thread_id, existing_thread, source_thread, params.path.as_ref())
                 }
                 Err(_) => {
                     // The running-thread probe deliberately avoids loading persisted history.
@@ -232,188 +196,187 @@ impl ThreadRequestProcessor {
             }
         };
 
-        if let Some((existing_thread_id, existing_thread, source_thread, history_path)) = running_thread {
-            verify_prepared_thread_identity(prepared_thread_id, existing_thread_id)?;
-            if !existing_thread.is_running() {
-                // A stream may have failed while no listener was attached.
-                // Reuse the listener's exact-instance retirement owner rather
-                // than leaving an unhealthy loaded runtime permanently parked.
-                let state = self.thread_state_manager.thread_state(existing_thread_id).await;
-                self.ensure_listener_task_running(existing_thread_id, existing_thread.clone(), state).await?;
-                return Err(invalid_request(format!(
-                    "thread {existing_thread_id} is retiring; retry after shutdown completes"
-                )));
+        verify_prepared_thread_identity(prepared_thread_id, existing_thread_id)?;
+        if !existing_thread.is_running() {
+            // A stream may have failed while no listener was attached.
+            // Reuse the listener's exact-instance retirement owner rather
+            // than leaving an unhealthy loaded runtime permanently parked.
+            let state = self.thread_state_manager.thread_state(existing_thread_id).await;
+            match self.ensure_listener_task_running(existing_thread_id, existing_thread.clone(), state).await {
+                Err(error) if !is_thread_closing(&error) => return Err(error),
+                _ => return Ok(RunningThreadResumeResult::Retiring(existing_thread_id)),
             }
-            let existing_thread_rollout_path = existing_thread.rollout_path();
-            if (history_path.is_some() || existing_thread_rollout_path.is_none())
-                && let Some(active) = existing_thread_rollout_path.as_ref().or(source_thread.rollout_path.as_ref())
-            {
-                verify_path(existing_thread_id, active)?;
-            }
-            let config_snapshot = existing_thread.config_snapshot().await;
-            let mismatch_details = collect_resume_override_mismatches(params, &config_snapshot);
-            let base_instructions_match = match params.base_instructions.as_deref() {
-                Some(requested) => existing_thread.base_instructions_match(requested).await,
-                None => false,
-            };
-            let config_already_applied = match params.config.as_ref() {
-                Some(config) => self.runs_with_config(&existing_thread, existing_thread_id, config, &config_snapshot).await,
-                None => false,
-            };
-            let ignored_overrides = collect_resume_ignored_overrides(
-                params, &config_snapshot, base_instructions_match, config_already_applied,
-            );
-            if !mismatch_details.is_empty() || !ignored_overrides.is_empty() {
-                let has_subscribers = !self
-                    .thread_state_manager
-                    .subscribed_connection_ids(existing_thread_id)
-                    .await
-                    .is_empty();
-                let loaded_status = self
-                    .thread_watch_manager
-                    .loaded_status_for_thread(&existing_thread_id.to_string())
-                    .await;
-                let is_running =
-                    matches!(existing_thread.agent_status().await, AgentStatus::Running);
+        }
+        let existing_thread_rollout_path = existing_thread.rollout_path();
+        if (history_path.is_some() || existing_thread_rollout_path.is_none())
+            && let Some(active) = existing_thread_rollout_path.as_ref().or(source_thread.rollout_path.as_ref())
+        {
+            verify_path(existing_thread_id, active)?;
+        }
+        let config_snapshot = existing_thread.config_snapshot().await;
+        let refused_permissions = refused_permissions(params, &config_snapshot);
+        let base_instructions_match = match params.base_instructions.as_deref() {
+            Some(requested) => existing_thread.base_instructions_match(requested).await,
+            None => false,
+        };
+        let config_already_applied = match params.config.as_ref() {
+            Some(config) => self.runs_with_config(&existing_thread, existing_thread_id, config, &config_snapshot).await,
+            None => false,
+        };
+        let ignored_overrides = collect_resume_ignored_overrides(
+            params, &config_snapshot, base_instructions_match, config_already_applied,
+        );
+        if refused_permissions.is_some() || !ignored_overrides.is_empty() {
+            let has_subscribers = !self
+                .thread_state_manager
+                .subscribed_connection_ids(existing_thread_id)
+                .await
+                .is_empty();
+            let loaded_status = self
+                .thread_watch_manager
+                .loaded_status_for_thread(&existing_thread_id.to_string())
+                .await;
+            let is_running =
+                matches!(existing_thread.agent_status().await, AgentStatus::Running);
 
-                if !has_subscribers && matches!(loaded_status, ThreadStatus::Idle) && !is_running {
-                    // A loaded idle thread is only a cache entry. Shut it down
-                    // before removing it so cold resume cannot duplicate a
-                    // thread that timed out during shutdown.
-                    match shutdown_idle_thread_for_resume(
-                        &self.thread_manager,
-                        &self.outgoing,
-                        &self.pending_thread_unloads,
-                        &self.thread_state_manager,
-                        &self.thread_watch_manager,
-                        self.thread_queue_processor.as_ref(),
-                        existing_thread_id,
-                        Arc::clone(&existing_thread),
-                    )
-                    .await
-                    {
-                        IdleThreadShutdownResult::ReadyForColdResume => {
-                            // Shutdown can flush newer rollout items, so reload the
-                            // stored thread before starting the replacement session.
-                            return Ok(RunningThreadResumeResult::NotRunning);
-                        }
-                        IdleThreadShutdownResult::Closing => {
-                            return Err(crate::request_processors::thread_lifecycle::thread_closing_error(
-                                existing_thread_id,
-                            ));
-                        }
+            if !has_subscribers && matches!(loaded_status, ThreadStatus::Idle) && !is_running {
+                // A loaded idle thread is only a cache entry. Shut it down
+                // before removing it so cold resume cannot duplicate a
+                // thread that timed out during shutdown.
+                match shutdown_idle_thread_for_resume(
+                    &self.thread_manager,
+                    &self.outgoing,
+                    &self.pending_thread_unloads,
+                    &self.thread_state_manager,
+                    &self.thread_watch_manager,
+                    self.thread_queue_processor.as_ref(),
+                    existing_thread_id,
+                    Arc::clone(&existing_thread),
+                )
+                .await
+                {
+                    IdleThreadShutdownResult::ReadyForColdResume => {
+                        // Shutdown can flush newer rollout items, so reload the
+                        // stored thread before starting the replacement session.
+                        return Ok(RunningThreadResumeResult::NotRunning);
+                    }
+                    IdleThreadShutdownResult::Closing => {
+                        return Ok(RunningThreadResumeResult::Retiring(existing_thread_id));
                     }
                 }
-
-                if !mismatch_details.is_empty() {
-                    return Err(invalid_request(format!(
-                        "cannot apply thread/resume overrides to loaded thread {existing_thread_id}: {}",
-                        mismatch_details.join("; ")
-                    )));
-                }
-                // Desktop can resend approval hints, config and instructions
-                // when attaching. These do not replace the live configuration.
-                // Rejoin without mutating or interrupting the loaded session; cold
-                // resume above still applies them when it is safe to replace it.
-                warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
-                    thread_id = %existing_thread_id,
-                    ignored_overrides = ?ignored_overrides,
-                    "rejoining loaded thread without applying approval, config or instruction overrides"
-                );
             }
-            let thread_state = self
-                .thread_state_manager
-                .thread_state(existing_thread_id)
-                .await;
-            self.ensure_listener_task_running(
+
+            if let Some(refused) = refused_permissions {
+                return Err(invalid_request(format!(
+                    "cannot apply thread/resume overrides to loaded thread {existing_thread_id}: {refused}"
+                )));
+            }
+            // Desktop can resend its own settings, config and instructions
+            // when attaching. These do not replace the live configuration.
+            // Rejoin without mutating or interrupting the loaded session; cold
+            // resume above still applies them when it is safe to replace it.
+            warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
+                thread_id = %existing_thread_id,
+                ignored_overrides = ?ignored_overrides,
+                "rejoining loaded thread without applying its overrides"
+            );
+        }
+        let thread_state = self
+            .thread_state_manager
+            .thread_state(existing_thread_id)
+            .await;
+        match self
+            .ensure_listener_task_running(
                 existing_thread_id,
                 existing_thread.clone(),
                 thread_state.clone(),
             )
-            .await?;
-            set_app_server_client_info(
-                existing_thread.as_ref(),
-                app_server_client_name,
-                app_server_client_version,
-            )
-            .await?;
+            .await
+        {
+            Err(error) if is_thread_closing(&error) => {
+                return Ok(RunningThreadResumeResult::Retiring(existing_thread_id));
+            }
+            result => result?,
+        }
+        set_app_server_client_info(
+            existing_thread.as_ref(),
+            app_server_client_name,
+            app_server_client_version,
+        )
+        .await?;
 
-            let (thread_summary, _) = thread_from_stored_thread(source_thread, &self.config.cwd);
+        let (thread_summary, _) = thread_from_stored_thread(source_thread, &self.config.cwd);
 
-            let (
-                listener_command_tx,
-                listener_cancellation,
-                listener_generation,
-                resume_history_is_seeded,
-                history_generation,
-            ) = {
-                let thread_state = thread_state.lock().await;
-                let route = if thread_state.listener_matches(&existing_thread) {
-                    thread_state.listener_command_route()
-                } else {
-                    None
-                };
-                let Some((listener_command_tx, cancellation)) = route else {
-                    return Err(internal_error(format!(
-                        "failed to enqueue running thread resume for thread {existing_thread_id}: thread listener is not running"
-                    )));
-                };
-                (
-                    listener_command_tx,
-                    cancellation,
-                    thread_state.listener_generation,
-                    thread_state.resume_history_is_seeded_for_current_listener(),
-                    thread_state.turn_index_history_generation(),
-                )
-            };
-            let include_turns = !params.exclude_turns;
-            let history_items = if include_turns || !resume_history_is_seeded {
-                let history_source = self
-                    .read_stored_thread_for_resume(
-                        parsed_thread_id,
-                        history_path,
-                        /*include_history*/ true,
-                    )
-                    .await?;
-                verify_prepared_thread_identity(Some(existing_thread_id), history_source.thread_id)?;
-                Some(
-                    history_source
-                        .history
-                        .map(|history| history.items)
-                        .ok_or_else(|| {
-                            internal_error(missing_persisted_history(&existing_thread_id))
-                        })?,
-                )
+        let (
+            listener_command_tx,
+            listener_cancellation,
+            listener_generation,
+            resume_history_is_seeded,
+            history_generation,
+        ) = {
+            let thread_state = thread_state.lock().await;
+            let route = if thread_state.listener_matches(&existing_thread) {
+                thread_state.listener_command_route()
             } else {
                 None
             };
-
-            let command = crate::thread_state::ThreadListenerCommand::SendThreadResumeResponse(
-                Box::new(crate::thread_state::PendingThreadResumeRequest {
-                    request_id: request_id.clone(),
-                    history_items,
-                    history_generation,
-                    listener_generation,
-                    dynamic_tool_executor: params.dynamic_tool_executor,
-                    thread_summary,
-                    include_turns,
-                    initial_turns_page: params.initial_turns_page.clone(),
-                }),
-            );
-            let admitted = tokio::select! {
-                biased;
-                _ = listener_cancellation.cancelled() => false,
-                result = listener_command_tx.send(command) => result.is_ok(),
+            let Some((listener_command_tx, cancellation)) = route else {
+                return Ok(RunningThreadResumeResult::Retiring(existing_thread_id));
             };
-            if !admitted {
-                return Err(internal_error(format!(
-                    "failed to enqueue running thread resume for thread {existing_thread_id}: thread listener command channel is closed"
-                )));
-            }
-            // The listener owns the terminal outcome from here, including if
-            // retirement wins before the queued command can be dequeued.
-            return Ok(RunningThreadResumeResult::Handled);
+            (
+                listener_command_tx,
+                cancellation,
+                thread_state.listener_generation,
+                thread_state.resume_history_is_seeded_for_current_listener(),
+                thread_state.turn_index_history_generation(),
+            )
+        };
+        let include_turns = !params.exclude_turns;
+        let history_items = if include_turns || !resume_history_is_seeded {
+            let history_source = self
+                .read_stored_thread_for_resume(
+                    parsed_thread_id,
+                    history_path,
+                    /*include_history*/ true,
+                )
+                .await?;
+            verify_prepared_thread_identity(Some(existing_thread_id), history_source.thread_id)?;
+            Some(
+                history_source
+                    .history
+                    .map(|history| history.items)
+                    .ok_or_else(|| {
+                        internal_error(missing_persisted_history(&existing_thread_id))
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let (hand_back, handed_back) = oneshot::channel();
+        let command = crate::thread_state::ThreadListenerCommand::SendThreadResumeResponse(
+            Box::new(crate::thread_state::PendingThreadResumeRequest {
+                request_id: request_id.clone(),
+                hand_back,
+                history_items,
+                history_generation,
+                listener_generation,
+                dynamic_tool_executor: params.dynamic_tool_executor,
+                thread_summary,
+                include_turns,
+                initial_turns_page: params.initial_turns_page.clone(),
+            }),
+        );
+        let admitted = tokio::select! {
+            biased;
+            _ = listener_cancellation.cancelled() => false,
+            result = listener_command_tx.send(command) => result.is_ok(),
+        };
+        if !admitted {
+            return Ok(RunningThreadResumeResult::Retiring(existing_thread_id));
         }
-        Ok(RunningThreadResumeResult::NotRunning)
+        // The listener owns the terminal outcome from here, unless
+        // retirement wins before it can take the queued command.
+        Ok(RunningThreadResumeResult::Queued(existing_thread_id, handed_back))
     }
 }

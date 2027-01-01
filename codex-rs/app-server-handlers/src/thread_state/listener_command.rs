@@ -16,6 +16,8 @@ pub(crate) const THREAD_LISTENER_COMMAND_CAPACITY: usize = 256;
 
 pub(crate) struct PendingThreadResumeRequest {
     pub(crate) request_id: ConnectionRequestId,
+    /// Told if the listener ends before it can answer. Dropped once the answer is its own.
+    pub(crate) hand_back: oneshot::Sender<()>,
     pub(crate) history_items: Option<Vec<RolloutItem>>,
     pub(crate) history_generation: u64,
     pub(crate) listener_generation: u64,

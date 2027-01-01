@@ -6,7 +6,6 @@ use codex_protocol::protocol::SubAgentSource;
 use crate::request_processors::AbsolutePathBuf;
 use crate::request_processors::ApiGitInfo;
 use crate::request_processors::CodexThread;
-use crate::request_processors::EventMsg;
 use crate::request_processors::PathBuf;
 use crate::request_processors::RolloutItem;
 use crate::request_processors::StoredThread;
@@ -15,7 +14,6 @@ use crate::request_processors::ThreadConfigSnapshot;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadStatus;
 use crate::request_processors::path_utils;
-use crate::request_processors::strip_user_message_prefix;
 use crate::request_processors::warn;
 use crate::request_processors::with_thread_spawn_agent_metadata;
 use crate::request_processors::build_turns_from_persisted_items;
@@ -100,24 +98,6 @@ pub(crate) fn thread_from_stored_thread(
         turns: Vec::new(),
     };
     (thread, history)
-}
-
-pub(in crate::request_processors) fn preview_from_rollout_items(items: &[RolloutItem]) -> String {
-    items
-        .iter()
-        .find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => match &event.item {
-                codex_protocol::items::TurnItem::UserMessage(user) => Some(user.message()),
-                _ => None,
-            },
-            RolloutItem::ResponseItem(item) => match codex_core::parse_turn_item(item) {
-                Some(codex_protocol::items::TurnItem::UserMessage(user)) => Some(user.message()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .map(|preview| strip_user_message_prefix(preview.as_str()).to_string())
-        .unwrap_or_default()
 }
 
 pub(super) fn is_spawned_subagent(thread: &Thread) -> bool {

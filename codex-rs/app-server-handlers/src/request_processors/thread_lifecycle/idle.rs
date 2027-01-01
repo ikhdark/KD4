@@ -3,8 +3,8 @@ use super::ListenerTaskContext;
 use super::THREAD_UNLOADING_DELAY;
 use super::ensure_listener_task_running;
 use super::finish_thread_unload;
-use super::resume_listener_changed_error;
 use super::retry_owned_thread_retirement;
+use super::thread_closing_error;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionId;
@@ -83,6 +83,8 @@ impl ThreadUnloadAuthorityState {
 pub(crate) struct PendingThreadUnloads {
     state: Mutex<ThreadUnloadAuthorityState>,
     admission_gates: std::sync::Mutex<WeakGateRegistry<ThreadId, Semaphore>>,
+    /// Told after every unload marker that is released.
+    finished: tokio::sync::Notify,
 }
 
 impl Default for PendingThreadUnloads {
@@ -90,6 +92,7 @@ impl Default for PendingThreadUnloads {
         Self {
             state: Mutex::new(ThreadUnloadAuthorityState::default()),
             admission_gates: Default::default(),
+            finished: Default::default(),
         }
     }
 }
@@ -115,6 +118,20 @@ impl PendingThreadUnloads {
 
     pub(in crate::request_processors) async fn finish(&self, thread_id: &ThreadId) {
         self.state.lock().await.unloading.remove(thread_id);
+        self.finished.notify_waiters();
+    }
+
+    /// Waits until no unload of this thread is pending. The caller holds no thread permit.
+    pub(in crate::request_processors) async fn wait_until_finished(&self, thread_id: &ThreadId) {
+        loop {
+            let mut finished = std::pin::pin!(self.finished.notified());
+            // Listen before looking, so that a marker released in between still wakes this.
+            finished.as_mut().enable();
+            if !self.contains(thread_id).await {
+                return;
+            }
+            finished.await;
+        }
     }
 
     pub(in crate::request_processors) async fn contains(&self, thread_id: &ThreadId) -> bool {
@@ -178,12 +195,12 @@ impl PendingThreadUnloads {
         let state = thread_state.lock().await;
         if state.listener_generation != listener_generation || state.listener_command_tx().is_none()
         {
-            return Err(resume_listener_changed_error(thread_id));
+            return Err(thread_closing_error(thread_id));
         }
         if let Some(publish) = thread_state_manager
             .prepare_connection_subscription(thread_id, connection_id, thread_state)
             .await
-            .map_err(|()| resume_listener_changed_error(thread_id))?
+            .map_err(|()| thread_closing_error(thread_id))?
         {
             // Returning this closure does not subscribe. A deadline or disconnect
             // can still discard it without modifying either side of the index.

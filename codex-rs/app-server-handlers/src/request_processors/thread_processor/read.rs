@@ -1,6 +1,8 @@
 use super::ThreadRequestProcessor;
 use super::history_store::history_not_loaded;
+use super::history_store::MAX_HISTORY_READS;
 use super::history_store::history_projection_failed;
+use super::history_store::history_read_pause;
 use super::projection::apply_live_subagent_model;
 use super::projection::build_thread_from_loaded_snapshot;
 use super::projection::is_spawned_subagent;
@@ -10,18 +12,11 @@ use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
-use crate::request_processors::ConversationGitInfo;
-use crate::request_processors::ConversationSummary;
-use crate::request_processors::GetConversationSummaryParams;
-use crate::request_processors::GetConversationSummaryResponse;
 use crate::request_processors::JSONRPCErrorError;
-use crate::request_processors::Path;
 use crate::request_processors::Result;
 use crate::request_processors::RolloutItem;
-use crate::request_processors::SecondsFormat;
 use crate::request_processors::SortDirection;
 use crate::request_processors::StoreReadThreadParams;
-use crate::request_processors::StoredThread;
 use crate::request_processors::Thread;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadReadParams;
@@ -33,10 +28,8 @@ use crate::request_processors::TurnItemsView;
 use crate::request_processors::build_turns_from_persisted_items;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
-use crate::request_processors::path_utils;
 use crate::request_processors::set_thread_status_and_interrupt_stale_turns;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
-use crate::request_processors::with_thread_spawn_agent_metadata;
 use codex_state::thread_not_found;
 
 pub(super) fn thread_not_read(err: &impl std::fmt::Display) -> String {
@@ -221,9 +214,23 @@ impl ThreadRequestProcessor {
             // Keep a single persisted metadata snapshot when one was loaded.
             self.attach_thread_name(thread_id, &mut thread).await;
         }
-        self.apply_thread_read_store_fields(thread_id, &mut thread, include_turns, loaded_thread)
-            .await?;
-        Ok(thread)
+        let mut reads = 1;
+        loop {
+            match self
+                .apply_thread_read_store_fields(thread_id, &mut thread, include_turns, loaded_thread)
+                .await
+            {
+                // The store never knew this live thread, so nothing was recorded yet.
+                Err(ThreadReadViewError::ClassifiedInvalidRequest {
+                    reason: ThreadErrorReason::NotMaterialized, ..
+                }) if !has_persisted_metadata => return Ok(thread),
+                Err(ThreadReadViewError::HistoryChanged) if reads < MAX_HISTORY_READS => {
+                    tokio::time::sleep(history_read_pause(reads)).await;
+                    reads += 1;
+                }
+                result => return result.map(|()| thread),
+            }
+        }
     }
 
     async fn apply_thread_read_store_fields(
@@ -262,9 +269,7 @@ impl ThreadRequestProcessor {
                         Ok(None)
                     }
                 }).await.map_err(|error| ThreadReadViewError::Internal(history_projection_failed(&error)))??;
-                let changed = || ThreadReadViewError::InvalidRequest(
-                    "thread history changed during read; retry the request".to_string(),
-                );
+                let changed = || ThreadReadViewError::HistoryChanged;
                 let mut state = listener.lock().await;
                 if !state.owns_live_history(loaded_thread)
                     || state.listener_generation != generation
@@ -284,39 +289,11 @@ impl ThreadRequestProcessor {
 
         Ok(())
     }
-
-    pub(crate) async fn conversation_summary(
-        &self,
-        params: GetConversationSummaryParams,
-    ) -> Result<GetConversationSummaryResponse, JSONRPCErrorError> {
-        let read_result = match params {
-            GetConversationSummaryParams::ThreadId { conversation_id } => self
-                .thread_store
-                .read_thread(StoreReadThreadParams {
-                    thread_id: conversation_id,
-                    include_archived: true,
-                    include_history: false,
-                })
-                .await
-                .map_err(|err| conversation_summary_thread_id_read_error(conversation_id, err)),
-            GetConversationSummaryParams::RolloutPath { rollout_path } => self
-                .thread_store
-                .read_thread_by_rollout_path(
-                    rollout_path.clone(),
-                    /*include_archived*/ true,
-                    /*include_history*/ false,
-                )
-                .await
-                .map_err(|err| conversation_summary_rollout_path_read_error(&rollout_path, err)),
-        };
-
-        let stored_thread = read_result?;
-        let summary = summary_from_stored_thread(stored_thread);
-        Ok(GetConversationSummaryResponse { summary })
-    }
 }
 
 pub(super) enum ThreadReadViewError {
+    /// The listener was replaced or a rollback happened during the read.
+    HistoryChanged,
     InvalidRequest(String),
     ClassifiedInvalidRequest {
         message: String,
@@ -337,6 +314,9 @@ async fn project_thread_read_turns(items: Vec<RolloutItem>) -> Result<Vec<Turn>,
 
 pub(super) fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorError {
     match err {
+        ThreadReadViewError::HistoryChanged => {
+            invalid_request("thread history changed during read; retry the request")
+        }
         ThreadReadViewError::InvalidRequest(message) => invalid_request(message),
         ThreadReadViewError::ClassifiedInvalidRequest { message, reason } => {
             thread_invalid_request(message, reason)
@@ -370,82 +350,5 @@ fn thread_read_history_load_error(
             ThreadReadViewError::InvalidRequest(message)
         }
         err => ThreadReadViewError::Internal(history_not_loaded(&thread_id, &err)),
-    }
-}
-
-fn conversation_summary_thread_id_read_error(
-    conversation_id: ThreadId,
-    err: ThreadStoreError,
-) -> JSONRPCErrorError {
-    match err {
-        ThreadStoreError::ThreadNotFound { thread_id } if thread_id == conversation_id => {
-            conversation_summary_not_found_error(conversation_id)
-        }
-        ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        err => internal_error(format!(
-            "failed to load conversation summary for {conversation_id}: {err}"
-        )),
-    }
-}
-
-fn conversation_summary_not_found_error(conversation_id: ThreadId) -> JSONRPCErrorError {
-    thread_invalid_request(
-        format!("no rollout found for conversation id {conversation_id}"),
-        ThreadErrorReason::NotFound,
-    )
-}
-
-fn conversation_summary_rollout_path_read_error(
-    path: &Path,
-    err: ThreadStoreError,
-) -> JSONRPCErrorError {
-    match err {
-        err @ ThreadStoreError::RolloutNotMaterialized { .. } => {
-            thread_invalid_request(err.to_string(), ThreadErrorReason::NotMaterialized)
-        }
-        ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        err => internal_error(format!(
-            "failed to load conversation summary from {}: {}",
-            path.display(),
-            err
-        )),
-    }
-}
-
-fn summary_from_stored_thread(
-    thread: StoredThread,
-) -> ConversationSummary {
-    let path = thread.rollout_path.unwrap_or_default();
-    let source = with_thread_spawn_agent_metadata(
-        thread.source,
-        thread.agent_nickname.clone(),
-        thread.agent_role.clone(),
-    );
-    let git_info = thread.git_info.map(|git| ConversationGitInfo {
-        sha: git.commit_hash.map(|sha| sha.0),
-        branch: git.branch,
-        origin_url: git.repository_url,
-    });
-    ConversationSummary {
-        conversation_id: thread.thread_id,
-        path,
-        preview: thread.preview,
-        // Preserve millisecond precision from the thread store so thread/list cursors
-        // round-trip the same ordering key used by pagination queries.
-        timestamp: Some(
-            thread
-                .created_at
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
-        ),
-        updated_at: Some(
-            thread
-                .updated_at
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
-        ),
-        model_provider: thread.model_provider,
-        cwd: path_utils::normalize_for_native_workdir(thread.cwd.as_path()),
-        cli_version: thread.cli_version,
-        source,
-        git_info,
     }
 }

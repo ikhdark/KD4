@@ -33,7 +33,7 @@ pub(super) struct ResumedThread<'a> {
     pub(super) thread_id: ThreadId,
     pub(super) codex_thread: Arc<CodexThread>,
     pub(super) session_configured: SessionConfiguredEvent,
-    pub(super) resume_source_thread: Option<StoredThread>,
+    pub(super) resume_source_thread: StoredThread,
     pub(super) view: ResumeView,
     /// The raw config overrides of this load and the layers it resolved with them.
     pub(super) applied_config: Option<(HashMap<String, serde_json::Value>, Arc<ConfigLayerStack>)>,

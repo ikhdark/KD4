@@ -17,6 +17,7 @@ use crate::request_processors::Arc;
 use crate::request_processors::CodexErr;
 use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionRequestId;
+use crate::request_processors::Duration;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::NewThread;
 use crate::request_processors::Result;
@@ -26,10 +27,14 @@ use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::is_config_generation_changed;
+use crate::request_processors::oneshot;
 use crate::request_processors::resolve_runtime_workspace_roots;
+use crate::request_processors::thread_lifecycle::thread_closing_error;
 use crate::request_processors::warn;
 
 const MAX_THREAD_RESUME_CONFIG_ATTEMPTS: usize = 3;
+/// How long a resume waits for the same thread to finish closing.
+const CLOSING_THREAD_LIMIT: Duration = Duration::from_secs(60);
 
 impl ThreadRequestProcessor {
     pub(super) async fn rollback_failed_resumed_thread(
@@ -78,7 +83,23 @@ impl ThreadRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let mut config_attempt = 1;
         let mut retried_after_parent = false;
+        let mut closing_id =
+            prepared_thread_id.or_else(|| ParsedThreadId::parse(&params.thread_id).valid());
+        // A disconnect does not cancel this request, so the wait needs its own limit.
+        let closing_deadline = tokio::time::Instant::now() + CLOSING_THREAD_LIMIT;
+        let mut retirement_pause = Duration::from_millis(50);
         loop {
+            // The unload needs the permits of an attempt, so wait for it in between.
+            if let Some(thread_id) = closing_id
+                && tokio::time::timeout_at(
+                    closing_deadline,
+                    self.pending_thread_unloads.wait_until_finished(&thread_id),
+                )
+                .await
+                .is_err()
+            {
+                return Err(thread_closing_error(thread_id));
+            }
             let result = self
                 .thread_resume_attempt(
                     request_id.clone(),
@@ -89,7 +110,7 @@ impl ThreadRequestProcessor {
                     prepared_thread_id,
                 )
                 .await;
-            match result {
+            let retiring_id = match result {
                 Err(error)
                     if is_config_generation_changed(&error)
                         && config_attempt < MAX_THREAD_RESUME_CONFIG_ATTEMPTS =>
@@ -100,8 +121,9 @@ impl ThreadRequestProcessor {
                     warn!(target: "codex_app_server_handlers::request_processors::thread_processor", attempt = config_attempt, "configuration changed during thread/resume; retrying admission");
                     record_resume_restart(diagnostic_operation, ResumeRestart::ConfigurationGenerationChanged);
                     config_attempt += 1;
+                    continue;
                 }
-                Err(error) if !retried_after_parent && params.history.is_none() => {
+                Err(error) if !retried_after_parent => {
                     let Some(parent_id) = resume_parent_dependency(&error) else {
                         return Err(error);
                     };
@@ -118,9 +140,25 @@ impl ThreadRequestProcessor {
                     }
                     record_resume_restart(diagnostic_operation, ResumeRestart::ParentRuntimeNowAvailable);
                     retried_after_parent = true;
+                    continue;
                 }
-                result => return result,
+                Err(error) => return Err(error),
+                Ok(ResumeAttempt::Settled) => return Ok(()),
+                Ok(ResumeAttempt::Retiring(thread_id)) => thread_id,
+                // The attempt has released its permits, so the listener can finish.
+                Ok(ResumeAttempt::Queued(thread_id, handed_back)) => match handed_back.await {
+                    Ok(()) => thread_id,
+                    Err(_) => return Ok(()),
+                },
+            };
+            if tokio::time::Instant::now() + retirement_pause >= closing_deadline {
+                return Err(thread_closing_error(retiring_id));
             }
+            record_resume_restart(diagnostic_operation, ResumeRestart::RuntimeRetiring);
+            closing_id = Some(retiring_id);
+            // The retirement can still be about to mark the unload.
+            tokio::time::sleep(retirement_pause).await;
+            retirement_pause = (retirement_pause * 2).min(Duration::from_secs(1));
         }
     }
 
@@ -132,20 +170,20 @@ impl ThreadRequestProcessor {
         supports_openai_form_elicitation: bool,
         diagnostic_operation: Option<&str>,
         prepared_thread_id: Option<ThreadId>,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) -> Result<ResumeAttempt, JSONRPCErrorError> {
         let mut revalidation_restarts = 0;
         'resume: loop {
         let parsed_thread_id = ParsedThreadId::parse(&params.thread_id);
         if let Some(thread_id) = parsed_thread_id.valid()
             && self.pending_thread_unloads.contains(&thread_id).await
         {
-            return Err(crate::request_processors::thread_lifecycle::thread_closing_error(thread_id));
+            return Ok(ResumeAttempt::Retiring(thread_id));
         }
 
         // Use the outer queue's identity for the inner resume admission.
         // Preserve the existing path validation even if a loaded explicit ID
         // takes precedence; each subsequent read still verifies its own source.
-        if params.history.is_none() && params.path.is_some() {
+        if params.path.is_some() {
             self.read_stored_thread_for_resume(&parsed_thread_id, params.path.as_ref(), false)
                 .await?;
         }
@@ -172,11 +210,16 @@ impl ThreadRequestProcessor {
             .await;
         finish_phase(live_probe, PhaseOutcome::Returned.for_result(&live_result));
         match live_result {
-            Ok(RunningThreadResumeResult::Handled) => return Ok(()),
+            Ok(RunningThreadResumeResult::Queued(thread_id, handed_back)) => {
+                return Ok(ResumeAttempt::Queued(thread_id, handed_back));
+            }
+            Ok(RunningThreadResumeResult::Retiring(thread_id)) => {
+                return Ok(ResumeAttempt::Retiring(thread_id));
+            }
             Ok(RunningThreadResumeResult::NotRunning) => {}
             Err(error) => {
                 self.outgoing.send_error(request_id, error).await;
-                return Ok(());
+                return Ok(ResumeAttempt::Settled);
             }
         };
 
@@ -184,11 +227,10 @@ impl ThreadRequestProcessor {
         // mutations can proceed, then the metadata fence below revalidates it.
         _thread_list_state_permit.release_state();
         // Core may borrow a runtime loaded while cold history/config were awaited.
-        let running_resume_params = params.history.is_none().then(|| params.clone());
+        let running_resume_params = params.clone();
         let ThreadResumeParams {
             thread_id: _,
             dynamic_tool_executor,
-            history,
             path,
             model,
             service_tier,
@@ -207,31 +249,23 @@ impl ThreadRequestProcessor {
         let applied_overrides = request_overrides.clone();
 
         let history_load = request_phase_observation(diagnostic_operation, "thread_resume_history_load");
-        let resume_result = if let Some(history) = history {
-            self.resume_thread_from_history(history)
-                .await
-                .map(|thread_history| (thread_history, None))
-        } else {
-            self.resume_thread_from_rollout(&parsed_thread_id, path.as_ref())
-                .await
-                .and_then(|(thread_history, stored_thread)| {
-                    verify_prepared_thread_identity(prepared_thread_id, stored_thread.thread_id)?;
-                    Ok((thread_history, Some(stored_thread)))
-                })
-        };
+        let resume_result = self
+            .resume_thread_from_rollout(&parsed_thread_id, path.as_ref())
+            .await
+            .and_then(|(thread_history, stored_thread)| {
+                verify_prepared_thread_identity(prepared_thread_id, stored_thread.thread_id)?;
+                Ok((thread_history, stored_thread))
+            });
         finish_phase(history_load, PhaseOutcome::Loaded.for_result(&resume_result));
-        let (thread_history, mut resume_source_thread) = match resume_result {
+        let (thread_history, source) = match resume_result {
             Ok(value) => value,
             Err(error) => {
                 self.outgoing.send_error(request_id, error).await;
-                return Ok(());
+                return Ok(ResumeAttempt::Settled);
             }
         };
 
-        let persisted_fallback = resume_source_thread
-            .as_ref()
-            .map(persisted_settings_fallback)
-            .unwrap_or_default();
+        let persisted_fallback = persisted_settings_fallback(&source);
         let reduced_settings = reduce_persisted_thread_settings(
             thread_history.get_rollout_items(),
             persisted_fallback.clone(),
@@ -276,42 +310,32 @@ impl ThreadRequestProcessor {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.outgoing.send_error(request_id, error).await;
-                    return Ok(());
+                    return Ok(ResumeAttempt::Settled);
                 }
             };
         finish_phase(response_history_build, PhaseOutcome::Prepared);
         let advisory_fence = request_phase_observation(diagnostic_operation, "thread_resume_state_reacquire");
         _thread_list_state_permit.reacquire_state().await;
         finish_phase(advisory_fence, PhaseOutcome::Acquired);
-        if let Some(source) = resume_source_thread.as_ref() {
-            let current = self
-                .read_stored_thread_for_resume(&parsed_thread_id, path.as_ref(), false)
-                .await?;
-            verify_prepared_thread_identity(prepared_thread_id, current.thread_id)?;
-            if source.thread_id != current.thread_id
-                || source.rollout_path != current.rollout_path
-                || source.updated_at != current.updated_at
-                || source.project_id != current.project_id
-                || persisted_fallback != persisted_settings_fallback(&current)
-            {
-                // Persisted sources come only from history-less requests, which
-                // retain their parameters for this restart.
-                let Some(retry_params) = running_resume_params else {
-                    return Err(internal_error(
-                        "persisted resume request was not retained for revalidation restart",
-                    ));
-                };
-                params = retry_params;
-                revalidation_restarts += 1;
-                if revalidation_restarts >= 3 {
-                    let mut error = invalid_request("thread changed repeatedly during resume; retry the request");
-                    error.data = Some(serde_json::json!({"reason": "threadChanged"}));
-                    return Err(error);
-                }
-                record_resume_restart(diagnostic_operation, ResumeRestart::StoredThreadRevalidationChanged);
-                continue 'resume;
+        let current = self
+            .read_stored_thread_for_resume(&parsed_thread_id, path.as_ref(), false)
+            .await?;
+        verify_prepared_thread_identity(prepared_thread_id, current.thread_id)?;
+        if source.thread_id != current.thread_id
+            || source.rollout_path != current.rollout_path
+            || source.updated_at != current.updated_at
+            || source.project_id != current.project_id
+            || persisted_fallback != persisted_settings_fallback(&current)
+        {
+            params = running_resume_params;
+            revalidation_restarts += 1;
+            if revalidation_restarts >= 3 {
+                let mut error = invalid_request("thread changed repeatedly during resume; retry the request");
+                error.data = Some(serde_json::json!({"reason": "threadChanged"}));
+                return Err(error);
             }
-            resume_source_thread = Some(current);
+            record_resume_restart(diagnostic_operation, ResumeRestart::StoredThreadRevalidationChanged);
+            continue 'resume;
         }
 
         self.config_manager
@@ -363,39 +387,40 @@ impl ThreadRequestProcessor {
                     return Err(error);
                 }
                 if was_already_running {
-                    let Some(live_params) = running_resume_params else {
-                        self.outgoing.send_error(request_id, invalid_request(
-                            "cannot replace a running thread's history",
-                        )).await;
-                        return Ok(());
-                    };
-                    match self.resume_running_thread(
+                    return match self.resume_running_thread(
                         &request_id,
-                        &live_params,
+                        &running_resume_params,
                         &parsed_thread_id,
                         app_server_client_name.clone(),
                         app_server_client_version.clone(),
                         prepared_thread_id,
                     ).await {
-                        Ok(RunningThreadResumeResult::Handled) => {}
+                        Ok(RunningThreadResumeResult::Queued(thread_id, handed_back)) => {
+                            Ok(ResumeAttempt::Queued(thread_id, handed_back))
+                        }
+                        Ok(RunningThreadResumeResult::Retiring(thread_id)) => {
+                            Ok(ResumeAttempt::Retiring(thread_id))
+                        }
                         Ok(RunningThreadResumeResult::NotRunning) => {
                             // The live owner may have retired an idle cache for
                             // overrides. Restart cold preparation with fresh history;
                             // leaving this iteration releases its list-state permit.
                             record_resume_restart(diagnostic_operation, ResumeRestart::BorrowedRuntimeNotAvailable);
-                            params = live_params;
+                            params = running_resume_params;
                             continue 'resume;
                         }
-                        Err(error) => self.outgoing.send_error(request_id, error).await,
-                    }
-                    return Ok(());
+                        Err(error) => {
+                            self.outgoing.send_error(request_id, error).await;
+                            Ok(ResumeAttempt::Settled)
+                        }
+                    };
                 }
                 self.publish_resumed_thread(ResumedThread {
                     request_id,
                     thread_id,
                     codex_thread,
                     session_configured,
-                    resume_source_thread,
+                    resume_source_thread: current,
                     view,
                     applied_config,
                     app_server_client: (app_server_client_name, app_server_client_version),
@@ -413,9 +438,18 @@ impl ThreadRequestProcessor {
                 self.outgoing.send_error(request_id, error).await;
             }
         }
-        return Ok(());
+        return Ok(ResumeAttempt::Settled);
         }
     }
+}
+
+enum ResumeAttempt {
+    /// The client has its answer.
+    Settled,
+    /// The loaded thread's listener answers, or hands the request back.
+    Queued(ThreadId, oneshot::Receiver<()>),
+    /// The loaded thread is going away; nothing was sent to the client.
+    Retiring(ThreadId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +458,7 @@ enum ResumeRestart {
     ParentRuntimeNowAvailable,
     StoredThreadRevalidationChanged,
     BorrowedRuntimeNotAvailable,
+    RuntimeRetiring,
 }
 
 impl ResumeRestart {
@@ -433,6 +468,7 @@ impl ResumeRestart {
             Self::ParentRuntimeNowAvailable => "parent_runtime_now_available",
             Self::StoredThreadRevalidationChanged => "stored_thread_revalidation_changed",
             Self::BorrowedRuntimeNotAvailable => "borrowed_runtime_not_available",
+            Self::RuntimeRetiring => "runtime_retiring",
         }
     }
 }

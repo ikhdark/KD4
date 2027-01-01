@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::config_types::Personality;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::ApiPathString;
@@ -22,36 +21,21 @@ use super::super::ActivePermissionProfile;
 use super::super::ApprovalsReviewer;
 use super::super::AskForApproval;
 
-// Provider reads tolerate unknown items. An explicit resume request must
-// not silently turn an unrecognized history record into a lossy placeholder.
-fn deserialize_resume_history<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<ResponseItem>>, D::Error> {
-    let items = Option::<Vec<ResponseItem>>::deserialize(deserializer)?;
-    if let Some(index) = items.as_ref().and_then(|rows| {
-        rows.iter().position(|item| matches!(item, ResponseItem::Other))
-    }) {
-        return Err(serde::de::Error::custom(format!("history[{index}] has an unsupported item type")));
-    }
-    Ok(items)
-}
 
 #[derive(
     Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi,
 )]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Prefer `threadId` to resume a thread from disk. For a cold resume, supplied
-/// `history` takes precedence over a nonempty `path`, which takes precedence
-/// over `threadId`. An empty path is treated as absent.
+/// Prefer `threadId` to resume a thread from disk. For a cold resume, a nonempty
+/// `path` takes precedence over `threadId`. An empty path is treated as absent.
 ///
-/// If `threadId` identifies a loaded thread, `history` is rejected and a nonempty
-/// `path` must match the active rollout. Rejoining a busy or subscribed thread
-/// preserves its configuration: reasserting the active `:danger-full-access`
-/// profile is a no-op; other named permissions and conflicting typed overrides
-/// are rejected. Stale `approvalPolicy` hints, `config`, and instruction
-/// overrides are ignored. An idle, unsubscribed runtime may instead be retired
-/// for a cold resume, which applies the overrides.
+/// If `threadId` identifies a loaded thread, a nonempty `path` must match the
+/// active rollout. Rejoining a busy or subscribed thread preserves its
+/// configuration, and the response names it: reasserting the active
+/// `:danger-full-access` profile is a no-op, other named permissions are
+/// rejected, and every other override is ignored. An idle, unsubscribed runtime
+/// may instead be retired for a cold resume, which applies the overrides.
 pub struct ThreadResumeParams {
     pub thread_id: String,
 
@@ -60,13 +44,6 @@ pub struct ThreadResumeParams {
     #[experimental("thread/resume.dynamicToolExecutor")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_tool_executor: bool,
-
-    /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
-    /// Use this history instead of loading from disk. Not allowed when
-    /// `threadId` identifies a loaded thread.
-    #[ts(optional = nullable)]
-    #[serde(default, deserialize_with = "deserialize_resume_history")]
-    pub history: Option<Vec<ResponseItem>>,
 
     /// [UNSTABLE] Specify the rollout path to resume from.
     /// A nonempty path overrides `threadId` for cold resume. For a loaded
