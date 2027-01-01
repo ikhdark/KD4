@@ -155,6 +155,8 @@ pub(super) struct CommandLogReader<'a> {
     cancellation: Option<&'a CancellationToken>,
     pipe: Option<&'a crate::command_log::PipeView>,
     position: u64,
+    /// Where the log of a running command ended when this read started.
+    end: Option<u64>,
 }
 
 impl<'a> CommandLogReader<'a> {
@@ -163,7 +165,12 @@ impl<'a> CommandLogReader<'a> {
         cancellation: Option<&'a CancellationToken>,
         pipe: Option<&'a crate::command_log::PipeView>,
     ) -> Self {
-        Self { file, cancellation, pipe, position: 0 }
+        Self { file, cancellation, pipe, position: 0, end: None }
+    }
+
+    pub(super) fn ending_at(mut self, end: Option<u64>) -> Self {
+        self.end = end;
+        self
     }
 }
 
@@ -177,6 +184,10 @@ impl Read for CommandLogReader<'_> {
             self.position += read as u64;
             return Ok(read);
         }
+        let count = match self.end {
+            Some(end) => end.saturating_sub(self.file.stream_position()?).min(count as u64) as usize,
+            None => count,
+        };
         self.file.read(&mut buf[..count])
     }
 }

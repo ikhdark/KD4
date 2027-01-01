@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::FileSelector;
+use super::earlier_pages::{self, Chunk};
 use crate::selector::search::{MatchContext, search_argument_error};
 use crate::{
     ARTIFACT_SEARCH_MAX_CONTEXT_LINES, ARTIFACT_SEARCH_MAX_QUERY_BYTES,
@@ -22,6 +23,9 @@ pub(super) struct Reader<'a> {
     pub cancellation_token: &'a CancellationToken,
     /// A revision the caller named: any other one refuses the batch.
     required: Option<&'a str>,
+    required_at_start: Option<&'a str>,
+    /// Another reader took bytes, which shows nothing about the revision.
+    streamed: bool,
     /// The revision of the last chunk read.
     pub revision: Option<String>,
     /// Set by the first chunk. Later chunks end here however long the file becomes.
@@ -30,8 +34,10 @@ pub(super) struct Reader<'a> {
     length: u64,
     /// The revision moved on between two chunks. `settle` decides what that means.
     moved: bool,
-    /// Every chunk read without a named revision, to read again in `settle`.
-    seen: Vec<(u64, usize, [u8; 32])>,
+    /// Every chunk read, to read again in `settle`.
+    seen: Vec<Chunk>,
+    /// The file has grown since the named revision. The read keeps to what that revision held.
+    pub continued: bool,
     /// Waits for the writer so far.
     pub waits: usize,
     /// Why a read failed, if the source changed. Otherwise it is unreadable.
@@ -59,17 +65,34 @@ impl<'a> Reader<'a> {
         required: Option<&'a str>,
     ) -> Self {
         Self {
-            fs, path, cancellation_token, required, revision: None, size: None, length: 0,
-            moved: false, seen: Vec::new(), waits: 0, change: None,
+            fs, path, cancellation_token, required, required_at_start: required, streamed: false, revision: None, size: None, length: 0,
+            moved: false, seen: Vec::new(), continued: false, waits: 0, change: None,
         }
     }
 
     pub async fn read(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
         let bytes = self.fetch(start, len).await?;
-        if self.required.is_none() {
-            self.seen.push((start, len, Sha256::digest(&bytes).into()));
-        }
+        self.seen.push((start, len, Sha256::digest(&bytes).into()));
         Ok(bytes)
+    }
+
+    /// Bytes that another reader took from the start of the file.
+    pub fn record_stream(&mut self, len: usize, digest: [u8; 32]) {
+        self.seen.push((0, len, digest));
+        self.streamed = true;
+    }
+
+    /// Goes on after the pages of the named revision, if this process still knows what they held.
+    fn continue_named(&mut self) -> bool {
+        let Some(named) = self.required else { return false };
+        let Some(pages) = earlier_pages::recall(&self.path.to_string(), named) else { return false };
+        self.required = None;
+        self.revision = Some(named.to_owned());
+        self.size = Some(pages.length);
+        self.length = pages.length;
+        self.seen.extend(pages.chunks);
+        (self.moved, self.continued) = (true, true);
+        true
     }
 
     /// Metadata can only show that the same file is not shorter than before. What it
@@ -86,6 +109,7 @@ impl<'a> Reader<'a> {
                 Err(err) => err,
             };
             let changed = FileRangeChanged::is_cause_of(&err);
+            if changed && self.continue_named() { continue; }
             if changed && self.required.is_none() && self.waits + 1 < super::SOURCE_READ_ATTEMPTS {
                 self.waits += 1;
                 if super::source_settled(self.cancellation_token).await { continue; }
@@ -124,16 +148,35 @@ impl<'a> Reader<'a> {
     /// way, accept it only if it grew and every chunk still reads the same: then all
     /// chunks held together when the last one was first read.
     pub async fn settle(&mut self) -> Result<(), String> {
-        if !self.moved {
-            return Ok(());
+        if self.streamed {
+            self.fetch(0, 1).await?;
         }
-        for (start, len, digest) in std::mem::take(&mut self.seen) {
-            if <[u8; 32]>::from(Sha256::digest(self.fetch(start, len).await?)) != digest {
-                return Err(self.rewritten(PREFIX_CHANGED));
+        let named = self.continued.then(|| self.required_at_start.unwrap_or_default());
+        if self.moved {
+            let seen = std::mem::take(&mut self.seen);
+            for &(start, len, digest) in &seen {
+                let (mut held, mut pos) = (Sha256::new(), start);
+                let end = start + len as u64;
+                loop {
+                    let next = (end - pos).min(FILE_RANGE_MAX_BYTES as u64) as usize;
+                    held.update(self.fetch(pos, next).await?);
+                    pos += next as u64;
+                    if pos >= end { break; }
+                }
+                if <[u8; 32]>::from(held.finalize()) != digest {
+                    return Err(self.rewritten(PREFIX_CHANGED));
+                }
             }
+            if self.size.is_none_or(|size| self.length <= size) {
+                return Err(self.rewritten(REVISION_CHANGED));
+            }
+            self.seen = seen;
         }
-        if self.grown_to().is_none() {
-            return Err(self.rewritten(REVISION_CHANGED));
+        // These bytes are those of the named revision, so a further page can name it again.
+        if let Some(named) = named {
+            self.revision = Some(named.to_owned());
+        } else if let Some(revision) = &self.revision {
+            earlier_pages::remember(&self.path.to_string(), revision, self.length, &self.seen);
         }
         Ok(())
     }
@@ -145,7 +188,7 @@ impl<'a> Reader<'a> {
 
     /// The file length at `revision`, if it is past the size that the chunks end at.
     pub fn grown_to(&self) -> Option<u64> {
-        (self.length > self.size?).then_some(self.length)
+        (!self.continued && self.length > self.size?).then_some(self.length)
     }
 
     pub async fn body(&mut self, range: CanonicalByteRange) -> Result<Vec<u8>, String> {
@@ -160,8 +203,47 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The start and end of the first match from an offset of the window on.
+enum Matcher {
+    Literal(AhoCorasick),
+    Regex(regex::bytes::Regex),
+}
+
+/// A regex match may be this long, and may look this far for a boundary, across two chunks.
+const REGEX_OVERLAP: usize = 64 * 1024;
+
+impl Matcher {
+    fn new(selector: &Selector) -> Result<Self, String> {
+        let Selector::Search { query, regex, case_insensitive, .. } = selector else { unreachable!() };
+        if *regex {
+            crate::selector::search::compile_regex(query, *case_insensitive).map(Self::Regex)
+        } else {
+            AhoCorasick::builder().ascii_case_insensitive(*case_insensitive)
+                .build([query.as_bytes()]).map(Self::Literal).map_err(|err| err.to_string())
+        }
+    }
+
+    fn find_at(&self, window: &[u8], from: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Literal(literal) => literal.find(&window[from..]).map(|hit| (from + hit.start(), from + hit.end())),
+            // Anchors and word boundaries see the bytes before the offset.
+            Self::Regex(regex) => regex.find_at(window, from).map(|hit| (hit.start(), hit.end())),
+        }
+    }
+
+    /// Bytes at the end of a window in which a match may still be cut off.
+    fn overlap(&self) -> usize {
+        match self {
+            Self::Literal(_) => ARTIFACT_SEARCH_MAX_QUERY_BYTES - 1,
+            Self::Regex(_) => REGEX_OVERLAP,
+        }
+    }
+}
+
 pub(super) struct Hits {
-    matcher: AhoCorasick,
+    matcher: Matcher,
+    /// A match without a byte, which has no position to go on from.
+    pub zero_width: bool,
     cursor: usize,
     limit: usize,
     context: usize,
@@ -173,17 +255,15 @@ pub(super) struct Hits {
 
 impl Hits {
     fn new(selector: &Selector, size: u64) -> Result<Self, String> {
-        let Selector::Search { query, case_insensitive, start_byte, max_results, context_lines,
-            exact_match_count, .. } = selector else { unreachable!() };
+        let Selector::Search { start_byte, max_results, context_lines, regex, .. } = selector
+            else { unreachable!() };
         if let Some(message) = search_argument_error(selector, size) {
             return Err(message);
         }
-        let matcher = AhoCorasick::builder().ascii_case_insensitive(*case_insensitive)
-            .build([query.as_bytes()]).map_err(|err| err.to_string())?;
         Ok(Self {
-            matcher, cursor: *start_byte as usize, limit: (*max_results).min(ARTIFACT_SEARCH_MAX_RESULTS),
+            matcher: Matcher::new(selector)?, zero_width: false, cursor: *start_byte as usize, limit: (*max_results).min(ARTIFACT_SEARCH_MAX_RESULTS),
             context: (*context_lines).min(ARTIFACT_SEARCH_MAX_CONTEXT_LINES),
-            exact: *exact_match_count, total: 0, offsets: Vec::new(), contexts: Vec::new(),
+            exact: !*regex, total: 0, offsets: Vec::new(), contexts: Vec::new(),
         })
     }
 
@@ -205,7 +285,7 @@ const LIVE_TEXT_NEEDS_UTF8: &str =
 
 pub(super) const SCAN_BYTES: u64 = 512 * 1024 * 1024;
 
-fn scan_too_large() -> String {
+pub(super) fn scan_too_large() -> String {
     format!("Live line/search scan exceeds {} MiB; use revision-guarded bytes.", SCAN_BYTES / (1024 * 1024))
 }
 
@@ -229,7 +309,7 @@ impl Index {
         for (i, selector) in selectors.iter().enumerate() {
             match selector {
                 FileSelector::Exact(Selector::Lines { start, end }) => index.request(*start, *end),
-                FileSelector::Exact(s @ Selector::Search { regex: false, enclosing: false, .. }) => {
+                FileSelector::Exact(s @ Selector::Search { enclosing: false, .. }) => {
                     index.searches.insert(i, Hits::new(s, size));
                 }
                 _ => {}
@@ -255,6 +335,7 @@ impl Index {
             available -= 1;
             true
         });
+        let overlap = index.searches.values().flatten().map(|hits| hits.matcher.overlap()).max().unwrap_or(0);
         let mut starts = vec![0usize];
         let mut first_line = 1;
         let mut base = 0;
@@ -282,11 +363,22 @@ impl Index {
             window.extend_from_slice(&chunk);
             let line = |offset| first_line - 1 + starts.partition_point(|&s| s <= offset);
             for hits in index.searches.values_mut().filter_map(|r| r.as_mut().ok()) {
-                if !hits.count_complete() || hits.cursor >= end { continue; }
-                let origin = hits.cursor.max(base);
-                for hit in hits.matcher.find_iter(&window[origin - base..]) {
-                    let start = origin + hit.start();
-                    hits.cursor = origin + hit.end();
+                if !hits.count_complete() || hits.cursor >= end || hits.zero_width { continue; }
+                // What starts later is found in the next window, which has all of it.
+                let settled = if end == size as usize || matches!(hits.matcher, Matcher::Literal(_)) {
+                    end
+                } else {
+                    end.saturating_sub(REGEX_OVERLAP)
+                };
+                hits.cursor = hits.cursor.max(base);
+                while let Some((start, stop)) = hits.matcher.find_at(&window, hits.cursor - base) {
+                    let (start, stop) = (base + start, base + stop);
+                    if start >= settled && settled < end { break; }
+                    if start == stop {
+                        hits.zero_width = true;
+                        break;
+                    }
+                    hits.cursor = stop;
                     hits.total += 1;
                     if hits.total <= hits.limit {
                         let left = line(start);
@@ -308,11 +400,10 @@ impl Index {
             }
             if end == size as usize { break; }
             // Retain enough line history even for an all-newline needle.
-            let drop_lines = starts.len().saturating_sub(
-                ARTIFACT_SEARCH_MAX_QUERY_BYTES + ARTIFACT_SEARCH_MAX_CONTEXT_LINES + 1);
+            let drop_lines = starts.len().saturating_sub(overlap + ARTIFACT_SEARCH_MAX_CONTEXT_LINES + 2);
             starts.drain(..drop_lines);
             first_line += drop_lines;
-            let discard = window.len().saturating_sub(ARTIFACT_SEARCH_MAX_QUERY_BYTES - 1);
+            let discard = window.len().saturating_sub(overlap);
             window.drain(..discard);
             base += discard;
             pos = end;

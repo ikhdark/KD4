@@ -42,7 +42,7 @@ pub(super) fn build_packet(
     inspection_proof_error: Option<String>,
 ) -> Result<ReadPacket, FunctionCallError> {
     let SourceRead { origin, budget, canonical, total_lines, rendered_from } = source;
-    let ReadOrigin { resolved_path, owner, canonical_uri, git_source, decoded_source, module_resolution } = origin;
+    let ReadOrigin { resolved_path, owner, canonical_uri, git_source, decoded_source } = origin;
     let ReadBudget { script_consumer, explicit_selection, default_preview, .. } = *budget;
     let Selected { mut result, mut continuation, page_selectors, selector_errors, selector_bindings } = selected;
     let RetainedSnapshot { artifact_id, error: snapshot_error, .. } = &retained;
@@ -70,17 +70,12 @@ pub(super) fn build_packet(
     }
     output["environment_id"] = json!(owner.id());
     output["canonical_uri"] = json!(canonical_uri);
-    if let Some(route) = module_resolution {
-        output["requested_path"] = json!(args.path);
-        output["resolved_path"] = json!(resolved_path);
-        output["module_resolution"] = json!(route);
-    }
     output["total_lines"] = json!(total_lines);
     output["source_sha256"] = json!(canonical.sha256);
     encoding::annotate(&mut output, decoded_source.as_ref());
     output["file_complete"] = json!(file_complete);
     let original_utf8 = source.original_utf8();
-    if script_consumer && (args.full_snapshot || default_preview) && original_utf8 {
+    if script_consumer && default_preview && original_utf8 {
         output["snapshot_original_utf8"] = json!(true);
         // Review reads use the native published path, not the caller's
         // relative spelling. Bind the navigation alias to this same

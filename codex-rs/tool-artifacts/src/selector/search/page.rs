@@ -34,7 +34,7 @@ impl SearchPage<'_> {
             enrichment_available, .. } = *self;
         let ToolOutputSelector::Search {
             ref query, regex, start_byte, max_results, context_lines, case_insensitive,
-            enclosing, exact_match_count,
+            enclosing,
         } = *selector else { unreachable!("search page requires a search selector") };
         let max_results = max_results.min(ARTIFACT_SEARCH_MAX_RESULTS);
         let context_lines = context_lines.min(ARTIFACT_SEARCH_MAX_CONTEXT_LINES);
@@ -71,7 +71,6 @@ impl SearchPage<'_> {
             query: query.clone(),
             regex,
             enclosing,
-            exact_match_count,
             case_insensitive,
             start_byte: indexed_matches
                 .get(..matches_returned)
@@ -102,7 +101,7 @@ impl SearchPage<'_> {
             if regex {
                 value["regex"] = Value::Bool(true);
             }
-            if regex || !exact_match_count {
+            if regex {
                 value["match_count_complete"] = Value::Bool(match_count_complete);
             }
         }

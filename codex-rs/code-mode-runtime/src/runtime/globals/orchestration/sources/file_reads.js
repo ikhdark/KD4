@@ -241,7 +241,7 @@ function installFileReads(common, restoreLineWindows) {
           let initial;
           try {
             initial = await schedule(() => read({
-              path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
+              path, revision, full_snapshot: scriptPage,
               ...(expected.size ? {intent: exactReadIntent} : {}),
               ...(selectors ? { selectors } : {}),
             }), branch);

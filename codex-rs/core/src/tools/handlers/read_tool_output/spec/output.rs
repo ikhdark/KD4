@@ -96,6 +96,8 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "additionalProperties": false
             },
             "inspection_proof_error": {"type": "string", "description": READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION},
+            "capture_in_progress": {"const": true},
+            "delivery_note": {"type": "string"},
             "unavailable_ranges": {"type": "array", "items": {"$ref": "#/$defs/range"}},
             "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
             "continuation_stop": {

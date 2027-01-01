@@ -33,7 +33,7 @@ impl SourceRead {
     /// Whether the snapshot is byte for byte the UTF-8 file that was named.
     pub(super) fn original_utf8(&self) -> bool {
         let origin = &self.origin;
-        origin.module_resolution.is_none() && origin.git_source.is_none()
+        origin.git_source.is_none()
             && origin.decoded_source.is_none() && self.rendered_from.is_none()
             && origin.owner == SourceOwner::Workspace
     }
@@ -56,9 +56,9 @@ pub(super) async fn select_source(
     render_html: bool,
 ) -> Result<(SourceRead, Option<Selected>), FunctionCallError> {
     let ReadBudget { script_consumer, token_ceiling, default_preview, selection_ceiling, .. } = budget;
-    let full_snapshot = args.full_snapshot;
+    let whole_page = script_consumer && !args.asks_for_preview();
     let requested = args.selectors.take();
-    let structure_path = if origin.module_resolution.is_some() { origin.resolved_path.clone() } else { args.path.clone() };
+    let structure_path = args.path.clone();
     let expected_hash = args.if_source_hash.clone();
     let decoded_hash = origin.decoded_source.as_ref().map(|source| source.sha256.clone());
     let observer = codex_turn_timing::structural_observer_for_source(
@@ -90,7 +90,7 @@ pub(super) async fn select_source(
         let selection = select_current_file_snapshot(
             &canonical,
             selectors,
-            script_consumer && (full_snapshot || !default_preview),
+            whole_page,
             selection_ceiling,
         );
         selection.map(|(result, continuation)| {

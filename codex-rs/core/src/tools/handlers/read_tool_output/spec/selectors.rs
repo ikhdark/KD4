@@ -39,8 +39,6 @@ const SELECTOR_MALFORMED_ROWS_DESCRIPTION: &str =
     "Default error rejects the current selection with its row number; skip counts malformed rows; report also returns row/error entries. Applies to selected input rows, before filters. Invalid documents and I/O failures always reject; successful sibling selectors survive.";
 const SELECTOR_STRUCTURED_POINTER_DESCRIPTION: &str =
     "JSON-only RFC 6901 pointer selecting the input array/object; default root. Must be omitted/empty for JSONL.";
-const SELECTOR_EXACT_MATCH_COUNT_DESCRIPTION: &str =
-    "Literal search counts all remaining matches by default. Set false for a bounded page; total_matches and remaining_match_count are lower bounds when match_count_complete is false. Regex always uses bounded counting.";
 const SELECTOR_CASE_INSENSITIVE_DESCRIPTION: &str =
     "Match ASCII letters without regard to case; defaults to false. Non-ASCII bytes remain exact unless a regex explicitly enables Unicode.";
 const SELECTOR_START_BYTE_DESCRIPTION: &str = "Zero-based byte at which to begin searching.";
@@ -125,7 +123,7 @@ fn search_regex_description() -> String {
 fn search_enclosing_description() -> String {
     format!(
         concat!(
-            "Also hydrate complete enclosing {ITEM_LANGUAGES} items for this bounded page; ",
+            "Return the whole {ITEM_LANGUAGES} item around each match instead of only context_lines; ",
             "defaults to false. ",
             "Continuations preserve this option. ",
             "Non-item hits retain ordinary context; ",
@@ -264,16 +262,12 @@ pub(super) fn selector_schema(section_help: String) -> JsonSchema {
                         JsonSchema::switch(SwitchNeed::Matching, Some(search_regex_description())),
                     ),
                     (
-                        "exact_match_count".to_string(),
-                        JsonSchema::switch(SwitchNeed::Question, Some(SELECTOR_EXACT_MATCH_COUNT_DESCRIPTION.to_string())),
-                    ),
-                    (
                         "case_insensitive".to_string(),
                         JsonSchema::switch(SwitchNeed::Matching, Some(SELECTOR_CASE_INSENSITIVE_DESCRIPTION.to_string())),
                     ),
                     (
                         "enclosing".to_string(),
-                        JsonSchema::switch(SwitchNeed::Question, Some(search_enclosing_description())),
+                        JsonSchema::switch(SwitchNeed::Scope, Some(search_enclosing_description())),
                     ),
                     (
                         "start_byte".to_string(),

@@ -58,7 +58,6 @@ pub(super) fn source_evidence() -> serde_json::Value {
             "Whole-file reads share a 32 MiB canonical byte limit per batch; files beyond it are rejected by name, the others stay complete. For Git reads, supply repository-relative paths and a full 40- or 64-hex commit OID as revision, not a ref. ",
             "source_hashes requires a 12–64 hex SHA-256 prefix for every requested path and rejects a file that differs. ",
             "Rows are settled {path,status,file_complete,value|reason}: check status before accessing value; reason contains a rejected read's evidence. Missing paths stay rejected with missing:true and unverified candidates. ",
-            "Resolved Rust modules name the actual source in path and keep requested_path; see value.initial.module_resolution. ",
             "file_complete:true means whole-file coverage. Exact text is in value.initial.results or value.pages[].results; use full_read_text for a whole file. value.total_lines is the line count when available. ",
             "line_ranges maps each requested path to inclusive [start,end] pairs (64 per path, 256 total) and gives ordered value.line_windows. ",
             "A window starting past EOF rejects the row; one ending past EOF has the actual end and requested_end, with value.selection_complete:false. ",

@@ -131,7 +131,7 @@ const LIVE_SELECTION_OVER_BUDGET: &str =
 const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
 const SELECTOR_NEEDS_SNAPSHOT: &str =
-    "This selector needs a snapshot (at most 8 MiB). Live bytes, lines and tail deliver exact source ranges; ordinary literal search delivers matches without enclosing items. For a large record set, query_structured can supply results for an equivalent query over the same population. These reads do not prove unsupported structure.";
+    "This selector needs a snapshot (at most 8 MiB). Live bytes, lines, tail, search without enclosing items and structured rows work at any size. These reads do not prove unsupported structure.";
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &mut RangeReadOptions<'_>,
@@ -196,6 +196,9 @@ pub(super) async fn select(
                     }
                 }
             }
+            FileSelector::Exact(s @ Selector::Structured { .. }) => {
+                json!(super::live_rows::select(reader, s, size, &mut remaining).await?)
+            }
             _ if !super::supports_live_text(request) => refused(request,
                 SELECTOR_NEEDS_SNAPSHOT),
             _ if index.refusal.is_some() => refused(request, index.refusal.as_deref().unwrap_or_default()),
@@ -215,6 +218,7 @@ pub(super) async fn select(
             }
             FileSelector::Exact(s @ Selector::Search { .. }) => match index.searches.get(&i) {
                 Some(Err(message)) => refused(request, message),
+                Some(Ok(hits)) if hits.zero_width => refused(request, crate::selector::search::ZERO_WIDTH_MATCH),
                 Some(Ok(hits)) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
                 None => {
                     // The index retains invalid diagnostics, so only a valid

@@ -16,13 +16,7 @@ const RESUME_INVENTORY_TAKES_NO_REVISION: &str =
 pub(super) fn admit_request(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
-    script_consumer: bool,
 ) -> Result<(), FunctionCallError> {
-    if args.full_snapshot && !script_consumer {
-        return Err(FunctionCallError::RespondToModel(
-            "full_snapshot is only supported inside Code Mode".into(),
-        ));
-    }
     if args.selectors.as_ref().is_some_and(|selectors| {
         selectors.is_empty() || selectors.len() > READ_TOOL_OUTPUT_MAX_SELECTORS
     }) {

@@ -44,6 +44,7 @@ struct FinishedLog<'a> {
 impl<'a> FinishedLog<'a> {
     fn reader(self) -> CommandLogReader<'a> {
         CommandLogReader::new(self.file, self.cancellation, self.capture.pipe.as_ref())
+            .ending_at(self.capture.live.then_some(self.capture.retained_bytes))
     }
 
     fn check_cancelled(&self) -> Result<(), super::ReadToolOutputError> {
@@ -69,6 +70,8 @@ pub async fn read_command_log(
         .await.map(|selected| selected.map(|(output, _)| output))
 }
 
+const LIVE_LOG_NOTE: &str =
+    "The command still runs. This is what its log held when the read started; newer output can be missing, and later reads can find more.";
 const UNSUPPORTED_LOG_SELECTOR: &str =
     "Command logs support bytes, lines, tail, search and structured selectors; source snapshots retain sections and JSON pointers. Preserve this artifact_id and do not rerun its producer.";
 const LINE_RANGE_FORM: &str = "expected 1-based start <= end";
@@ -190,6 +193,10 @@ pub async fn read_command_log_with_origin(
             "retained_artifact_complete":capture.complete,
             "results":results,
         });
+        if capture.live {
+            response["capture_in_progress"] = true.into();
+            response["delivery_note"] = LIVE_LOG_NOTE.into();
+        }
         // Bytes the sink received directly after a full retained prefix and did
         // not store; with other loss recorded this is a lower bound. These are
         // producer-stream offsets past canonical_bytes (the retained length),

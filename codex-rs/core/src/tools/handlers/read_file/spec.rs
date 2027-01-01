@@ -15,7 +15,6 @@ use crate::tools::handlers::read_tool_output_spec::file_selector_schema;
 use crate::tools::handlers::read_tool_output_spec::search_hydration_help;
 use crate::tools::handlers::read_tool_output_spec::selection_batch;
 
-use super::budget::DEFAULT_FILE_READ_TOKEN_CEILING;
 use super::MAX_FILE_MIB;
 
 use super::arguments::ReadIntent;
@@ -27,9 +26,9 @@ const READ_FILE_PATH_DESCRIPTION: &str =
 const READ_FILE_ENCODING_DESCRIPTION: &str =
     "Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.";
 const READ_FILE_REVISION_DESCRIPTION: &str =
-    "Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. No fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
+    "Read an exact Git blob at this commit revision instead of the workspace. The repository is selected by cwd. Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. No fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
 const READ_FILE_IF_FILE_REVISION_DESCRIPTION: &str =
-    "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search) and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
+    "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail, structured or non-enclosing search). A file that has only grown since goes on at that revision; any other change is refused. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
 const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
     "Previous source_sha256 (12–64 hex digits): only a hash match and complete selector resolution return unchanged:true without content or retention. ",
     "The same authorized owner reacquires and compares the whole selected representation, not just requested ranges. ",
@@ -38,9 +37,7 @@ const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
     "Default rendered HTML and explicit exact markup have different identities.",
 );
 const READ_FILE_FULL_SNAPSHOT_DESCRIPTION: &str = concat!(
-    "Code Mode only, without selectors: use the bounded script payload for the first snapshot page. ",
-    "Pass recovery.arguments to tools.read_tool_output for a retained remainder when provided. ",
-    "Set by read_files(paths), which returns whole files: call that and check each row's file_complete.",
+    "Set by read_files(paths): false asks for a page of display size when a batch has no memory left. ",
 );
 const RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION: &str = "Exact originating Code Mode cell identity.";
 const RESUME_FILTER_CALL_ID_DESCRIPTION: &str =
@@ -51,16 +48,11 @@ const RESUME_FILTER_SESSION_ID_DESCRIPTION: &str =
 const RESUME_FILTER_UNRESOLVED_ONLY_DESCRIPTION: &str =
     "Exclude durable terminal receipts and observed exits; defaults false.";
 
-const MODULE_BROWSE_HELP: &str = concat!(
-    "intent:exact reads only the named path; otherwise symbol, outline and zero-offset searches ",
-    "may read another file for a missing .rs when it resolves to one declared owner. ",
-    "path and resolved_path identify the source; ",
-    "requested_path and module_resolution explain the substitution. ",
-    "Never use a substituted snapshot as edit or proof input.",
-);
+const READ_FILE_INTENT_DESCRIPTION: &str = "Set by helpers; without effect.";
 const READ_FILE_NOT_FOUND_HELP: &str = concat!(
     "A settled project-document or confirmed local workspace Code Mode miss returns read_mode:not_found and source_bytes_acquired:0, not acquired source. ",
-    "Continue dependent work only if it can use this exact absence.",
+    "Continue dependent work only if it can use this exact absence. ",
+    "A folder returns read_mode:directory with its entries.",
 );
 
 // Shared literals expand inside concat! so both projections keep their original formatting.
@@ -68,8 +60,7 @@ macro_rules! file_help {
     (intro) => { "Read a file without shell quoting. " };
     (preview) => {
         concat!(
-            "Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; ",
-            "small files fit inline. ",
+            "In a script, path alone returns the whole file, or its first 1 MiB plus continuation. ",
         )
     };
     (known_code) => {
@@ -119,8 +110,7 @@ fn read_file_description() -> String {
         concat!(
             file_help!(intro),
             "{READ_FILE_NOT_FOUND_HELP} ",
-            "{MODULE_BROWSE_HELP} ",
-            "Unsupported display text is withheld before selection: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). ",
+            "Unsupported display text is withheld before selection, except for bytes selectors, which return it as data_base64: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). ",
             "On eligible UTF-8 control-byte refusals, literal_positions reports exact non-overlapping counts and bounded original-byte offsets for requested plain literals without returning text or granting inspection credit. ",
             "A small likely-binary file may have a complete immutable artifact_id and canonical_bytes for read_tool_output byte recovery; ",
             "otherwise use the bounded 256-byte hex/base64 binary_recovery recipes only when supplied. ",
@@ -135,7 +125,7 @@ fn read_file_description() -> String {
             "UTF-16 decoded acquisition does not grant original-byte source_inspection evidence or authorize codex-range edits. ",
             "Git revision reads remain UTF-8 only. ",
             "Larger current filesystem files support bounded seek reads (up to 64 KiB per raw script page), including binary or split UTF-8 via data_base64. ",
-            "Live tail selects an EOF window; lines and non-enclosing literal search scan UTF-8 with a 512 MiB aggregate scan budget (file size times number of searches, minimum one pass). ",
+            "Live tail selects an EOF window; lines and non-enclosing search scan UTF-8 with a 512 MiB aggregate scan budget (file size times number of searches, minimum one pass). A live regex match spans at most 64 KiB. Structured rows of a large JSONL file are read up to 512 MiB, of a JSON document up to 16 MiB. ",
             "These return read_mode:byte_ranges, file_bytes and file_revision, not a snapshot source_sha256 or retained snapshot. ",
             "Check each result's status, complete and search_exhausted; ",
             "file_complete can be true only when delivered original-byte ranges cover the whole file; ",
@@ -143,10 +133,10 @@ fn read_file_description() -> String {
             "An oversized displayable path preview or live line window can return an incomplete UTF-8 prefix. ",
             "Use range_recovery.arguments with read_file for the exact remaining bytes, or pass if_file_revision with a result continuation or missing_context bytes for other pages. ",
             "An omitted search at the aggregate scan limit has its own continuation; request it separately. ",
-            "With if_file_revision, changed identity/metadata refuses the page. ",
+            "With if_file_revision, any change but growth refuses the page. ",
             "Without it, a file that another process is appending to is read up to its length when the read started, and grown_to_bytes is present. After any other change the read starts over on the new version; if that keeps changing, the read is refused. ",
             "This is not an immutable snapshot. ",
-            "Regex, enclosing and structural selectors, host locators and Git revision reads retain the snapshot limit. ",
+            "Enclosing, json_pointer and structural selectors, host locators and Git revision reads retain the snapshot limit. ",
             file_help!(structure),
             ". ",
             "Section outline/item IDs also support explicit TOML tables (.toml ≤256 KiB, header to next header or EOF) and Markdown (.md, .markdown): headings have source-bound IDs, levels, parent IDs and exact byte ranges; ",
@@ -187,13 +177,11 @@ fn read_file_description() -> String {
             "No execution, decompression, format detection or implicit decoding. ",
             "range_recovery preserves encoding; ",
             "use it with read_file, not read_tool_output.\n\n",
-            "For normalized snapshot results, follow the results output schema rather than request position.",
+            "results[] follow the order of selectors. A symbol or enclosing request can have no row or several: selector_errors and selector_bindings name them.",
         ),
         RAW_BYTE_RANGES_OPENING = RAW_BYTE_RANGES_OPENING,
         READ_FILE_NOT_FOUND_HELP = READ_FILE_NOT_FOUND_HELP,
-        MODULE_BROWSE_HELP = MODULE_BROWSE_HELP,
         MAX_FILE_MIB = MAX_FILE_MIB,
-        DEFAULT_FILE_READ_TOKEN_CEILING = DEFAULT_FILE_READ_TOKEN_CEILING,
     )
 }
 
@@ -208,18 +196,16 @@ pub(crate) fn eager_read_file_description() -> String {
             file_help!(preview),
             "Select lines, a symbol, a search or the tail instead of whole files. ",
             "Sample unknown data with a structured or json_pointer selector (the sections of those names) before a command processes it. ",
-            "Match results[] by their echoed selector: they are not in request order. ",
+            "results[] follow the order of selectors; a symbol that was not found is in selector_errors and has no row. ",
             "A print without complete or status is a complete selection; file_complete tells a whole file from a part. ",
             file_help!(recovery),
             "For live pages, pass range_recovery.arguments to read_file when provided; ",
             "otherwise use the returned live continuation as a selector with the same path and file_revision as if_file_revision. ",
-            "Text snapshots end at {MAX_FILE_MIB} MiB; larger files take bytes, lines, tail and literal search. ",
+            "Text snapshots end at {MAX_FILE_MIB} MiB; larger files take bytes, lines, tail, search and structured rows. ",
             "A missing file can return read_mode:not_found instead of throwing. ",
-            "If requested_path differs from path, another file was read in its place: never edit or verify from it. ",
             "Languages for symbols, paging, UTF-16 and HTML: `resolve_tool(\"read_file\").section(\"details\")`; ",
             "original bytes: `section(\"raw_byte_ranges\")`; every argument: `section(\"arguments\")`.",
         ),
-        DEFAULT_FILE_READ_TOKEN_CEILING = DEFAULT_FILE_READ_TOKEN_CEILING,
         MAX_FILE_MIB = MAX_FILE_MIB,
     )
 }
@@ -238,7 +224,7 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
         defer_loading: None,
         parameters: JsonSchema::object(BTreeMap::from([
             ("path".to_string(), JsonSchema::string(Some(READ_FILE_PATH_DESCRIPTION.to_string()))),
-            ("intent".to_string(), JsonSchema { enum_values: Some(enum_values(ReadIntent::ALL)), ..JsonSchema::string(Some(MODULE_BROWSE_HELP.into())) }),
+            ("intent".to_string(), JsonSchema { enum_values: Some(enum_values(ReadIntent::ALL)), ..JsonSchema::string(Some(READ_FILE_INTENT_DESCRIPTION.into())) }),
             ("encoding".to_string(), JsonSchema { enum_values: Some(enum_values(ByteEncoding::ALL)), ..JsonSchema::string(Some(READ_FILE_ENCODING_DESCRIPTION.into())) }.allow_null()),
             ("revision".to_string(), JsonSchema::string(Some(READ_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_file_revision".to_string(), JsonSchema::string(Some(READ_FILE_IF_FILE_REVISION_DESCRIPTION.into())).allow_null()),

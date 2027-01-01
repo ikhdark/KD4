@@ -22,7 +22,7 @@ const READ_TOOL_OUTPUT_SELECTORS_DESCRIPTION: &str =
 const READ_TOOL_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION: &str =
     "Optional artifact owner thread UUID. Only this thread or its verified descendants are authorized. No worker wake or permission transfer. Retain this argument on every continuation; foreign evidence does not acquire current-source inspection credit.";
 const READ_TOOL_OUTPUT_AUDIT_ONLY_DESCRIPTION: &str =
-    "Audit this handle without content: identity/authenticity, thread ownership/access, logical retained bytes versus unique physical file allocation (shared backing counted once within the thread/store), and known eviction reasons with affected recovery references/selectors. Eviction receipts cover only this process's last 128 evictions; missing reasons and remaining required work are unknown. Physical observations are non-atomic and exclude filesystem metadata/block-level sharing; artifact physical totals are not additive. Use with artifact_id and optional authorized source_thread_id; cannot combine with selectors or delivery controls. No retention lease, acquisition receipt or cross-thread access is created.";
+    "Audit this handle without content: identity/authenticity, thread ownership/access, logical retained bytes versus unique physical file allocation (shared backing counted once within the thread/store), and known eviction reasons with affected recovery references/selectors. Eviction receipts cover only this process's last 128 evictions; missing reasons and remaining required work are unknown. Physical observations are non-atomic and exclude filesystem metadata/block-level sharing; artifact physical totals are not additive. Issued by recovery recipes with artifact_id and optional authorized source_thread_id; without effect beside selectors. No retention lease, acquisition receipt or cross-thread access is created.";
 const READ_TOOL_OUTPUT_CELL_RECOVERY_DESCRIPTION: &str =
     "Set by a truncated exec cell's recovery.arguments: the read gets room in its cell beyond the output budget, up to the exec ceiling.";
 const READ_TOOL_OUTPUT_IDENTITY_DESCRIPTION: &str =
@@ -84,7 +84,7 @@ const READ_TOOL_OUTPUT_DESCRIPTION: &str = concat!(
     "Keep source_thread_id on every continuation. ",
     "An ID alone grants no access. ",
     "Batch known searches or selections in one call to share authenticated snapshot validation. ",
-    "With neither selectors nor audit_only, read the bounded first line window. ",
+    "Without selectors a script reads all that max_bytes holds, with a continuation for the rest. ",
     search_hydration_help!(),
     "Check for a search continuation; ",
     recovery_help!(search),
@@ -97,8 +97,7 @@ const READ_TOOL_OUTPUT_DESCRIPTION: &str = concat!(
     "tail selects the last lines within a byte cap; ",
     "its exact canonical_range and partial-line metadata permit prefix recovery through child_selectors without automatic prefix reads. ",
     "Command logs do not support section or json_pointer. ",
-    "Command capture must finalize before reading; ",
-    "resume its live handle first. ",
+    "The log of a running command gives what was written so far, with capture_in_progress. ",
     recovery_help!(line),
     "for the remaining selection in this same artifact; ",
     "use that continuation rather than read_file, which requires a bounded whole-file text snapshot. ",
@@ -130,7 +129,7 @@ pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = concat!(
     "Select known records directly and batch them; recovery.arguments need not name every omitted range. ",
     "Each results[] row echoes its selector and holds text, data_base64 or, for search, value.hydrated_ranges; use rows with status \"ok\" and complete true. ",
     "A line keeps its terminator, often CRLF. ",
-    "Collect a live command before reading its log; command logs take no section or json_pointer selector. ",
+    "Command logs take no section or json_pointer selector. ",
     "For one pipe on an indexed capture append :stdout or :stderr to artifact_id; preserve that suffix on every continuation. ",
     "On the same artifact_id (and source_thread_id if supplied), pass results[].continuation as selectors for needed command-log pages, or continuation_stop.remaining_selectors for snapshots when continuation_stop.resumable is true. ",
     "Continue only while ranges advance; report what cannot be resumed. ",
@@ -149,27 +148,16 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
         READ_TOOL_OUTPUT_SELECTORS_DESCRIPTION.to_string(),
     );
 
-    // Null has the same effect as omission for the decoder's Option fields.
-    let content = JsonSchema::object(BTreeMap::from([("audit_only".into(), JsonSchema::switch_value(false))]), None, None);
-    let audit = JsonSchema::object(BTreeMap::from([
-        ("audit_only".into(), JsonSchema::switch_value(true)),
-        ("selectors".into(), JsonSchema::null(None)),
-        ("max_bytes".into(), JsonSchema::null(None)),
-        ("cell_recovery".into(), JsonSchema::switch_value(false)),
-    ]), Some(vec!["audit_only".into()]), None);
-
     ToolSpec::Function(ResponsesApiTool {
         name: READ_TOOL_OUTPUT_TOOL_NAME.to_string(),
         description: READ_TOOL_OUTPUT_DESCRIPTION.to_string(),
         strict: false,
         defer_loading: None,
-        parameters: JsonSchema {
-            one_of: Some(vec![content, audit]),
-            ..JsonSchema::object(
+        parameters: JsonSchema::object(
             BTreeMap::from([
                 ("artifact_id".to_string(), artifact_id),
                 ("source_thread_id".into(), JsonSchema::string(Some(READ_TOOL_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION.into())).allow_null()),
-                ("audit_only".to_string(), JsonSchema::switch(SwitchNeed::Question, Some(
+                ("audit_only".to_string(), JsonSchema::switch(SwitchNeed::HostSet, Some(
                     READ_TOOL_OUTPUT_AUDIT_ONLY_DESCRIPTION.into(),
                 ))),
                 ("selectors".to_string(), selectors.allow_null()),
@@ -181,8 +169,7 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
             ]),
             Some(vec!["artifact_id".to_string()]),
             Some(false.into()),
-            )
-        },
+        ),
         output_schema: Some({
             let mut schema = serde_json::json!({"anyOf": [
             read_tool_output_output_schema(selector_schema),

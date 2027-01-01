@@ -13,6 +13,8 @@ use super::spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use super::spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 
 const DEFAULT_LINE_COUNT: usize = 200;
+/// The end is cut to the size of the output, and a continuation repeats it to the script.
+const MAX_JAVASCRIPT_INTEGER: u64 = (1 << 53) - 1;
 
 fn read_tool_output_arguments_invalid(detail: impl std::fmt::Display) -> String {
     format!(
@@ -20,27 +22,10 @@ fn read_tool_output_arguments_invalid(detail: impl std::fmt::Display) -> String 
     )
 }
 
-const AUDIT_EXCLUDES_CONTENT: &str = concat!(
-    "audit_only:true reports on the handle and reads no content, so it cannot be combined with selectors, max_bytes or cell_recovery. ",
-    "Omit audit_only to read those selections, or omit them to audit the handle; no content was read",
-);
-
-/// The schema can only say that one of these fields must be null.
-fn audit_with_content(arguments: &str) -> bool {
-    serde_json::from_str::<Value>(arguments).is_ok_and(|arguments| {
-        arguments["audit_only"] == true
-            && (!arguments["selectors"].is_null()
-                || !arguments["max_bytes"].is_null()
-                || arguments["cell_recovery"] == true)
-    })
-}
 
 /// Shared by the handler and code-mode argument preflight: a mistake the
 /// advertised schema cannot explain in words.
 pub(crate) fn argument_hint(arguments: &str) -> Option<String> {
-    if audit_with_content(arguments) {
-        return Some(AUDIT_EXCLUDES_CONTENT.into());
-    }
     file_only_selector_hint(arguments)
 }
 
@@ -64,10 +49,11 @@ pub(crate) fn validate_read_tool_output_arguments(arguments: &str) -> Result<(),
 }
 
 pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, FunctionCallError> {
-    if audit_with_content(arguments) {
-        return Err(FunctionCallError::RespondToModel(AUDIT_EXCLUDES_CONTENT.into()));
-    }
-    parse_arguments(arguments).map_err(|err| match err {
+    parse_arguments::<ReadToolOutputArgs>(arguments).map(|mut args| {
+        // Who names content wants it, and the audit reads none.
+        args.audit_only &= args.selectors.is_none() && !args.cell_recovery;
+        args
+    }).map_err(|err| match err {
         FunctionCallError::Structured(mut failure) => {
             let detail = failure
                 .message
@@ -112,6 +98,7 @@ fn file_only_selector_kind(arguments: &str) -> Option<&'static str> {
 
 pub(super) fn resolved_selectors(
     args: &ReadToolOutputArgs,
+    code_mode: bool,
 ) -> Result<Vec<ToolOutputSelector>, FunctionCallError> {
     if let Some(selectors) = &args.selectors {
         if selectors.is_empty() {
@@ -126,9 +113,11 @@ pub(super) fn resolved_selectors(
         }
         return Ok(selectors.clone());
     }
-    Ok(vec![ToolOutputSelector::Lines {
-        start: 1,
-        end: DEFAULT_LINE_COUNT,
+    // A script gets all that fits, and a continuation for the rest.
+    Ok(vec![if code_mode {
+        ToolOutputSelector::Bytes { start: 0, end: MAX_JAVASCRIPT_INTEGER }
+    } else {
+        ToolOutputSelector::Lines { start: 1, end: DEFAULT_LINE_COUNT }
     }])
 }
 

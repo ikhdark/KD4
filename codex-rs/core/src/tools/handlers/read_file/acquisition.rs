@@ -48,7 +48,6 @@ pub(super) struct ReadOrigin {
     pub(super) canonical_uri: String,
     pub(super) git_source: Option<serde_json::Value>,
     pub(super) decoded_source: Option<DecodedSource>,
-    pub(super) module_resolution: Option<codex_command_analysis::command_search::RustModuleResolution>,
 }
 
 pub(super) struct AcquiredSource {
@@ -72,7 +71,6 @@ pub(super) async fn acquire_source(
     let mut inspection_proof_error = None;
     let mut git_source = None;
     let mut decoded_source = None;
-    let mut module_resolution = None;
     let snapshot = if let Some(revision) = &args.revision {
         let (snapshot, source) = historical::read_revision(invocation, args, revision).await?;
         git_source = Some(source);
@@ -84,7 +82,7 @@ pub(super) async fn acquire_source(
     } else if let Some(snapshot) = locators::read_host_locator(invocation, args).await? {
         snapshot
     } else {
-        match read_environment_file(invocation, args, &mut source_inspection, &mut inspection_proof_error, &mut decoded_source, &mut module_resolution).await? {
+        match read_environment_file(invocation, args, &mut source_inspection, &mut inspection_proof_error, &mut decoded_source).await? {
             EnvironmentFileRead::Snapshot(snapshot) => snapshot,
             EnvironmentFileRead::Ranges(output) => return Ok(Acquisition::Ranges(Box::new(output))),
         }
@@ -98,7 +96,6 @@ pub(super) async fn acquire_source(
             canonical_uri,
             git_source,
             decoded_source,
-            module_resolution,
         },
         source_inspection,
         inspection_proof_error,
