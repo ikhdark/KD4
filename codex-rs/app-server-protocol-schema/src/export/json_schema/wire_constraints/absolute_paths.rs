@@ -47,9 +47,9 @@ pub(super) fn constrain_path_contract(name: &str, object: &mut Map<String, Value
             }
             return;
         }
-        "PluginInstallParams" | "PluginReadParams" | "PluginShareSaveParams"
+        "PluginInstallParams" | "PluginReadParams"
         | "ProcessSpawnParams" => {
-            for field in ["marketplacePath", "pluginPath", "path", "cwd"] {
+            for field in ["marketplacePath", "path", "cwd"] {
                 wrap_property(object, field, json!({"pattern": ABSOLUTE}));
             }
             return;

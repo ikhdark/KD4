@@ -58,9 +58,6 @@ pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) 
         }
         "ThreadRollbackParams" => wrap_property(object, "expectedTurnId", json!({"minLength": 1})),
 
-        "ThreadResumeParams" => wrap_property(object, "history", json!({
-            "items": {"not": {"properties": {"type": {"const": "other"}}}}
-        })),
         "ThreadInjectItemsParams" => {
             let images = json!({"items": {
                 "if": {"properties": {"type": {"const": "input_image"}}},

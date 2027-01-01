@@ -50,35 +50,6 @@ pub(super) struct StartRemoteControlPairingResponse {
     pub(super) expires_at: String,
 }
 
-#[derive(Debug, Serialize)]
-pub(super) struct RemoteControlPairingStatusRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pairing_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) manual_pairing_code: Option<String>,
-}
-
-#[derive(Clone)]
-pub(super) enum RemoteControlPairingStatusCode {
-    PairingCode(String),
-    ManualPairingCode(String),
-}
-
-impl From<RemoteControlPairingStatusCode> for RemoteControlPairingStatusRequest {
-    fn from(code: RemoteControlPairingStatusCode) -> Self {
-        match code {
-            RemoteControlPairingStatusCode::PairingCode(pairing_code) => Self {
-                pairing_code: Some(pairing_code),
-                manual_pairing_code: None,
-            },
-            RemoteControlPairingStatusCode::ManualPairingCode(manual_pairing_code) => Self {
-                pairing_code: None,
-                manual_pairing_code: Some(manual_pairing_code),
-            },
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ClientId(pub String);

@@ -1,9 +1,7 @@
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use crate::error_code::REMOTE_CONTROL_TEMPORARY_ERROR_CODE;
-use crate::transport::RemoteControlEnableError;
 use crate::transport::RemoteControlHandle;
-use crate::transport::RemoteControlUnavailable;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::RemoteControlClientsListParams;
 use codex_app_server_protocol_types::RemoteControlClientsListResponse;
@@ -13,8 +11,6 @@ use codex_app_server_protocol_types::RemoteControlDisableResponse;
 use codex_app_server_protocol_types::RemoteControlEnableResponse;
 use codex_app_server_protocol_types::RemoteControlPairingStartParams;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
-use codex_app_server_protocol_types::RemoteControlPairingStatusParams;
-use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_app_server_protocol_types::RemoteControlStatusReadResponse;
 use std::io;
 
@@ -32,37 +28,25 @@ impl RemoteControlRequestProcessor {
 
     pub(crate) async fn enable(
         &self,
-        ephemeral: bool,
         app_server_client_name: Option<&str>,
     ) -> Result<RemoteControlEnableResponse, JSONRPCErrorError> {
-        let handle = self.handle()?;
-        let status = if ephemeral {
-            handle.enable_ephemeral().map_err(map_enable_error)?
-        } else {
-            handle
-                .enable(app_server_client_name)
-                .await
-                .map_err(map_update_error)?
-        };
-        Ok(RemoteControlEnableResponse(status))
+        self.handle()?
+            .enable(app_server_client_name)
+            .await
+            .map(RemoteControlEnableResponse)
+            .map_err(map_update_error)
     }
 
     pub(crate) async fn disable(
         &self,
-        ephemeral: bool,
         app_server_client_name: Option<&str>,
         request_id: &str,
     ) -> Result<RemoteControlDisableResponse, JSONRPCErrorError> {
-        let handle = self.handle()?;
-        let status = if ephemeral {
-            handle.disable_ephemeral().await
-        } else {
-            handle
-                .disable(app_server_client_name, request_id)
-                .await
-                .map_err(map_update_error)?
-        };
-        Ok(RemoteControlDisableResponse(status))
+        self.handle()?
+            .disable(app_server_client_name, request_id)
+            .await
+            .map(RemoteControlDisableResponse)
+            .map_err(map_update_error)
     }
 
     pub(crate) fn status_read(&self) -> Result<RemoteControlStatusReadResponse, JSONRPCErrorError> {
@@ -76,18 +60,6 @@ impl RemoteControlRequestProcessor {
     ) -> Result<RemoteControlPairingStartResponse, JSONRPCErrorError> {
         self.handle()?
             .start_pairing(params, app_server_client_name)
-            .await
-            .map_err(map_pairing_start_error)
-    }
-
-    pub(crate) async fn pairing_status(
-        &self,
-        params: RemoteControlPairingStatusParams,
-    ) -> Result<RemoteControlPairingStatusResponse, JSONRPCErrorError> {
-        validate_pairing_status_params(&params)?;
-        let handle = self.handle()?;
-        handle
-            .pairing_status(params)
             .await
             .map_err(map_pairing_start_error)
     }
@@ -124,17 +96,6 @@ impl RemoteControlRequestProcessor {
     }
 }
 
-fn map_enable_error(err: RemoteControlEnableError) -> JSONRPCErrorError {
-    match err {
-        RemoteControlEnableError::Unavailable(err) => map_unavailable(err),
-        RemoteControlEnableError::DisabledByRequirements(err) => invalid_request(err.to_string()),
-    }
-}
-
-fn map_unavailable(err: RemoteControlUnavailable) -> JSONRPCErrorError {
-    invalid_request(err.to_string())
-}
-
 fn map_update_error(err: io::Error) -> JSONRPCErrorError {
     if let Some(error) = temporary_remote_control_error(&err) {
         return error;
@@ -157,20 +118,6 @@ fn map_pairing_start_error(err: io::Error) -> JSONRPCErrorError {
         invalid_request(err.to_string())
     } else {
         internal_error(err.to_string())
-    }
-}
-
-fn validate_pairing_status_params(
-    params: &RemoteControlPairingStatusParams,
-) -> Result<(), JSONRPCErrorError> {
-    match (&params.pairing_code, &params.manual_pairing_code) {
-        (Some(_), None) | (None, Some(_)) => Ok(()),
-        (Some(_), Some(_)) => Err(invalid_request(
-            "remoteControl/pairing/status accepts either pairingCode or manualPairingCode, not both",
-        )),
-        (None, None) => Err(invalid_request(
-            "remoteControl/pairing/status requires pairingCode or manualPairingCode",
-        )),
     }
 }
 

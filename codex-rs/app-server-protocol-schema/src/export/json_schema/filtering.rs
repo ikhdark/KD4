@@ -13,7 +13,7 @@ use types::schema_support::CLIENT_METHOD_PARAM_TYPES;
 use types::schema_support::SERVER_NOTIFICATION_METADATA;
 
 const V1_CLIENT_REQUEST_METHODS: &[&str] =
-    &["getConversationSummary", "gitDiffToRemote", "getAuthStatus"];
+    &["gitDiffToRemote", "getAuthStatus"];
 
 pub(in crate::export) fn filter_experimental_schema_with_metadata(
     bundle: &mut Value,

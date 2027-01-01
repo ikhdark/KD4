@@ -9,15 +9,12 @@ use crate::outgoing_message::RequestContext;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_status::ThreadWatchManager;
 use crate::thread_status::resolve_thread_status;
-use chrono::SecondsFormat;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::AnalyticsJsonRpcError;
 use codex_analytics::InputError;
 use codex_analytics::TurnSteerRequestError;
 use codex_app_server_protocol_types::Account;
 use codex_app_server_protocol_types::AccountLoginCompletedNotification;
-use codex_app_server_protocol_types::AccountTokenUsageDailyBucket;
-use codex_app_server_protocol_types::AccountTokenUsageSummary;
 use codex_app_server_protocol_types::AccountUpdatedNotification;
 use codex_app_server_protocol_types::AdditionalContextEntry;
 use codex_app_server_protocol_types::AdditionalContextKind;
@@ -38,8 +35,6 @@ use codex_app_server_protocol_types::CodexErrorInfo;
 use codex_app_server_protocol_types::CollaborationModeListParams;
 use codex_app_server_protocol_types::CollaborationModeListResponse;
 use codex_app_server_protocol_types::ConfigWarningNotification;
-use codex_app_server_protocol_types::ConversationGitInfo;
-use codex_app_server_protocol_types::ConversationSummary;
 use codex_app_server_protocol_types::DynamicToolSpec;
 use codex_app_server_protocol_types::ExperimentalFeature as ApiExperimentalFeature;
 use codex_app_server_protocol_types::ExperimentalFeatureListParams;
@@ -48,11 +43,8 @@ use codex_app_server_protocol_types::ExperimentalFeatureStage as ApiExperimental
 use codex_app_server_protocol_types::GetAccountParams;
 use codex_app_server_protocol_types::GetAccountRateLimitsResponse;
 use codex_app_server_protocol_types::GetAccountResponse;
-use codex_app_server_protocol_types::GetAccountTokenUsageResponse;
 use codex_app_server_protocol_types::GetAuthStatusParams;
 use codex_app_server_protocol_types::GetAuthStatusResponse;
-use codex_app_server_protocol_types::GetConversationSummaryParams;
-use codex_app_server_protocol_types::GetConversationSummaryResponse;
 use codex_app_server_protocol_types::GitDiffToRemoteParams;
 use codex_app_server_protocol_types::GitDiffToRemoteResponse;
 use codex_app_server_protocol_types::GitInfo as ApiGitInfo;
@@ -101,20 +93,9 @@ use codex_app_server_protocol_types::PluginMarketplaceEntry;
 use codex_app_server_protocol_types::PluginReadParams;
 use codex_app_server_protocol_types::PluginReadResponse;
 use codex_app_server_protocol_types::PluginShareContext;
-use codex_app_server_protocol_types::PluginShareDeleteParams;
-use codex_app_server_protocol_types::PluginShareDeleteResponse;
 use codex_app_server_protocol_types::PluginShareDiscoverability;
-use codex_app_server_protocol_types::PluginShareListItem;
-use codex_app_server_protocol_types::PluginShareListParams;
-use codex_app_server_protocol_types::PluginShareListResponse;
 use codex_app_server_protocol_types::PluginSharePrincipal;
 use codex_app_server_protocol_types::PluginSharePrincipalType;
-use codex_app_server_protocol_types::PluginShareSaveParams;
-use codex_app_server_protocol_types::PluginShareSaveResponse;
-use codex_app_server_protocol_types::PluginShareTarget;
-use codex_app_server_protocol_types::PluginShareUpdateDiscoverability;
-use codex_app_server_protocol_types::PluginShareUpdateTargetsParams;
-use codex_app_server_protocol_types::PluginShareUpdateTargetsResponse;
 use codex_app_server_protocol_types::PluginSource;
 use codex_app_server_protocol_types::PluginSummary;
 use codex_app_server_protocol_types::PluginUninstallParams;
@@ -202,7 +183,6 @@ use codex_app_server_protocol_types::TurnSteerParams;
 use codex_app_server_protocol_types::TurnSteerResponse;
 use codex_app_server_protocol_types::UserInput as V2UserInput;
 use codex_backend_client::Client as BackendClient;
-use codex_backend_client::TokenUsageProfile;
 use codex_chatgpt::connectors;
 use codex_chatgpt::workspace_settings;
 use codex_config::CloudConfigBundleLoadError;
@@ -239,7 +219,6 @@ use codex_core_plugins::remote::RemotePluginCatalogError;
 use codex_core_plugins::remote::RemotePluginDetail as RemoteCatalogPluginDetail;
 use codex_core_plugins::remote::RemotePluginServiceConfig;
 use codex_core_plugins::remote::RemotePluginShareContext as RemoteCatalogPluginShareContext;
-use codex_core_plugins::remote::RemotePluginShareSummary as RemoteCatalogPluginShareSummary;
 use codex_core_plugins::remote::RemotePluginSummary as RemoteCatalogPluginSummary;
 use codex_exec_server::LOCAL_FS;
 use codex_git_utils::git_diff_to_remote_result;
@@ -277,7 +256,6 @@ use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::W3cTraceContext;
-use codex_protocol::protocol::strip_user_message_prefix;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 use codex_protocol::user_input::UserInput as CoreInputItem;
 use codex_rollout::is_persisted_rollout_item;
@@ -346,6 +324,7 @@ pub(crate) use apps_processor::AppsRequestProcessor;
 pub(crate) use catalog_processor::CatalogRequestProcessor;
 pub(crate) use codex_app_server_exec::CommandExecRequestProcessor;
 pub(crate) use config_processor::ConfigRequestProcessor;
+pub(crate) use config_processor::runtime_refreshable_features;
 pub(crate) use fs_processor::FsRequestProcessor;
 pub(crate) use git_processor::git_diff_to_remote_response;
 pub(crate) use initialize_processor::InitializeRequestProcessor;
@@ -377,10 +356,23 @@ async fn load_latest_config(
     config_manager: &ConfigManager,
     fallback_cwd: Option<PathBuf>,
 ) -> Result<Config, JSONRPCErrorError> {
-    config_manager
-        .load_latest_config(fallback_cwd)
+    retry_changed_config(async || config_manager.load_latest_config(fallback_cwd.clone()).await)
         .await
         .map_config_load_error()
+}
+
+/// A load that the configuration overtook has no effect yet, so it is made again.
+async fn retry_changed_config<T>(
+    load: impl AsyncFn() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const MAX_LOADS: usize = 3;
+    for _ in 1..MAX_LOADS {
+        match load().await {
+            Err(error) if config_was_overtaken(&error) => {}
+            result => return result,
+        }
+    }
+    load().await
 }
 
 async fn workspace_codex_plugins_enabled(
@@ -410,8 +402,9 @@ async fn load_catalog_config(
     };
     let (_, thread) = thread_access::load_thread(thread_manager, thread_id).await?;
     let active = thread.config().await;
-    let config = config_manager
-        .load_latest_config_for_thread(active.as_ref())
+    let config = retry_changed_config(async || {
+        config_manager.load_latest_config_for_thread(active.as_ref()).await
+    })
         .await
         .map_config_load_error()?;
     Ok((config, Some(active)))

@@ -345,22 +345,6 @@ impl RemoteControlHandle {
         }
     }
 
-    pub fn enable_ephemeral(
-        &self,
-    ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
-        self.auth_manager
-            .with_policy_identity(|identity| {
-                let _lifecycle_commit = self.current_enrollment.lifecycle.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.enable_with_preference_at_identity(identity, /*persistence_preference*/ None)
-            })
-            .map_err(|_| {
-                RemoteControlEnableError::DisabledByRequirements(
-                    RemoteControlDisabledByRequirements,
-                )
-            })?
-    }
-
     // The caller must retain with_policy_identity's auth guard through this commit.
     // Durable enable acquires auth before lifecycle, matching policy denial, and
     // must not re-enter AuthManager while holding the lifecycle commit guard.
@@ -491,10 +475,6 @@ impl RemoteControlHandle {
             observation.committed(&account_id);
         }
         Ok(disabled)
-    }
-
-    pub async fn disable_ephemeral(&self) -> RemoteControlStatusChangedNotification {
-        self.transition_disabled()
     }
 
     fn transition_disabled(&self) -> RemoteControlStatusChangedNotification {

@@ -3,6 +3,7 @@
 
 mod admission;
 mod dispatch;
+mod removed_requests;
 mod serialization;
 
 use crate::connection_rpc_gate::ConnectionRpcGate;
@@ -408,7 +409,6 @@ impl MessageProcessor {
                 Some(plugins_changed),
             );
         let config_processor = ConfigRequestProcessor::new(
-            outgoing.clone(),
             config_manager,
             thread_manager.clone(),
             analytics_events_client,
@@ -453,7 +453,8 @@ impl MessageProcessor {
     pub fn begin_drain(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
-        self.turn_processor.refuse_held_turn_starts();
+        // A message queued from now on is stored, and the next start runs it.
+        self.thread_queue_processor.shutdown_automatic_starts();
     }
 
     /// Freeze server-request issuance while standalone cleanup receives replies.

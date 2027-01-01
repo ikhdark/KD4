@@ -15,6 +15,8 @@ const THREAD_METADATA_UPDATE: RequestType = ("thread/metadata/update", "ThreadMe
 const TURN_START: RequestType = ("turn/start", "TurnStartParams");
 const TURN_STEER: RequestType = ("turn/steer", "TurnSteerParams");
 const MCP_RESOURCE_READ: RequestType = ("mcpServer/resource/read", "McpResourceReadParams");
+const REMOTE_CONTROL_ENABLE: RequestType = ("remoteControl/enable", "RemoteControlEnableParams");
+const REMOTE_CONTROL_DISABLE: RequestType = ("remoteControl/disable", "RemoteControlDisableParams");
 
 const PERMISSION_REQUESTS: &[RequestType] =
     &[THREAD_START, THREAD_RESUME, THREAD_FORK, THREAD_SETTINGS_UPDATE, TURN_START];
@@ -130,6 +132,18 @@ static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
         refusal: "KD4 cannot create a temporary thread; no persisted thread was created",
     },
     UnsupportedField {
+        name: "ephemeral",
+        requests: &[REMOTE_CONTROL_ENABLE, REMOTE_CONTROL_DISABLE],
+        harmless: HarmlessValues::NullOrFalse,
+        refusal: "KD4 keeps the remote control choice until it is changed",
+    },
+    UnsupportedField {
+        name: "history",
+        requests: &[THREAD_RESUME],
+        harmless: HarmlessValues::Null,
+        refusal: "KD4 resumes a thread from its stored history only; send threadId or path",
+    },
+    UnsupportedField {
         name: "toolOutput",
         requests: &[TURN_START, TURN_STEER],
         harmless: HarmlessValues::Null,
@@ -144,6 +158,15 @@ pub fn unsupported_fields(params_type: &str) -> impl Iterator<Item = &'static Un
     UNSUPPORTED_FIELDS
         .iter()
         .filter(move |field| field.requests.iter().any(|(_, name)| *name == params_type))
+}
+
+/// The unsupported field that made a decode error, if one did. The name holds no user data.
+pub fn refused_field(method: &str, error: &str) -> Option<&'static str> {
+    UNSUPPORTED_FIELDS
+        .iter()
+        .filter(|field| field.requests.iter().any(|(name, _)| *name == method))
+        .find(|field| !field.refusal.is_empty() && error.contains(field.refusal))
+        .map(|field| field.name)
 }
 
 /// Every exported params type that has an unsupported field, possibly repeated.

@@ -66,23 +66,14 @@ impl MessageProcessor {
                     ClientRequest::ConfigBatchWrite { params, .. } => {
                         self.config_processor.batch_write(params).await.map(Some)
                     }
-                    ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => {
-                        self.config_processor
-                            .experimental_feature_enablement_set(request_id.clone(), params)
-                            .await
-                    }
-                    ClientRequest::RemoteControlEnable { params, .. } => self
+                    ClientRequest::RemoteControlEnable { .. } => self
                         .remote_control_processor
-                        .enable(
-                            params.is_some_and(|params| params.ephemeral),
-                            app_server_client_name.as_deref(),
-                        )
+                        .enable(app_server_client_name.as_deref())
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::RemoteControlDisable { params, .. } => self
+                    ClientRequest::RemoteControlDisable { .. } => self
                         .remote_control_processor
                         .disable(
-                            params.is_some_and(|params| params.ephemeral),
                             app_server_client_name.as_deref(),
                             &request_id.request_id.to_string(),
                         )
@@ -95,11 +86,6 @@ impl MessageProcessor {
                     ClientRequest::RemoteControlPairingStart { params, .. } => self
                         .remote_control_processor
                         .pairing_start(params, app_server_client_name.as_deref())
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::RemoteControlPairingStatus { params, .. } => self
-                        .remote_control_processor
-                        .pairing_status(params)
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::RemoteControlClientsList { params, .. } => self
@@ -351,7 +337,7 @@ impl MessageProcessor {
                     }
                     ClientRequest::ThreadSearch { params, .. } => self
                         .thread_processor
-                        .thread_search(params)
+                        .thread_search(params, mobile_observation_id.as_deref())
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::ThreadLoadedList { params, .. } => self
@@ -384,11 +370,6 @@ impl MessageProcessor {
                         .thread_shell_command(&request_id, params)
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::GetConversationSummary { params, .. } => self
-                        .thread_processor
-                        .conversation_summary(params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::HooksList { params, .. } => self
                         .catalog_processor
                         .hooks_list(params, mobile_observation_id.as_deref())
@@ -411,42 +392,14 @@ impl MessageProcessor {
                     ClientRequest::PluginRead { params, .. } => {
                         self.plugin_processor.plugin_read(params).await
                     }
-                    ClientRequest::PluginShareSave { params, .. } => {
-                        self.plugin_processor.plugin_share_save(params).await
-                    }
-                    ClientRequest::PluginShareUpdateTargets { params, .. } => {
-                        self.plugin_processor
-                            .plugin_share_update_targets(params)
-                            .await
-                    }
-                    ClientRequest::PluginShareList { params, .. } => {
-                        self.plugin_processor.plugin_share_list(params).await
-                    }
-                    ClientRequest::PluginShareDelete { params, .. } => {
-                        self.plugin_processor.plugin_share_delete(params).await
-                    }
                     ClientRequest::AppsRead { params, .. } => {
                         self.apps_processor.apps_read(params).await
                     }
-                    ClientRequest::AppsInstalled { params, .. } => self
-                        .apps_processor
-                        .apps_installed(params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::PluginInstall { params, .. } => {
                         self.plugin_processor.plugin_install(params).await
                     }
                     ClientRequest::PluginUninstall { params, .. } => {
                         self.plugin_processor.plugin_uninstall(params).await
-                    }
-                    ClientRequest::ModelProviderCapabilitiesRead { .. } => {
-                        use codex_app_server_protocol_types::ModelProviderCapabilitiesReadResponse;
-                        use codex_model_provider::ModelProvider;
-
-                        Ok(Some(ModelProviderCapabilitiesReadResponse {
-                            image_generation: ModelProvider::SUPPORTS_IMAGE_GENERATION,
-                            web_search: ModelProvider::SUPPORTS_WEB_SEARCH,
-                        }.into()))
                     }
                     ClientRequest::ModelList { params, .. } => {
                         self.catalog_processor.model_list(params).await
@@ -554,17 +507,9 @@ impl MessageProcessor {
                             .consume_account_rate_limit_reset_credit(params)
                             .await
                     }
-                    ClientRequest::GetAccountTokenUsage { .. } => {
-                        self.account_processor.get_account_token_usage().await
-                    }
                     ClientRequest::GitDiffToRemote { params, .. } => {
                         git_diff_to_remote_response(params).await
                     }
-                    ClientRequest::FuzzyFileSearch { params, .. } => self
-                        .search_processor
-                        .fuzzy_file_search(connection_id, params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::FuzzyFileSearchSessionStart { params, .. } => self
                         .search_processor
                         .fuzzy_file_search_session_start_response(connection_id, params, &rpc_gate)

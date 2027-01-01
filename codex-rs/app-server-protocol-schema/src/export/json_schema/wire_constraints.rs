@@ -140,17 +140,6 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
                 {"required": ["closeStdin"], "properties": {"closeStdin": {"const": true}}}
             ]));
         }
-        "PluginShareTarget" => {
-            wrap_property(object, "principalType", json!({"enum": ["user", "group"]}));
-        }
-        "PluginShareSaveParams" => {
-            object.insert("if".into(), json!({
-                "required": ["remotePluginId"], "properties": {"remotePluginId": {"type": "string"}}
-            }));
-            object.insert("then".into(), json!({"properties": {
-                "discoverability": {"type": "null"}, "shareTargets": {"type": "null"}
-            }}));
-        }
         "CancelLoginAccountParams" => {
             // Uuid::parse_str accepts simple, hyphenated, braced and URN spellings.
             let uuid = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
@@ -179,17 +168,6 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
             }));
             let any_of: Vec<_> = reasons.into_iter().chain(counts).collect();
             object.insert("not".into(), json!({"anyOf": any_of}));
-            return;
-        }
-        "InstalledApp" => {
-            object.insert("if".into(), serde_json::json!({
-                "required": ["callable"],
-                "properties": {"callable": {"const": true}}
-            }));
-            object.insert("then".into(), serde_json::json!({
-                "required": ["enabled"],
-                "properties": {"enabled": {"const": true}}
-            }));
             return;
         }
         "ByteRange" => {

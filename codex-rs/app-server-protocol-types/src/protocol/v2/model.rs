@@ -18,19 +18,6 @@ pub use turn_notices::TurnModerationMetadataNotification;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ModelProviderCapabilitiesReadParams {}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ModelProviderCapabilitiesReadResponse {
-    pub image_generation: bool,
-    pub web_search: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
 pub struct ModelListParams {
     /// Opaque pagination cursor from this server and catalog. If the catalog
     /// or `includeHidden` changes, restart without a cursor.
