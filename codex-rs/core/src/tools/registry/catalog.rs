@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use super::preflight::CodeModeArgumentPreflight;
 use super::runtime::CoreToolRuntime;
-use super::runtime::TerminalFailureReuse;
 use super::runtime::ToolSemanticCapabilities;
 use super::ToolRegistry;
 
@@ -342,13 +341,6 @@ impl ToolRegistry {
         }
     }
 
-    pub(crate) fn terminal_failure_reuse(&self, name: &ToolName) -> TerminalFailureReuse {
-        self.tools
-            .get(name)
-            .map_or(TerminalFailureReuse::Never, |tool| {
-                tool.runtime().terminal_failure_reuse()
-            })
-    }
 
     pub(crate) fn prepares_during_workspace_baseline(&self, name: &ToolName) -> bool {
         self.tool(name)

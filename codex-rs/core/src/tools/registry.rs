@@ -64,7 +64,6 @@ pub(crate) use runtime::CoreToolRuntime;
 pub(crate) use runtime::NativeOperationRoute;
 pub(crate) use runtime::PostToolUsePayload;
 pub(crate) use runtime::PreToolUsePayload;
-pub(crate) use runtime::TerminalFailureReuse;
 pub(crate) use runtime::ToolCleanupPolicy;
 pub(crate) use runtime::ToolExecutionTiming;
 pub(crate) use runtime::ToolSemanticCapabilities;

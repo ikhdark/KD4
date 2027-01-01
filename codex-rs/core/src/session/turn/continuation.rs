@@ -10,7 +10,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::AuthoritativeWaitResolution;
 use crate::session::turn_execution::ContinuationDisposition;
-use crate::session::turn_execution::ConvergenceGuardKind;
 use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::SamplingConvergenceDecision;
 use crate::session::turn_execution::SamplingRequestBaselines;
@@ -154,19 +153,18 @@ fn authoritative_wait_terminal_surface(
                 canonical_message: result.surfaceable_message.clone(),
             })
         }
-        Some(AuthoritativeWaitResolution::Blocked(_)) | None => None,
+        None => None,
     }
 }
 
 fn take_convergence_observation(
     decision: Option<&mut SamplingConvergenceDecision>,
-) -> (bool, Option<String>, Option<ConvergenceGuardKind>) {
+) -> (bool, Option<String>) {
     decision
         .map(|decision| {
             (
                 std::mem::take(&mut decision.proven_loop_activated),
                 decision.directive.take(),
-                decision.guard.take(),
             )
         })
         .unwrap_or_default()
@@ -178,48 +176,24 @@ pub(super) async fn record_convergence_decision(
     turn_execution: &mut TurnExecutionControl,
     decision: Option<&mut SamplingConvergenceDecision>,
 ) -> std::io::Result<()> {
-    let (proven_loop_activated, directive, guard) = take_convergence_observation(decision);
+    let (proven_loop_activated, directive) = take_convergence_observation(decision);
     if proven_loop_activated {
         turn_context
             .turn_timing_state
             .record_proven_loop_activation();
     }
-    // Guards own their cadence (assessments and batching can re-arm,
-    // wait advice is one-shot); text deduplication would hide due notices.
+
     // A proven-loop notice is already limited to one per relevant-state
     // epoch by the repeated-cycle owner; an authoritative wait starts a new
     // epoch, so its re-proven notice is delivered rather than deduplicated.
     if let Some(text) = directive
-        && (guard.is_some() || proven_loop_activated || turn_execution.admit_directive(&text))
+        && (proven_loop_activated || turn_execution.admit_directive(&text))
     {
-        let kind = match guard {
-            Some(guard) => guard.steering_kind(),
-            None if proven_loop_activated => "loop_recovery",
-            None => "owner_notice",
-        };
+        let kind = if proven_loop_activated { "loop_recovery" } else { "owner_notice" };
         super::record_developer_steering(sess, turn_context, kind, text).await?;
-        if let Some(guard) = guard {
-            turn_execution.guard_notice_delivered(guard);
-        }
-        let counted = match guard {
-            // The turn does progress; its steering record counts this notice.
-            Some(ConvergenceGuardKind::StepReview) => return Ok(()),
-            Some(ConvergenceGuardKind::ProgressAssessment) => {
-                Some(codex_turn_timing::ConvergenceGuardNotice::ProgressAssessment)
-            }
-            Some(ConvergenceGuardKind::WaitAdvice) => {
-                Some(codex_turn_timing::ConvergenceGuardNotice::WaitAdvice)
-            }
-            None => None,
-        };
         turn_context
             .turn_timing_state
             .record_no_progress_directive();
-        if let Some(notice) = counted {
-            turn_context
-                .turn_timing_state
-                .record_convergence_guard_notice(notice);
-        }
     }
     Ok(())
 }

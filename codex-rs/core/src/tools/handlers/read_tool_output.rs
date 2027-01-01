@@ -108,10 +108,6 @@ impl CoreToolRuntime for ReadToolOutputHandler {
     fn cancellation_cleanup_policy(&self) -> crate::tools::registry::ToolCleanupPolicy {
         crate::tools::registry::ToolCleanupPolicy::InterruptibleRead
     }
-
-    fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {
-        crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
-    }
 }
 
 async fn handle_read_tool_output(

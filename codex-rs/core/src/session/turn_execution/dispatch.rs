@@ -2,7 +2,6 @@
 
 use std::sync::atomic::Ordering;
 
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
@@ -10,19 +9,14 @@ use serde_json::Value;
 
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
-use super::SamplingToolOutcome;
-use super::SamplingToolOutcomeKind;
-use super::StructuredActionClass;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::deterministic_action_identity;
 use super::action_identity::is_wait_tool;
 use super::action_identity::structured_action_identity_from_canonical;
 use super::action_identity::tool_name_matches;
-use super::tool_outcomes::response_evidence_identity;
 use crate::turn_timing::TurnTimingState;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use super::wait_owner::BlockedWaitGuard;
 
 impl SamplingRequestSignalState {
     pub(super) fn register_tool_action(
@@ -64,12 +58,11 @@ impl SamplingRequestSignalState {
 }
 
 impl SamplingRequestSignalCollector {
-    pub(crate) fn register_deterministic_tool_call_with_reuse(
+    pub(crate) fn register_deterministic_tool_call(
         &self,
         tool_name: &ToolName,
         payload: &ToolPayload,
         current_call_id: &str,
-        failure_reuse: crate::tools::registry::TerminalFailureReuse,
     ) -> SamplingToolCallRegistration {
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let direct_code_mode_exec = crate::tools::code_mode::is_exec_tool_name(tool_name);
@@ -78,46 +71,6 @@ impl SamplingRequestSignalCollector {
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
         let semantics = self.runtime_semantics(tool_name);
-
-        let (blocked_wait_guard, suppressed_failure) = self
-            .dispatch_ledger
-            .as_ref()
-            .map(|ledger| {
-                let ledger = ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let blocked_wait_guard = action_identity.as_ref().and_then(|action_identity| {
-                    ledger
-                        .blocked_wait_gate
-                        .as_ref()
-                        .filter(|gate| gate.action_identity == *action_identity)
-                        .map(|gate| gate.guard.clone())
-                });
-                let suppressed_failure = structured_action
-                    .as_ref()
-                    .filter(|_| failure_reuse != crate::tools::registry::TerminalFailureReuse::Never)
-                    .and_then(|action| {
-                        ledger
-                            .repeated_failure_gate
-                            .as_ref()
-                            .filter(|gate| gate.state_revision == self.request_state_revision)
-                            .filter(|gate| gate.action_identity == action.identity)
-                            .map(|gate| SuppressedFailureGuard {
-                                failure_fingerprint: gate.failure_fingerprint.clone(),
-                            })
-                            .or_else(|| {
-                                (failure_reuse == crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
-                                    && action.class == StructuredActionClass::InvalidArguments)
-                                    .then(|| ledger.argument_syntax_failures.get(&action.identity))
-                                    .flatten()
-                                    .map(|fingerprint| SuppressedFailureGuard {
-                                        failure_fingerprint: fingerprint.clone(),
-                                    })
-                            })
-                    });
-                (blocked_wait_guard, suppressed_failure)
-            })
-            .unwrap_or_default();
 
         let mut state = self
             .state
@@ -149,58 +102,8 @@ impl SamplingRequestSignalCollector {
 
         SamplingToolCallRegistration {
             ordinal,
-            blocked_wait_guard,
-            suppressed_failure,
 
         }
-    }
-
-    pub(crate) fn clear_blocked_wait_guard(&self, owner: &str, state_revision: &str) {
-        let Some(ledger) = self.dispatch_ledger.as_ref() else {
-            return;
-        };
-        let mut ledger = ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ledger.blocked_wait_gate.as_ref().is_some_and(|gate| {
-            gate.guard.owner == owner && gate.guard.state_revision == state_revision
-        }) {
-            ledger.blocked_wait_gate = None;
-        }
-    }
-
-    pub(crate) fn record_suppressed_result(&self, ordinal: u64, response: &ResponseInputItem) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.outcomes.push(SamplingToolOutcome::plain(
-            ordinal,
-            SamplingToolOutcomeKind::Blocked,
-        ));
-        if let Some(evidence_identity) = response_evidence_identity(response) {
-            state.evidence_items.insert(ordinal, evidence_identity);
-        }
-        state.suppressed_blocked_wait = true;
-    }
-
-    pub(crate) fn record_suppressed_failure(&self, ordinal: u64, failure_fingerprint: &str) {
-        let mut outcome =
-            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure);
-        outcome.failure_fingerprint = Some(failure_fingerprint.to_string());
-        outcome.failure_is_terminal = true;
-        outcome.failure_diagnosis_reused = true;
-        outcome.failure_recovery = self.dispatch_ledger.as_ref().and_then(|ledger| {
-            ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .repeated_failure_gate.as_ref()
-                .filter(|gate| gate.failure_fingerprint == failure_fingerprint)
-                .and_then(|gate| gate.failure_recovery.clone())
-        });
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.outcomes.push(outcome);
     }
 
     pub(crate) fn record_accepted_deterministic_continuation_receipts(
@@ -234,29 +137,8 @@ impl SamplingRequestSignalCollector {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct BlockedWaitGate {
-    pub(super) action_identity: String,
-    pub(super) guard: BlockedWaitGuard,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SuppressedFailureGuard {
-    pub(crate) failure_fingerprint: String,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct RepeatedFailureGate {
-    pub(super) state_revision: String,
-    pub(super) action_identity: String,
-    pub(super) failure_fingerprint: String,
-    pub(super) failure_recovery: Option<Value>,
-}
-
 pub(super) struct DeterministicDispatchLedger {
-    pub(super) blocked_wait_gate: Option<BlockedWaitGate>,
-    pub(super) repeated_failure_gate: Option<RepeatedFailureGate>,
-    pub(super) argument_syntax_failures: BTreeMap<String, String>,
+
     /// Settled failure call ID -> failure identity. A proven unchanged repeat
     /// takes its predecessor's identity, so a chain of repeats stays one cycle.
     pub(super) failure_identities: BTreeMap<String, String>,
@@ -271,9 +153,7 @@ pub(super) struct DeterministicDispatchLedger {
 impl DeterministicDispatchLedger {
     pub(super) fn new(timing: Arc<TurnTimingState>) -> Self {
         Self {
-            blocked_wait_gate: None,
-            repeated_failure_gate: None,
-            argument_syntax_failures: BTreeMap::new(),
+
             failure_identities: BTreeMap::new(),
             content_failure_identities: BTreeMap::new(),
 
@@ -284,7 +164,5 @@ impl DeterministicDispatchLedger {
 
 pub(crate) struct SamplingToolCallRegistration {
     pub(crate) ordinal: u64,
-    pub(crate) blocked_wait_guard: Option<BlockedWaitGuard>,
-    pub(crate) suppressed_failure: Option<SuppressedFailureGuard>,
 
 }

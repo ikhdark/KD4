@@ -305,12 +305,6 @@ impl ToolRouter {
         self.registry.semantic_capabilities(name)
     }
 
-    pub(crate) fn terminal_failure_reuse(
-        &self,
-        name: &ToolName,
-    ) -> crate::tools::registry::TerminalFailureReuse {
-        self.registry.terminal_failure_reuse(name)
-    }
 
     pub(crate) fn permits_shared_workspace_observation(&self, call: &ToolCall) -> bool {
         self.registry

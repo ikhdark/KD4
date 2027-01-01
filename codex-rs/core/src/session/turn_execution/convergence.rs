@@ -1,25 +1,18 @@
-//! Classifying what a settled request contributed and giving repeated-cycle decisions precedence over advice.
+//! Classifying what a settled request contributed.
 
 use codex_protocol::protocol::TurnTimingProgressKind;
 
 use super::AuthoritativeWaitResolution;
 use super::ContinuationDisposition;
-use super::SamplingRequestAnalysis;
 use super::SamplingRequestBaselines;
 use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
 use super::SamplingToolOutcomeKind;
-use super::StructuredActionClass;
 use super::TurnExecutionControl;
 use super::value_evidence_identity;
-pub(crate) use progress_guard::ConvergenceGuardKind;
-pub(super) use progress_guard::NO_PROGRESS_ASSESSMENT_THRESHOLD;
 pub(super) use source_coverage::DeliveredSourceCoverage;
-use progress_guard::ContinuationProgressObservation;
-use progress_guard::NO_PROGRESS_ASSESSMENT_REARM;
 use source_coverage::SourceDelivery;
 
-mod progress_guard;
 mod repeated_cycle;
 mod source_coverage;
 
@@ -29,8 +22,6 @@ pub(crate) struct SamplingConvergenceDecision {
     pub(crate) directive: Option<String>,
     pub(crate) proven_loop_activated: bool,
     pub(crate) authoritative_wait: Option<AuthoritativeWaitResolution>,
-    /// Set when the directive comes from the cross-continuation progress guard.
-    pub(crate) guard: Option<ConvergenceGuardKind>,
 }
 
 impl TurnExecutionControl {
@@ -42,14 +33,12 @@ impl TurnExecutionControl {
         baselines: &SamplingRequestBaselines,
         signals: &SamplingRequestSignalCollector,
         settled: &SamplingRequestSettledState,
-        rework_only: bool,
     ) -> (Vec<TurnTimingProgressKind>, bool) {
         let state = signals
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut process_progress = state.observed_successful_process_monitor();
-        let wait_calls_only = state.is_wait_only();
         let mut progress = Vec::new();
         if baselines.has_patch_effect(settled) {
             progress.push(TurnTimingProgressKind::WorkspaceMutation);
@@ -59,9 +48,7 @@ impl TurnExecutionControl {
         let wrappers = state.wrapper_ordinals();
         let nested_views = state.nested_source_views();
         for outcome in &state.outcomes {
-
-            if outcome.failure_diagnosis_reused
-                || wrappers.contains(&outcome.ordinal)
+            if wrappers.contains(&outcome.ordinal)
                 || outcome.kind == SamplingToolOutcomeKind::Skipped
             {
                 continue;
@@ -71,7 +58,7 @@ impl TurnExecutionControl {
                 continue;
             }
             // An empty successful projection has status but no source. Do not
-            // fingerprint the script itself as progress or reset the assessment.
+            // fingerprint the script itself as progress.
             if tool_free_exec
                 && outcome.kind == SamplingToolOutcomeKind::Success
                 && let Some(items) = outcome.source_evidence.as_ref()
@@ -185,67 +172,6 @@ impl TurnExecutionControl {
             self.evidence_fingerprint.take();
         }
 
-        // Cross-continuation accounting reuses the classification above plus
-        // existing revisions; it neither hashes content nor builds a task graph.
-        let source_actions = state
-            .structured_actions
-            .values()
-            .filter(|action| {
-                matches!(
-                    action.class,
-                    StructuredActionClass::BroadSource | StructuredActionClass::PreciseSource
-                )
-            })
-            .count();
-        let new_failure = state.outcomes.iter().any(|outcome| {
-            outcome.is_failure_evidence()
-                && !outcome.failure_diagnosis_reused
-                && !outcome.failure_repeats_unchanged_attempt
-        });
-        let unwrapped = || {
-            state
-                .outcomes
-                .iter()
-                .filter(|outcome| !wrappers.contains(&outcome.ordinal))
-        };
-        // Keep wait telemetry, but don't exempt settled observations or
-        // failures from the continuation budget.
-        let wait_only = wait_calls_only && unwrapped().all(|outcome| {
-            outcome.settled_process_wait.is_empty()
-                && !outcome.is_failure_evidence()
-                && (!state.dependency_wait_ordinals.contains(&outcome.ordinal)
-                    || (!outcome.owner_wait_terminal && matches!(
-                        outcome.kind, SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded
-                    )))
-        });
-        let quiet_process_wait = wait_only
-            && !process_progress
-            && unwrapped().count() == calls
-            && unwrapped().all(|outcome| {
-                state.process_monitor_ordinals.contains(&outcome.ordinal)
-                    && outcome.kind == SamplingToolOutcomeKind::Yielded
-            });
-        // As for the repeated-cycle owner, unknown semantics can neither prove
-        // a repeat nor erase earlier observations, and a dependency wait is
-        // not a no-progress attempt while its owner has not advanced. A wait
-        // on an owner already terminal (new deliveries are progress above)
-        // and a background process launch are known, classified results.
-        let unclassified = nested_views.values().any(Option::is_none) || unwrapped().any(|outcome| {
-            matches!(
-                outcome.kind,
-                SamplingToolOutcomeKind::Success
-                    | SamplingToolOutcomeKind::Yielded
-                    | SamplingToolOutcomeKind::Unknown
-            ) && outcome.background_process_id.is_none()
-                && if state.dependency_wait_ordinals.contains(&outcome.ordinal) {
-                    !outcome.owner_wait_terminal
-                } else {
-                    outcome.source_evidence.is_none()
-                        && outcome.plan.is_none()
-                        && !state.is_check(outcome.ordinal)
-                        && !state.process_monitor_ordinals.contains(&outcome.ordinal)
-                }
-        });
         drop(state);
         if tool_free_exec {
             self.tool_free_exec_streak = self.tool_free_exec_streak.saturating_add(1);
@@ -267,53 +193,7 @@ impl TurnExecutionControl {
             || self.input_revision != baselines.input_revision
             || settled.tool_exposure_revision != baselines.tool_exposure_revision;
         let progressed = independent_progress || !progress.is_empty();
-        // Keep actual mutation telemetry and repeat-cycle authority intact.
-        // Only the soft assessment discounts an uncorroborated repeat.
-        let repeat_without_evidence = rework_only
-            && !independent_progress
-            && !new_failure
-            && progress.as_slice() == [TurnTimingProgressKind::WorkspaceMutation]
-            && settled.command_mutation_intent_revision == baselines.command_mutation_intent_revision;
-        self.record_continuation_progress(ContinuationProgressObservation {
-            progressed: progressed && !repeat_without_evidence,
-            calls,
-            source_actions,
-            wait_only,
-            quiet_process_wait,
-            unclassified,
-        });
         (progress, progressed)
-    }
-
-    /// Repeated-cycle and owner decisions keep precedence. Otherwise a due
-    /// progress-guard notice asks the next generation for a decision; it never
-    /// suppresses the continuation, restricts tools or ends the turn.
-    pub(crate) fn evaluate_convergence_with_analysis(
-        &mut self,
-        baselines: &SamplingRequestBaselines,
-        analysis: &SamplingRequestAnalysis<'_>,
-        settled: &SamplingRequestSettledState,
-    ) -> SamplingConvergenceDecision {
-        let mut decision = self.evaluate_repeated_cycle_with_analysis(baselines, analysis, settled);
-        if decision.directive.is_some() {
-            if decision.proven_loop_activated {
-                // The repeated-cycle notice is this epoch's assessment.
-                self.reset_assessment(NO_PROGRESS_ASSESSMENT_REARM);
-            }
-            return decision;
-        }
-        // A check that still runs and authoritative waits are not churn.
-        if self.has_running_checks()
-            || decision.continuation != ContinuationDisposition::ModelRequired
-            || decision.authoritative_wait.is_some()
-        {
-            return decision;
-        }
-        if let Some((kind, text)) = self.take_guard_directive() {
-            decision.directive = Some(text);
-            decision.guard = Some(kind);
-        }
-        decision
     }
 
     pub(super) fn reset_convergence(&mut self) {

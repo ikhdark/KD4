@@ -296,10 +296,6 @@ impl CoreToolRuntime for PlanHandler {
         result.get("current_plan").map(|_| crate::tools::parallel::REUSE_COMMITTED_RESULT)
     }
 
-    fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {
-        crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
-    }
-
     fn waits_for_runtime_cancellation(&self) -> bool {
         true
     }

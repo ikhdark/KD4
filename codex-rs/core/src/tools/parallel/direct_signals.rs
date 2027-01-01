@@ -19,10 +19,6 @@ impl ToolCallRuntime {
         call: &ToolCall,
         semantic_tool_name: &ToolName,
     ) -> Option<SamplingToolCallRegistration> {
-        let failure_reuse = self.step_context.tool_router().map_or(
-            crate::tools::registry::TerminalFailureReuse::Never,
-            |router| router.terminal_failure_reuse(&call.tool_name),
-        );
         self.sampling_request_signals.as_ref().map(|collector| {
             if let Some(router) = self.step_context.tool_router() {
                 collector.register_runtime_semantics(
@@ -30,11 +26,10 @@ impl ToolCallRuntime {
                     router.semantic_capabilities(&call.tool_name),
                 );
             }
-            collector.register_deterministic_tool_call_with_reuse(
+            collector.register_deterministic_tool_call(
                 semantic_tool_name,
                 &call.payload,
                 &call.call_id,
-                failure_reuse,
             )
         })
     }

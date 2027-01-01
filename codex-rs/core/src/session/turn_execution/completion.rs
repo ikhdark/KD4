@@ -115,13 +115,6 @@ impl SamplingRequestSignalCollector {
         Some(observation.clone())
     }
 
-    pub(super) fn suppressed_blocked_wait(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .suppressed_blocked_wait
-    }
-
     pub(crate) fn reconciled_only_plan_status(&self, revision: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let [first, rest @ ..] = state.outcomes.as_slice() else {

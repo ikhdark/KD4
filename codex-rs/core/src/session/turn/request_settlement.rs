@@ -51,23 +51,10 @@ pub(super) async fn settle_request_evidence(
     turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
     let fresh_failure = turn_execution.settle(request_signals, background_completions);
     turn_context.interventions.generation_completed();
-    let rework_only = if fresh_failure || request_baselines.has_patch_effect(settled_state) {
-        turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure)
-    } else {
-        false
-    };
-    let (progress_kinds, progressed) = turn_execution.observe_progress(
-        request_baselines,
-        request_signals,
-        settled_state,
-        rework_only,
-    );
-    if let Some((guard, changed)) = turn_execution.take_guard_notice_outcome() {
-        turn_context
-            .turn_timing_state
-            .record_steering_outcome(guard.steering_kind(), changed);
+    if fresh_failure || request_baselines.has_patch_effect(settled_state) {
+        turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure);
     }
-    (progress_kinds, progressed)
+    turn_execution.observe_progress(request_baselines, request_signals, settled_state)
 }
 
 pub(super) struct SampledOutput {
