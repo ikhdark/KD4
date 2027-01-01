@@ -30,6 +30,7 @@ use super::arguments::WaitArgs;
 use super::authority::nothing_open;
 use super::open_wait::OpenWait;
 use super::open_wait::wait_until_deadline;
+use super::progress::WaitProgress;
 use super::receipt_batch::ReceiptBatch;
 use super::receivers::observe_wait_enrichment;
 use super::result::MAILBOX_WAKE_MESSAGE;
@@ -207,6 +208,7 @@ async fn follow(
     let mut stall = StallCheck::new();
     let returned = returned.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut judged = 0;
+    let progress = WaitProgress::new(open.turn);
     loop {
         tokio::select! {
             biased;
@@ -237,6 +239,8 @@ async fn follow(
             return Ok(Ended(CompletionReason::Completed, None, Cause::Other));
         }
         let threads = awaited.watch.pending_threads();
+        progress.waits_for(awaited.watch.pending_children().into_iter().map(|child| child.task_name)
+            .chain(awaited.queued_paths.iter().cloned()));
         let Awaited { watch, queued, queued_paths, not_started } = &mut *awaited;
         // What the queued ones wait for can have been stopped. Then nothing here ever ends.
         let holders = || holding_threads(session, &spawns, queued_paths);

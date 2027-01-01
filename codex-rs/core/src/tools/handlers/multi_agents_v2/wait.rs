@@ -11,6 +11,7 @@ use tokio::time::Instant;
 mod arguments;
 mod authority;
 mod open_wait;
+pub(crate) mod progress;
 mod receipt_batch;
 mod receivers;
 mod result;

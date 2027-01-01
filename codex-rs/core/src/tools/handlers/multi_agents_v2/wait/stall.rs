@@ -10,6 +10,7 @@ use codex_protocol::protocol::AgentStatus;
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::agent::control::Occupation;
 use crate::session::session::Session;
 
 use super::super::spawn::unstarted::UnstartedSpawns;
@@ -18,6 +19,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// The store learns within moments that a turn has ended. An attempt that is open for longer was
 /// never started: the message for it did not reach the worker.
 const UNSTARTED_AFTER: Duration = Duration::from_secs(10);
+/// A turn is built within moments, or not at all.
+const UNTAKEN_AFTER: Duration = Duration::from_secs(10);
 
 const NOBODY_WORKS: &str = "None of the pending agents is working.";
 const SOME_HALTED: &str = "Wait ended because a worker cannot go on by itself. The others work on.";
@@ -26,6 +29,10 @@ const PARKED: &str = "These wait until you answer them with send_message:";
 const STOPPED: [&str; 2] = [
     "Stopped, with their work kept:",
     "followup_task continues one, agent_control/abandon ends its assignment.",
+];
+const UNTAKEN: [&str; 2] = [
+    "Your message is there, but the turn for it could not be started:",
+    "Another followup_task makes KD4 try again, agent_control/abandon ends the assignment.",
 ];
 const UNSTARTED: [&str; 2] = [
     "Open but not started, because the message that starts them never reached them:",
@@ -40,6 +47,8 @@ enum Halt {
     Stopped,
     /// Its turn has ended, and nothing will start its open attempt.
     Unstarted,
+    /// The message is there, but no turn came of it.
+    Untaken,
 }
 
 impl Halt {
@@ -48,6 +57,7 @@ impl Halt {
         match self {
             Self::Parked | Self::Stopped => CHECK_INTERVAL,
             Self::Unstarted => UNSTARTED_AFTER,
+            Self::Untaken => UNTAKEN_AFTER,
         }
     }
 }
@@ -151,9 +161,14 @@ impl StallCheck {
 async fn halt_of(session: &Session, thread: ThreadId, binding: &AgentTaskBinding) -> Option<Halt> {
     let control = &session.services.agent_control;
     let status = control.get_status(thread).await;
-    // A message that it has received can wait for a slot. Its last status says nothing of that.
-    if status == AgentStatus::Running || control.has_turn_or_start(thread).await {
+    if status == AgentStatus::Running {
         return None;
+    }
+    // Its last status does not say what it has received since.
+    match control.occupation(thread).await {
+        Some(Occupation::Works) => return None,
+        Some(Occupation::HasUntakenMessage) => return Some(Halt::Untaken),
+        None => {}
     }
     // Without a live or retained runtime only a follow-up can continue it.
     if matches!(status, AgentStatus::Interrupted | AgentStatus::NotFound) {
@@ -177,7 +192,7 @@ pub(super) async fn any_worker_works(session: &Session) -> bool {
         .collect::<Vec<_>>();
     let parked = coordinator.parked_among(&threads);
     for thread in threads.into_iter().filter(|thread| !parked.contains(thread)) {
-        if control.has_turn_or_start(thread).await {
+        if control.occupation(thread).await == Some(Occupation::Works) {
             return true;
         }
     }
@@ -190,7 +205,7 @@ fn describe(session: &Session, halted: &[(AgentTaskBinding, Halt)]) -> String {
         .map(|(binding, _)| binding.agent_path.clone())
         .collect::<Vec<_>>();
     let mut text = String::new();
-    for (halt, [state, advice]) in [(Halt::Stopped, STOPPED), (Halt::Unstarted, UNSTARTED)] {
+    for (halt, [state, advice]) in [(Halt::Stopped, STOPPED), (Halt::Unstarted, UNSTARTED), (Halt::Untaken, UNTAKEN)] {
         let names = names(halt);
         if !names.is_empty() {
             let names = crate::session::turn_execution::bounded_path_list(&names);

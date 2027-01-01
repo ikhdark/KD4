@@ -12,6 +12,7 @@ use crate::output_item_completion::last_visible_text;
 use crate::responses_retry::provider_wait;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::handlers::multi_agents_v2::wait::progress::worker_wait;
 use crate::unified_exec::process_inventory::command_preview;
 
 use super::client_notice;
@@ -44,7 +45,9 @@ pub(crate) fn watch(sess: &Arc<Session>, turn_context: &Arc<TurnContext>) -> Opt
                 continue;
             }
             wait *= 2;
-            let status = provider_wait(&turn_context).unwrap_or_else(|| commands.status(quiet));
+            let status = provider_wait(&turn_context)
+                .or_else(|| worker_wait(&turn_context, minutes))
+                .unwrap_or_else(|| commands.status(quiet));
             client_notice::show(&sess, &turn_context, status).await;
         }
     });

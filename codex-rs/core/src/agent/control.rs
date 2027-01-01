@@ -123,6 +123,14 @@ pub(crate) struct AgentControl {
     pub(crate) inherited_root_turn: Option<(String, String)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Occupation {
+    /// Its turn runs, or starts as soon as a slot is free.
+    Works,
+    /// A message that starts a turn is there. That turn starts in a moment, or it could not be built.
+    HasUntakenMessage,
+}
+
 impl AgentControl {
     /// Construct a new `AgentControl` that can spawn/message agents via the given manager state.
     pub(crate) fn new(manager: Weak<ThreadManagerState>, child_capacity: usize) -> Self {
@@ -286,13 +294,19 @@ impl AgentControl {
             .unwrap_or(AgentStatus::NotFound)
     }
 
-    /// Whether a turn of this loaded agent runs, or something it has received will start one.
-    pub(crate) async fn has_turn_or_start(&self, agent_id: ThreadId) -> bool {
-        let Ok(state) = self.upgrade() else { return false };
-        let Ok(thread) = state.get_thread(agent_id).await else { return false };
+    /// What this loaded agent does or is about to do. `None` when it has nothing to do.
+    pub(crate) async fn occupation(&self, agent_id: ThreadId) -> Option<Occupation> {
+        let thread = self.upgrade().ok()?.get_thread(agent_id).await.ok()?;
         let session = &thread.codex.session;
-        let runs = session.active_turn.lock().await.is_some();
-        runs || session.input_queue.has_pending_turn_start_work().await
+        if session.active_turn.lock().await.is_some() {
+            return Some(Occupation::Works);
+        }
+        if !session.input_queue.has_pending_turn_start_work().await {
+            return None;
+        }
+        // Only the wait for a slot tries again by itself.
+        let waits_for_slot = session.pending_work_retry.load(std::sync::atomic::Ordering::Acquire);
+        Some(if waits_for_slot { Occupation::Works } else { Occupation::HasUntakenMessage })
     }
 
     async fn cold_agent_task(

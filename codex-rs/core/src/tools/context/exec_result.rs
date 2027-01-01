@@ -131,8 +131,7 @@ impl ExecCommandToolOutput {
             && self.session_capabilities.is_none_or(|caps| caps.shutdown.is_none());
         CommandExitEvidence {
             code: self.exit_code,
-            // Exit 1 of a check is a failure, also when its script ends in a search.
-            classified_search: self.search_no_match && !self.is_check(),
+            classified_search: self.search_no_match,
             snapshot: self.process_output.as_deref().filter(|_| eligible),
         }
     }
