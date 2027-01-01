@@ -106,7 +106,7 @@ fn convert_configured_marketplace_plugin_to_plugin_summary(
 /// Entries that a marketplace declares but that cannot be offered, as the load
 /// errors that clients already show. The rest of the marketplace is listed.
 fn unusable_plugin_load_errors(
-    entries: Vec<(AbsolutePathBuf, UnusableMarketplacePlugin)>,
+    entries: Vec<(crate::request_processors::AbsolutePathBuf, UnusableMarketplacePlugin)>,
 ) -> impl Iterator<Item = MarketplaceLoadErrorInfo> {
     entries.into_iter().map(|(marketplace_path, entry)| MarketplaceLoadErrorInfo {
         marketplace_path,
