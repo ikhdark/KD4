@@ -60,6 +60,10 @@ pub type TransportWriter<Role, W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpc
 /// HTTP is also acceptable over stdio.
 pub const DEFAULT_MAX_LINE_LENGTH: usize = 16 * 1024 * 1024;
 
+/// Largest read or write buffer kept between messages. A larger one is released
+/// once its message is done, not held until the transport closes.
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
+
 /// Maximum prefix retained while draining an oversized line. A small prefix is
 /// enough to recover the conventional early `id` and `method` fields without
 /// undermining the line-length bound.
@@ -77,6 +81,8 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     /// also lives across cancelled `receive` calls so a correlatable request
     /// can still receive an Invalid Request response after the line is drained.
     oversized_line_prefix: Vec<u8>,
+    /// Finds the `id` of an oversized response, which can follow its `result`.
+    oversized_response: OversizedResponseScanner,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
     send_order: SendOrder,
     pending_error_response: Option<PendingErrorResponse>,
@@ -94,10 +100,18 @@ enum LineRead {
     /// A whole `\n`-terminated line is in `line_buf`.
     Line,
     /// The line exceeded `max_line_length`; it has been dropped.
-    Oversized(Option<RequestId>),
+    Oversized(Option<OversizedMessage>),
     /// The peer closed the stream.
     Eof,
     Io(std::io::Error),
+}
+
+/// What a dropped oversized line was, if that could be recovered.
+enum OversizedMessage {
+    /// The peer waits for a reply.
+    Request(RequestId),
+    /// A local caller waits for this response.
+    Response(RequestId),
 }
 
 impl<Role: ServiceRole, R, W> AsyncRwTransport<Role, R, W>
@@ -117,6 +131,7 @@ where
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             discarding: false,
             oversized_line_prefix: Vec::new(),
+            oversized_response: OversizedResponseScanner::default(),
             write,
             send_order: SendOrder::default(),
             pending_error_response: None,
@@ -183,6 +198,7 @@ where
 
                 if self.discarding {
                     // Still dropping the tail of a line already rejected.
+                    self.oversized_response.feed(&available[..take]);
                     (
                         take,
                         newline.map(|_| Step::EndDiscard).unwrap_or(Step::More),
@@ -200,7 +216,11 @@ where
                     let remaining = prefix_length - self.oversized_line_prefix.len();
                     self.oversized_line_prefix
                         .extend_from_slice(&available[..take.min(remaining)]);
+                    self.oversized_response = OversizedResponseScanner::default();
+                    self.oversized_response.feed(&self.line_buf);
+                    self.oversized_response.feed(&available[..take]);
                     self.line_buf.clear();
+                    self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
                     (
                         take,
                         if newline.is_some() {
@@ -241,10 +261,14 @@ where
         }
     }
 
-    fn finish_oversized_line(&mut self) -> Option<RequestId> {
+    fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
         let request_id = request_id_from_oversized_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
-        request_id
+        let response = std::mem::take(&mut self.oversized_response);
+        match request_id {
+            Some(id) => Some(OversizedMessage::Request(id)),
+            None => response.finish().map(OversizedMessage::Response),
+        }
     }
 }
 
@@ -345,6 +369,154 @@ impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
     }
 }
 
+/// Follows an oversized line in constant memory to find the top-level `id` of
+/// a response. Values other than the `id` are skipped, not validated.
+#[derive(Default)]
+struct OversizedResponseScanner {
+    phase: ScannerPhase,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    bom_matched: usize,
+    /// The current top-level key, quoted, up to one byte past the limit.
+    key: Vec<u8>,
+    id: Vec<u8>,
+    in_id: bool,
+    seen_id: bool,
+    seen_response_field: bool,
+    /// Not a response, or not well formed.
+    rejected: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ScannerPhase {
+    #[default]
+    BeforeRoot,
+    ExpectKey,
+    Key,
+    ExpectColon,
+    Value,
+    Closed,
+}
+
+impl OversizedResponseScanner {
+    /// Longer than any spelling of a key that matters, escapes included.
+    const MAX_KEY_BYTES: usize = 64;
+    const MAX_ID_BYTES: usize = 256;
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.rejected {
+                return;
+            }
+            self.step(byte);
+        }
+    }
+
+    fn finish(self) -> Option<RequestId> {
+        if self.rejected || self.phase != ScannerPhase::Closed || !self.seen_response_field {
+            return None;
+        }
+        serde_json::from_slice(&self.id).ok()
+    }
+
+    fn step(&mut self, byte: u8) {
+        if self.in_string {
+            if self.in_id {
+                self.push_id(byte);
+            } else if self.phase == ScannerPhase::Key && self.key.len() <= Self::MAX_KEY_BYTES {
+                self.key.push(byte);
+            }
+            if self.escape {
+                self.escape = false;
+            } else if byte == b'\\' {
+                self.escape = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+                if self.phase == ScannerPhase::Key {
+                    self.finish_key();
+                }
+            }
+            return;
+        }
+        if byte.is_ascii_whitespace() {
+            if self.in_id {
+                self.push_id(byte);
+            }
+            return;
+        }
+        match self.phase {
+            ScannerPhase::BeforeRoot => match byte {
+                b'{' if matches!(self.bom_matched, 0 | 3) => {
+                    self.depth = 1;
+                    self.phase = ScannerPhase::ExpectKey;
+                }
+                _ if UTF8_BOM.get(self.bom_matched) == Some(&byte) => self.bom_matched += 1,
+                _ => self.rejected = true,
+            },
+            ScannerPhase::ExpectKey => match byte {
+                b'"' => {
+                    self.in_string = true;
+                    self.key.clear();
+                    self.key.push(byte);
+                    self.phase = ScannerPhase::Key;
+                }
+                _ => self.rejected = true,
+            },
+            ScannerPhase::ExpectColon if byte == b':' => self.phase = ScannerPhase::Value,
+            ScannerPhase::ExpectColon | ScannerPhase::Key | ScannerPhase::Closed => {
+                self.rejected = true;
+            }
+            ScannerPhase::Value => {
+                match byte {
+                    b',' | b'}' if self.depth == 1 => {
+                        self.in_id = false;
+                        self.phase = if byte == b',' {
+                            ScannerPhase::ExpectKey
+                        } else {
+                            ScannerPhase::Closed
+                        };
+                        return;
+                    }
+                    b']' if self.depth == 1 => self.rejected = true,
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth -= 1,
+                    _ => {}
+                }
+                if self.in_id {
+                    self.push_id(byte);
+                }
+            }
+        }
+    }
+
+    fn finish_key(&mut self) {
+        self.phase = ScannerPhase::ExpectColon;
+        if self.key.len() > Self::MAX_KEY_BYTES {
+            return;
+        }
+        let seen_before = match serde_json::from_slice::<String>(&self.key).as_deref() {
+            Ok("id") => {
+                self.in_id = true;
+                std::mem::replace(&mut self.seen_id, true)
+            }
+            Ok("result" | "error") => std::mem::replace(&mut self.seen_response_field, true),
+            Ok("method") | Err(_) => true,
+            Ok(_) => false,
+        };
+        self.rejected |= seen_before;
+    }
+
+    fn push_id(&mut self, byte: u8) {
+        if self.id.len() < Self::MAX_ID_BYTES {
+            self.id.push(byte);
+        } else {
+            self.rejected = true;
+        }
+    }
+}
+
 /// What to do once the `fill_buf` borrow has been released.
 enum Step {
     Line,
@@ -426,7 +598,14 @@ where
                         queue_legacy_error(write, error)?;
                         return write.flush().await.map_err(Into::into);
                     }
-                    write.send(item).await.map_err(Into::into)
+                    write.feed(item).await?;
+                    // Read before the flush, which advances the buffer.
+                    let oversized = write.write_buffer().capacity() > MAX_RETAINED_BUFFER_CAPACITY;
+                    write.flush().await?;
+                    if oversized {
+                        *write.write_buffer_mut() = BytesMut::new();
+                    }
+                    Ok(())
                 } => result,
             }
         }
@@ -470,12 +649,17 @@ where
             // incoming requests under concurrent response load.
             match self.read_line().await {
                 LineRead::Line => {}
-                LineRead::Oversized(id) => {
-                    if id.is_some() {
-                        self.pending_error_response = Some(PendingErrorResponse::Queue(id));
-                    }
+                LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
+                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
                     continue;
                 }
+                LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
+                    return Some(RxJsonRpcMessage::<Role>::error(
+                        ErrorData::oversized_message(self.max_line_length),
+                        Some(id),
+                    ));
+                }
+                LineRead::Oversized(None) => continue,
                 // EOF. Any bytes still in `line_buf` are an incomplete trailing
                 // message with no delimiter, so there is nothing to deliver.
                 LineRead::Eof => return None,
@@ -484,9 +668,10 @@ where
                     return None;
                 }
             }
-            // A returned `read_until` means a full line is buffered. Parse it
-            // (borrowing `line_buf`), then clear the buffer — retaining its
-            // capacity for the next read — before handling the parse result.
+            // A returned `read_line` means a full line is buffered. Parse it
+            // (borrowing `line_buf`), then clear the buffer, keeping up to
+            // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
+            // the parse result.
             let parsed = {
                 let line = without_carriage_return(
                     self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
@@ -498,6 +683,7 @@ where
                 try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
             };
             self.line_buf.clear();
+            self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
             match parsed {
                 Ok(Some(msg)) => return Some(msg),
                 Ok(None) => continue,
@@ -655,10 +841,17 @@ fn try_parse_with_compatibility<T: serde::de::DeserializeOwned>(
     if let Ok(line_str) = std::str::from_utf8(line)
         && let Ok(json_value) = serde_json::from_str::<serde_json::Value>(line_str)
         && let Some(method) = json_value.get("method").and_then(serde_json::Value::as_str)
-        && should_ignore_notification(&json_value, method)
     {
-        tracing::trace!(context, frame_bytes, "ignoring non-MCP notification");
-        return Ok(None);
+        if should_ignore_notification(&json_value, method) {
+            tracing::trace!(context, frame_bytes, "ignoring non-MCP notification");
+            return Ok(None);
+        }
+        // An error here would make the transport reply, which MCP forbids for
+        // notifications.
+        if json_value.get("id").is_none() && is_standard_notification(method) {
+            tracing::debug!(context, frame_bytes, "ignoring malformed notification");
+            return Ok(None);
+        }
     }
 
     // Neither the frame nor the serde error text (which may quote input) is
@@ -741,6 +934,10 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     let line = buf.split_to(newline_index + 1);
                     let line = &line[..line.len() - 1];
                     let line = without_carriage_return(line);
+                    // A blank line carries no message.
+                    if line.is_empty() {
+                        continue;
+                    }
 
                     if let Some(item) = try_parse_with_compatibility(line, "decode")? {
                         return Ok(Some(item));

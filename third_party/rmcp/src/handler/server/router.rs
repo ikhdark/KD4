@@ -1,16 +1,22 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
 use super::{
-    ServerHandler, shape_result_for_protocol_version, validate_request_meta,
+    ServerHandler, common::reject_cursor, shape_result_for_protocol_version, validate_request_meta,
     validate_tool_task_response,
 };
 use crate::{
     RoleServer, Service,
     model::{
-        ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
+        ClientNotification, ClientRequest, ErrorCode, ListPromptsResult, ListToolsResult, ProtocolVersion,
         ServerCapabilities, ServerResult,
     },
     service::NotificationContext,
@@ -25,6 +31,8 @@ pub struct Router<S> {
     pub prompt_router: prompt::PromptRouter<S>,
     pub service: Arc<S>,
     peer_slot: Arc<std::sync::OnceLock<crate::service::Peer<RoleServer>>>,
+    /// Whether the wrapped handler has ever returned a `next_cursor`.
+    has_paginated: AtomicBool,
 }
 
 impl<S> Router<S>
@@ -40,7 +48,25 @@ where
             prompt_router: prompt::PromptRouter::new(),
             service: Arc::new(service),
             peer_slot,
+            has_paginated: AtomicBool::new(false),
         }
+    }
+
+    /// Accepts a client's cursor only if the wrapped handler could have issued
+    /// it. A handler that ignores cursors would otherwise answer a second page
+    /// that silently lacks the routed items.
+    fn check_wrapped_cursor(
+        &self,
+        cursor_check: Result<(), crate::ErrorData>,
+        paginated: bool,
+    ) -> Result<(), crate::ErrorData> {
+        if paginated {
+            self.has_paginated.store(true, Ordering::Relaxed);
+        }
+        if self.has_paginated.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        cursor_check
     }
 
     pub fn with_tool<R, A>(mut self, route: R) -> Self
@@ -180,24 +206,50 @@ where
                         .await
                 }
             }
-            ClientRequest::ListToolsRequest(_) => {
+            ClientRequest::ListToolsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                let tools = self.tool_router.list_all();
+                if !self.tool_router.transparent_when_not_found {
+                    reject_cursor(request.params.as_ref())?;
+                    return shape_result_for_protocol_version(
+                        Ok(ServerResult::ListToolsResult(ListToolsResult {
+                            tools: self.tool_router.list_all(),
+                            ..Default::default()
+                        })),
+                        protocol_version.as_ref(),
+                    );
+                }
+                let cursor_check = reject_cursor(request.params.as_ref());
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
+                    .service
+                    .handle_request(ClientRequest::ListToolsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListToolsResult(result)) => {
+                        self.check_wrapped_cursor(cursor_check, result.next_cursor.is_some())?;
+                        result
+                    }
+                    Err(error) if error.code == ErrorCode::METHOD_NOT_FOUND => {
+                        cursor_check?;
+                        ListToolsResult::default()
+                    }
+                    other => return other,
+                };
+                result.tools.retain(|item| !self.tool_router.map.contains_key(item.name.as_ref()));
+                if first_page {
+                    result.tools.splice(0..0, self.tool_router.list_all());
+                }
                 shape_result_for_protocol_version(
-                    Ok(ServerResult::ListToolsResult(ListToolsResult {
-                        tools,
-                        ..Default::default()
-                    })),
+                    Ok(ServerResult::ListToolsResult(result)),
                     protocol_version.as_ref(),
                 )
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
                     validate_request_meta(self, &context, false)?;
-                    let prompt_context = crate::handler::server::prompt::PromptContext::new(
+                    let prompt_context = crate::handler::server::prompt::PromptContext::from_request(
                         self.service.as_ref(),
-                        request.params.name,
-                        request.params.arguments,
+                        request.params,
                         context,
                     );
                     let result = self
@@ -212,14 +264,31 @@ where
                         .await
                 }
             }
-            ClientRequest::ListPromptsRequest(_) => {
+            ClientRequest::ListPromptsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                let prompts = self.prompt_router.list_all();
+                let cursor_check = reject_cursor(request.params.as_ref());
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
+                    .service
+                    .handle_request(ClientRequest::ListPromptsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListPromptsResult(result)) => {
+                        self.check_wrapped_cursor(cursor_check, result.next_cursor.is_some())?;
+                        result
+                    }
+                    Err(error) if error.code == ErrorCode::METHOD_NOT_FOUND => {
+                        cursor_check?;
+                        ListPromptsResult::default()
+                    }
+                    other => return other,
+                };
+                result.prompts.retain(|item| !self.prompt_router.has_route(item.name.as_ref()));
+                if first_page {
+                    result.prompts.splice(0..0, self.prompt_router.list_all());
+                }
                 shape_result_for_protocol_version(
-                    Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                        prompts,
-                        ..Default::default()
-                    })),
+                    Ok(ServerResult::ListPromptsResult(result)),
                     protocol_version.as_ref(),
                 )
             }

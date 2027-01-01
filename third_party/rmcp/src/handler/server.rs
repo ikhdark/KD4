@@ -101,6 +101,7 @@ pub(crate) fn shape_result_for_protocol_version(
             // (SEP-2106).
             if is_2026_07_28_or_later {
                 result.ensure_complete_empty_result();
+                result.fill_missing_result_type();
                 result.fill_missing_cache_hints();
             } else {
                 result.strip_result_type_for_legacy_peer();
@@ -226,10 +227,15 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 .complete(request.params, context)
                 .await
                 .map(ServerResult::CompleteResult),
-            ClientRequest::SetLevelRequest(request) => self
-                .set_level(request.params, context)
-                .await
-                .map(ServerResult::empty),
+            ClientRequest::SetLevelRequest(request) => {
+                if !legacy_request {
+                    Err(McpError::method_not_found::<SetLevelRequestMethod>())
+                } else {
+                    self.set_level(request.params, context)
+                        .await
+                        .map(ServerResult::empty)
+                }
+            }
             ClientRequest::GetPromptRequest(request) => self
                 .get_prompt(request.params, context)
                 .await
@@ -310,11 +316,16 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 let client_declared_tasks = context
                     .client_capabilities()
                     .is_some_and(|caps| caps.supports_tasks());
-                let response = self.call_tool(request.params, context).await?;
-                validate_tool_task_response(&response, client_declared_tasks, || {
-                    ServerHandler::get_info(self).capabilities.supports_tasks()
-                })?;
-                Ok(ServerResult::from(response))
+                // Chained rather than `?`, so handler errors still reach the
+                // protocol-version shaping below.
+                self.call_tool(request.params, context)
+                    .await
+                    .and_then(|response| {
+                        validate_tool_task_response(&response, client_declared_tasks, || {
+                            ServerHandler::get_info(self).capabilities.supports_tasks()
+                        })?;
+                        Ok(ServerResult::from(response))
+                    })
             }
             ClientRequest::ListToolsRequest(request) => self
                 .list_tools(request.params, context)
@@ -344,9 +355,12 @@ impl<H: ServerHandler> Service<RoleServer> for H {
             }
             ClientRequest::ListSkillsRequest(request) => {
                 validate_skills_capability::<ListSkillsRequestMethod, _>(self, false)?;
-                let result = self.list_skills(request.params, context).await?;
-                validate_skills(&result.skills).map_err(invalid_handler_result)?;
-                Ok(ServerResult::ListSkillsResult(result))
+                self.list_skills(request.params, context)
+                    .await
+                    .and_then(|result| {
+                        validate_skills(&result.skills).map_err(invalid_handler_result)?;
+                        Ok(ServerResult::ListSkillsResult(result))
+                    })
             }
             ClientRequest::GetSkillRequest(request) => {
                 validate_skills_capability::<GetSkillRequestMethod, _>(self, false)?;
@@ -357,15 +371,18 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     ));
                 }
                 let uri = request.params.uri.clone();
-                let result = self.get_skill(request.params, context).await?;
-                if result.skill.uri != uri {
-                    return Err(invalid_handler_result(format_args!(
-                        "skill uri {} does not match the request {uri}",
-                        result.skill.uri
-                    )));
-                }
-                result.skill.validate().map_err(invalid_handler_result)?;
-                Ok(ServerResult::GetSkillResult(result))
+                self.get_skill(request.params, context)
+                    .await
+                    .and_then(|result| {
+                        if result.skill.uri != uri {
+                            return Err(invalid_handler_result(format_args!(
+                                "skill uri {} does not match the request {uri}",
+                                result.skill.uri
+                            )));
+                        }
+                        result.skill.validate().map_err(invalid_handler_result)?;
+                        Ok(ServerResult::GetSkillResult(result))
+                    })
             }
             ClientRequest::ReadResourceDirectoryRequest(request) => {
                 validate_skills_capability::<ReadResourceDirectoryRequestMethod, _>(self, true)?;
@@ -420,6 +437,13 @@ macro_rules! server_handler_methods {
             std::future::ready(Ok(()))
         }
         // handle requests
+        /// Handle the `initialize` request.
+        ///
+        /// Nothing sent through `context.peer` reaches the client before the
+        /// response returned here. A notification is queued, and `Ok` then
+        /// means queued; it is dropped if this returns an error. A request
+        /// fails at once. Send requests after initialization, for example from
+        /// [`Self::on_initialized`].
         fn initialize(
             &self,
             request: InitializeRequestParams,
@@ -535,7 +559,8 @@ macro_rules! server_handler_methods {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<ListPromptsResult, McpError>> + MaybeSendFuture + '_ {
             std::future::ready(if self.get_info().capabilities.prompts.is_some() {
-                Ok(ListPromptsResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListPromptsResult::default())
             } else {
                 Err(McpError::method_not_found::<ListPromptsRequestMethod>())
             })
@@ -670,7 +695,8 @@ macro_rules! server_handler_methods {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
             std::future::ready(if self.get_info().capabilities.tools.is_some() {
-                Ok(ListToolsResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListToolsResult::default())
             } else {
                 Err(McpError::method_not_found::<ListToolsRequestMethod>())
             })

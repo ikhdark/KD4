@@ -86,6 +86,18 @@ fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> 
     })
 }
 
+/// Whether `result` is a spec `EmptyResult`. One may carry `_meta` or
+/// `resultType`, and then decodes as another variant.
+fn is_empty_result(result: &ServerResult) -> bool {
+    match result {
+        ServerResult::EmptyResult(_) | ServerResult::TaskAckResult(_) => true,
+        ServerResult::CustomResult(custom) => custom.0.as_object().is_some_and(|fields| {
+            fields.len() == 1 && fields.get("_meta").is_some_and(serde_json::Value::is_object)
+        }),
+        _ => false,
+    }
+}
+
 /// It represents the error that may occur when serving the client.
 ///
 /// if you want to handle the error, you can use `serve_client_with_ct` or `serve_client` with `Result<RunningService<RoleClient, S>, ClientError>`
@@ -140,6 +152,11 @@ pub enum ClientInitializeError {
         discover: Box<ClientInitializeError>,
         fallback: Box<ClientInitializeError>,
     },
+
+    #[error(
+        "incoming response exceeded the maximum line length ({max_line_length} bytes); raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ClientInitializeError {
@@ -267,16 +284,20 @@ where
                     continue;
                 }
                 return Err(match &error.id {
-                    Some(id) if expected_id.matches_response_id(id) => {
-                        ClientInitializeError::JsonRpcError(error.error)
+                    Some(id) if !expected_id.matches_response_id(id) => {
+                        ClientInitializeError::UncorrelatedErrorResponse {
+                            expected: expected_id.clone(),
+                            received: id.clone(),
+                        }
                     }
                     // Spec: error id is optional; a server that cannot read
                     // the request id omits it. The error is still a response
                     // to our request, so it remains available to the caller.
-                    None => ClientInitializeError::JsonRpcError(error.error),
-                    Some(id) => ClientInitializeError::UncorrelatedErrorResponse {
-                        expected: expected_id.clone(),
-                        received: id.clone(),
+                    _ => match error.error.oversized_message_limit() {
+                        Some(max_line_length) => {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        }
+                        None => ClientInitializeError::JsonRpcError(error.error),
                     },
                 });
             }
@@ -285,7 +306,8 @@ where
                 let ServerNotification::LoggingMessageNotification(logging) =
                     &mut notification.notification
                 else {
-                    tracing::warn!(?notification, "Received unexpected message");
+                    tracing::warn!("Received unexpected notification");
+                    tracing::trace!(?notification, "unexpected message payload");
                     continue;
                 };
 
@@ -330,7 +352,10 @@ where
                 }
             }
             // Server SHOULD NOT send any other messages before handshake. We ignore them anyway
-            _ => tracing::warn!(?message, "Received unexpected message"),
+            _ => {
+                tracing::warn!("Received unexpected message");
+                tracing::trace!(?message, "unexpected message payload");
+            }
         }
     }
 }
@@ -392,6 +417,18 @@ impl ServiceRole for RoleClient {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ClientNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ClientNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
     fn peer_cancels_subscriptions(peer: &Peer<Self>) -> bool {
         // Discovery keeps modern lifecycle semantics even with an older application version.
         !super::uses_legacy_lifecycle(
@@ -406,58 +443,41 @@ impl ServiceRole for RoleClient {
         matches!(request, ClientRequest::SubscriptionsListenRequest(_))
     }
 
-    // SEP-2260: reject restricted server requests that arrived unassociated
-    // with any in-flight outbound request. Without stream separation
-    // (`Unknown`) the coarse in-flight check under-approximates the SHOULD.
-    fn enforce_peer_request_association(
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    // 2026-07-28 removed every server-to-client request (SEP-2575, SEP-2322).
+    fn enforce_peer_request(
         peer_request: &Self::PeerReq,
         peer_info: Option<&Self::PeerInfo>,
-        association: PeerRequestAssociation,
     ) -> Result<(), ErrorData> {
         // Keep invalid compatibility sampling controls out of dispatch,
         // including when the untagged request decoded as CustomRequest.
         peer_request.validate_sampling_numbers()?;
         use crate::model::{
-            ConstString, CreateMessageRequestMethod, ElicitationCreateRequestMethod,
-            ListRootsRequestMethod,
+            ConstString, CreateMessageRequestMethod, ElicitationCreateRequestMethod, ErrorCode,
+            ListRootsRequestMethod, PingRequestMethod,
         };
-        let restricted = match peer_request {
-            ServerRequest::CreateMessageRequest(_)
-            | ServerRequest::ListRootsRequest(_)
-            | ServerRequest::ElicitRequest(_) => true,
-            // The association rule follows the wire method even when a
-            // compatibility handler receives an untyped request.
-            ServerRequest::CustomRequest(request) => matches!(
-                request.method.as_str(),
-                CreateMessageRequestMethod::VALUE
-                    | ListRootsRequestMethod::VALUE
-                    | ElicitationCreateRequestMethod::VALUE
-            ),
-            _ => false,
+        let removed = match peer_request {
+            ServerRequest::PingRequest(_) => PingRequestMethod::VALUE,
+            ServerRequest::CreateMessageRequest(_) => CreateMessageRequestMethod::VALUE,
+            ServerRequest::ListRootsRequest(_) => ListRootsRequestMethod::VALUE,
+            ServerRequest::ElicitRequest(_) => ElicitationCreateRequestMethod::VALUE,
+            // The rule follows the wire method: a malformed built-in request
+            // decodes as a custom one.
+            ServerRequest::CustomRequest(request) => match request.method.as_str() {
+                method @ (PingRequestMethod::VALUE
+                | CreateMessageRequestMethod::VALUE
+                | ListRootsRequestMethod::VALUE
+                | ElicitationCreateRequestMethod::VALUE) => method,
+                _ => return Ok(()),
+            },
         };
-        if !restricted {
+        if peer_info.is_none_or(|info| info.protocol_version < ProtocolVersion::V_2026_07_28) {
             return Ok(());
         }
-        let strict =
-            peer_info.is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28);
-        if !strict {
-            return Ok(());
-        }
-        let associated = match association {
-            PeerRequestAssociation::Associated => true,
-            PeerRequestAssociation::Unassociated => false,
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request,
-            } => has_pending_outbound_request,
-        };
-        if associated {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_params(
-                "SEP-2260: server-to-client requests must be associated with an in-flight client request",
-                None,
-            ))
-        }
+        Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, removed.to_owned(), None))
     }
 
     async fn invalidate_response_cache(peer: &Peer<Self>, notification: &Self::PeerNot) {
@@ -759,6 +779,10 @@ impl Subscription {
                 self.finish(SubscriptionEnd::Lagged { capacity });
                 return Ok(None);
             }
+            Err(ServiceError::Cancelled { .. }) => {
+                self.finish(SubscriptionEnd::Cancelled);
+                return Ok(None);
+            }
             Err(error) => {
                 self.finish(SubscriptionEnd::Abrupt);
                 return Err(error);
@@ -1015,6 +1039,7 @@ where
         peer,
         peer_rx,
         VecDeque::new(),
+        false,
         ct,
     ))
 }
@@ -1098,10 +1123,17 @@ where
     let ServerResult::InitializeResult(initialize_result) = response else {
         return Err(ClientInitializeError::ExpectedInitResult(Some(response)));
     };
+    let requested_version = &client_info_for_meta.protocol_version;
     let supported = service.supported_protocol_versions();
-    if !supported.contains(&initialize_result.protocol_version) {
+    if initialize_result.protocol_version != *requested_version
+        && !supported.contains(&initialize_result.protocol_version)
+    {
+        let mut client_supported = supported.into_owned();
+        if !client_supported.contains(requested_version) {
+            client_supported.push(requested_version.clone());
+        }
         return Err(ClientInitializeError::NoCompatibleProtocolVersion {
-            client_supported: supported.into_owned(),
+            client_supported,
             server_supported: vec![initialize_result.protocol_version],
         });
     }
@@ -1291,7 +1323,8 @@ fn is_stale_fallback_eligible(error: &ServiceError) -> bool {
         | ServiceError::Cancelled { .. }
         | ServiceError::SubscriptionLagged { .. }
         | ServiceError::InputRequiredRoundsExceeded { .. }
-        | ServiceError::ListPaginationExceeded { .. } => false,
+        | ServiceError::ListPaginationExceeded { .. }
+        | ServiceError::ResponseTooLarge { .. } => false,
     }
 }
 
@@ -1403,7 +1436,7 @@ macro_rules! method {
                 }))
                 .await?;
             match result {
-                ServerResult::EmptyResult(_) => Ok(()),
+                result if is_empty_result(&result) => Ok(()),
                 _ => Err(ServiceError::UnexpectedResponse),
             }
         }
@@ -1682,7 +1715,7 @@ impl Peer<RoleClient> {
             )))
             .await?;
         match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
+            result if is_empty_result(&result) => Ok(()),
             _ => Err(ServiceError::UnexpectedResponse),
         }
     }
@@ -1696,7 +1729,7 @@ impl Peer<RoleClient> {
             )))
             .await?;
         match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
+            result if is_empty_result(&result) => Ok(()),
             _ => Err(ServiceError::UnexpectedResponse),
         }
     }

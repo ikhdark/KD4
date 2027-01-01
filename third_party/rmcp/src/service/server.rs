@@ -58,6 +58,56 @@ impl ServiceRole for RoleServer {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ServerNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ServerNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    // A malformed `tools/call` decodes as a custom request, which the handler
+    // would answer with "method not found".
+    fn enforce_peer_request(
+        peer_request: &Self::PeerReq,
+        _peer_info: Option<&Self::PeerInfo>,
+    ) -> Result<(), ErrorData> {
+        use serde::Deserialize as _;
+
+        use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
+
+        let ClientRequest::CustomRequest(request) = peer_request else {
+            return Ok(());
+        };
+        if request.method != CallToolRequestMethod::VALUE {
+            return Ok(());
+        }
+        let detail = match &request.params {
+            None => Some("missing params object for tools/call".to_owned()),
+            Some(params) => ["arguments", "inputResponses", "requestState"]
+                .into_iter()
+                .find(|field| params.get(field).is_some_and(serde_json::Value::is_null))
+                .map(|field| format!("null value not allowed for field `{field}`"))
+                .or_else(|| {
+                    CallToolRequestParams::deserialize(params)
+                        .err()
+                        .map(|error| error.to_string())
+                }),
+        };
+        Err(ErrorData::invalid_params(
+            "invalid parameters for tools/call",
+            detail.map(|detail| serde_json::json!({ "detail": detail })),
+        ))
+    }
+
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
         // Same order as `RequestContext::protocol_version`: the version the
         // current request names wins. Outside a handler, fall back to the version
@@ -570,7 +620,7 @@ where
     let mut transport = transport.into_transport();
     let id_provider = <Arc<AtomicU32RequestIdProvider>>::default();
 
-    let (peer, peer_rx) = Peer::new(id_provider.clone(), None);
+    let (peer, mut peer_rx) = Peer::new(id_provider.clone(), None);
 
     // Select the lifecycle only after an initialize request or the first valid
     // non-discover request with complete inline metadata. A discover request is
@@ -677,6 +727,7 @@ where
                     peer,
                     peer_rx,
                     VecDeque::from([ClientJsonRpcMessage::request(request, id)]),
+                    false,
                     ct,
                 ));
             }
@@ -708,8 +759,32 @@ where
         extensions: request.extensions().clone(),
         peer: peer.clone(),
     };
+    // The service loop drains `peer_rx` only after the response is sent.
+    // Queue what the handler sends until then, so that it is not left waiting.
+    let mut early_notifications = Vec::new();
+    let handled = {
+        let handling = service.handle_request(request, context);
+        tokio::pin!(handling);
+        loop {
+            tokio::select! {
+                result = &mut handling => break result,
+                Some(message) = peer_rx.recv() => match message {
+                    PeerSinkMessage::Notification { notification, responder, .. } => {
+                        let _ = responder.send(Ok(()));
+                        early_notifications.push(notification);
+                    }
+                    PeerSinkMessage::Request { responder, .. } => {
+                        let _ = responder.send(Err(ServiceError::McpError(ErrorData::invalid_request(
+                            "requests cannot be sent until the initialize response has been sent",
+                            None,
+                        ))));
+                    }
+                },
+            }
+        }
+    };
     // Send initialize response
-    let mut init_response = match service.handle_request(request, context).await {
+    let mut init_response = match handled {
         Ok(ServerResult::InitializeResult(init_response)) => init_response,
         Ok(result) => {
             return Err(ServerInitializeError::UnexpectedInitializeResponse(result));
@@ -738,6 +813,33 @@ where
         .map_err(|error| {
             ServerInitializeError::transport::<T>(error, "sending initialize response")
         })?;
+    // Written before the service loop reads `peer_rx`, so whatever a task sent
+    // after these still follows them.
+    let mut received_during_replay = VecDeque::new();
+    let mut input_ended = false;
+    for notification in early_notifications {
+        let send = transport.send(ServerJsonRpcMessage::notification(notification));
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                sent = &mut send => {
+                    sent.map_err(|error| {
+                        ServerInitializeError::transport::<T>(
+                            error,
+                            "sending notification queued during initialize",
+                        )
+                    })?;
+                    break;
+                }
+                // A client that writes before it reads would otherwise block both sides.
+                message = transport.receive(), if !input_ended => match message {
+                    Some(message) => received_during_replay.push_back(message),
+                    None => input_ended = true,
+                },
+            }
+        }
+    }
 
     // Enter the main service loop immediately after sending InitializeResult.
     // The initialized notification will be handled as a regular notification by serve_inner.
@@ -750,7 +852,8 @@ where
         transport,
         peer,
         peer_rx,
-        VecDeque::new(),
+        received_during_replay,
+        input_ended,
         ct,
     ))
 }
