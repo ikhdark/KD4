@@ -99,6 +99,10 @@ pub(super) fn install_globals<'s>(
         super::callbacks::monotonic_now_callback,
     )?;
     set_global(scope, global, "__codex_monotonic_now", monotonic_now.into())?;
+    let cell_source = helper_function(scope, "__codex_cell_source", super::callbacks::cell_source_callback)?;
+    set_global(scope, global, "__codex_cell_source", cell_source.into())?;
+    let hold_effects = helper_function(scope, "__codex_hold_effects", super::callbacks::hold_effects_callback)?;
+    set_global(scope, global, "__codex_hold_effects", hold_effects.into())?;
     let is_proxy = helper_function(
         scope,
         "__codex_is_proxy",

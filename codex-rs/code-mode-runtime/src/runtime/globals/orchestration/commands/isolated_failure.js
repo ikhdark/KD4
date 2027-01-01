@@ -43,7 +43,7 @@
         copy = {workdir: launch.workdir, env: launch.env};
         let terminal, output;
         try {
-          const done = await run_command(launch);
+          const done = await run_command(launch, {expected_exit_code: 0});
           ({terminal, output} = done);
         } catch (error) {
           terminal = error?.evidence?.terminal;

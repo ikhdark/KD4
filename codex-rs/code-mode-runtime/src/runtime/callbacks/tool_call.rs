@@ -104,6 +104,13 @@ pub(in crate::runtime) fn tool_callback(
             return;
         }
     };
+    if native
+        && let Some(held) = scope.get_slot::<RuntimeState>()
+            .and_then(|state| state.command_exits.held(&semantic_name.name))
+    {
+        throw_type_error(scope, &held);
+        return;
+    }
     let timeout_ms = match explicit_timeout_ms(scope, args) {
         Ok(Some(timeout_ms)) => codex_code_mode_protocol::explicit_tool_timeout(
             native.then_some(semantic_name.name.as_str()),
