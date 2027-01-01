@@ -181,15 +181,6 @@ impl PluginStore {
         Ok(entry_lock)
     }
 
-    pub fn install(
-        &self,
-        source_path: AbsolutePathBuf,
-        plugin_id: PluginId,
-    ) -> Result<PluginInstallResult, PluginStoreError> {
-        self.begin_install(source_path, plugin_id)
-            .and_then(PendingPluginInstall::commit)
-    }
-
     pub(crate) fn begin_install(
         &self,
         source_path: AbsolutePathBuf,
