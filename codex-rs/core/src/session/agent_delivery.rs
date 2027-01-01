@@ -1,5 +1,6 @@
 //! Telling the parent how a child's turn ended.
 
+mod redelivery;
 mod unread_mail;
 
 use super::*;
@@ -9,6 +10,34 @@ use crate::agent::status::agent_status_and_handoff_from_task;
 use crate::agent::status::is_final;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
+
+/// What a parent is told about a worker's ended attempt: its durable result where there is one.
+struct ParentOutcome {
+    status: AgentStatus,
+    /// The status is that of the durable result.
+    is_durable: bool,
+    handoff: Option<AgentHandoff>,
+    attempt: AgentAttemptResult,
+}
+
+impl ParentOutcome {
+    fn of(task: codex_agent_task_store::AgentTask, attempt: codex_agent_task_store::AttemptId, observed: AgentStatus) -> Self {
+        let Some((status, handoff)) = agent_status_and_handoff_from_task(&task, Some((attempt, &observed))) else {
+            return Self { status: observed, is_durable: false, handoff: None, attempt: AgentAttemptResult::delivered(task, None) };
+        };
+        // Only completed prose/surfaces survive the durable projection.
+        // Keep a displaced terminal event separately from the seal.
+        let displaced = !matches!((&observed, &status),
+            (AgentStatus::Completed(Some(_)), AgentStatus::Completed(_)) |
+            (AgentStatus::CompletedWithSurface { .. }, AgentStatus::CompletedWithSurface { .. }));
+        Self { status, is_durable: true, handoff, attempt: AgentAttemptResult::delivered(task, displaced.then_some(observed)) }
+    }
+}
+
+/// Deduplicates a repeated delivery of the same turn in the parent's mailbox.
+fn result_id(worker: ThreadId, turn_id: &str) -> codex_protocol::ResponseItemId {
+    codex_protocol::ResponseItemId::from_server(format!("agent-result-{worker}-{turn_id}"))
+}
 
 const COMPLETION_STATE_NOT_RETAINED: &str =
     "failed to retain parent completion delivery recovery state";
@@ -153,27 +182,17 @@ impl Session {
                             _ => notice,
                         });
                     }
-                    let mut projected_from = None;
-                    if let Some((durable_status, durable_handoff)) =
-                        agent_status_and_handoff_from_task(&task, Some((binding.attempt_id, &status)))
-                    {
-                        // Only completed prose/surfaces survive the durable projection.
-                        // Keep a displaced terminal event separately from the seal.
-                        if !matches!((&status, &durable_status),
-                            (AgentStatus::Completed(Some(_)), AgentStatus::Completed(_)) |
-                            (AgentStatus::CompletedWithSurface { .. }, AgentStatus::CompletedWithSurface { .. }))
-                        {
-                            projected_from = Some(status);
-                        }
-                        status = durable_status;
-                        handoff = durable_handoff;
-                        self.update_agent_status(&turn_context.sub_id, msg, status.clone());
-                    }
                     task_coordinator.emit_terminal_metrics_from_snapshot(
                         &task,
                         &turn_context.session_telemetry,
                     );
-                    inline_attempt = Some(AgentAttemptResult::delivered(task, projected_from));
+                    let outcome = ParentOutcome::of(task, binding.attempt_id, status);
+                    status = outcome.status;
+                    handoff = outcome.handoff;
+                    inline_attempt = Some(outcome.attempt);
+                    if outcome.is_durable {
+                        self.update_agent_status(&turn_context.sub_id, msg, status.clone());
+                    }
                 }
                 Err(error) => {
                     warn!(target: "codex_core::session", %assignment_id, %error, "failed to load durable typed-agent outcome for parent notification");
@@ -284,9 +303,7 @@ impl Session {
         // of this turn. Preserve the existing stronger error identity, which
         // also coalesces repeated identical failed attempts.
         if communication.id.is_none() {
-            communication.id = Some(codex_protocol::ResponseItemId::from_server(format!(
-                "agent-result-{}-{}", self.thread_id, turn_context.sub_id,
-            )));
+            communication.id = Some(result_id(self.thread_id, &turn_context.sub_id));
         }
         let context =
             AgentCommunicationContext::new(AgentCommunicationKind::Result, self.thread_id);

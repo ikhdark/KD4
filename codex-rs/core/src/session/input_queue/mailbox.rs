@@ -4,9 +4,10 @@ use crate::session::mailbox_storage::MailboxSaveOutcome;
 use crate::session::received_agent_mail::FOLLOWUP_TASK_STORE_UNAVAILABLE;
 
 const ADMISSION_BACKLOG_FULL: &str =
-    "session mailbox admission backlog is full; retry after pending admissions finish";
+    "the recipient is still taking in other messages after 5 s; send this one again later";
+const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const FOLLOWUP_ATTEMPT_INACTIVE: &str =
-    "follow-up's admitted typed attempt is no longer active; recover the current task before sending a correction";
+    "this attempt of the task ended before the message arrived, so nobody got it";
 
 impl InputQueue {
     pub(crate) async fn enqueue_mailbox_communication(
@@ -31,9 +32,12 @@ impl InputQueue {
         let staging_full = || codex_protocol::error::CodexErr::InvalidRequest(
             ADMISSION_BACKLOG_FULL.into(),
         );
-        let item_permit = Arc::clone(&self.mailbox_staging_items)
-            .try_acquire_owned()
-            .map_err(|_| staging_full())?;
+        // Other admissions settle within moments. A full mailbox is another matter: only its reader
+        // can empty it, so that stays a refusal.
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let item_permit = tokio::time::timeout_at(
+            deadline, Arc::clone(&self.mailbox_staging_items).acquire_owned(),
+        ).await.map_err(|_| staging_full())?.map_err(|_| staging_full())?;
         let bytes = serialized_size(&communication);
         let staged_bytes = if bytes > self.max_pending_turn_input_bytes {
             // Oversized mail can still acknowledge an already seen ID. That
@@ -50,9 +54,10 @@ impl InputQueue {
         if staged_bytes > self.max_pending_turn_input_bytes {
             return Err(self.mailbox_full_error());
         }
-        let byte_permit = Arc::clone(&self.mailbox_staging_bytes)
-            .try_acquire_many_owned(u32::try_from(staged_bytes).map_err(|_| staging_full())?)
-            .map_err(|_| staging_full())?;
+        let byte_count = u32::try_from(staged_bytes).map_err(|_| staging_full())?;
+        let byte_permit = tokio::time::timeout_at(
+            deadline, Arc::clone(&self.mailbox_staging_bytes).acquire_many_owned(byte_count),
+        ).await.map_err(|_| staging_full())?.map_err(|_| staging_full())?;
         // Parked and live sends both retain admission custody if the observer
         // leaves between durable publication and in-memory insertion.
         let queue = Arc::clone(self);

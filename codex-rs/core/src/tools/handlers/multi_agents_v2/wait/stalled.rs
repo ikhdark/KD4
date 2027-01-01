@@ -38,6 +38,7 @@ pub(super) async fn nudge_stalled_assignments(
     if let Err(error) = coordinator.recover_unstarted_assignments().await {
         tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "failed to reconcile interrupted task launches");
     }
+    session.deliver_retained_results().await;
     let author = turn
         .session_source
         .get_agent_path()

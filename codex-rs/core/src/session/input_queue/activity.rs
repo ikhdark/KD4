@@ -234,6 +234,13 @@ impl InputQueue {
         ).await
     }
 
+    /// The author of every message that no turn has taken yet.
+    pub(in crate::session) async fn waiting_mail_authors(&self) -> Vec<String> {
+        let mailbox = self.mailbox.lock().await;
+        mailbox.pending_mails.iter().filter(|(mail, _)| !mail.is_recorded())
+            .map(|(mail, _)| mail.author.to_string()).collect()
+    }
+
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
         self.observe_recovery_and_mailbox(
             |recovered| {

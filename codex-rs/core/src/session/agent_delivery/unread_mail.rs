@@ -15,8 +15,8 @@ use crate::session::session::Session;
 use crate::session::turn_execution::bounded_path_list;
 
 const UNREAD_AT_END: &str = "Messages to this agent that it had not read when it ended: ";
-const RECOVER_READABLE: &str =
-    " Recover /pending_peer_mail in Full result recovery before integration.";
+const READABLE_BELOW: &str =
+    " Their text is at the end of this message or, if it did not fit, at /pending_peer_mail of Full result recovery.";
 const NOT_READABLE: &str =
     " encrypted for this agent, so their text cannot be read here. Ask the author if it matters.";
 const PEER_NOTICE: &str = concat!(
@@ -56,7 +56,7 @@ impl UnreadMail {
         let mut note = format!("{UNREAD_AT_END}{} from {}.", self.0.len(), bounded_path_list(&authors));
         let encrypted = self.0.iter().filter(|mail| mail.content.is_empty()).count();
         if encrypted < self.0.len() {
-            note.push_str(RECOVER_READABLE);
+            note.push_str(READABLE_BELOW);
         }
         if encrypted > 0 {
             note.push_str(&format!(" {encrypted} of them arrived{NOT_READABLE}"));

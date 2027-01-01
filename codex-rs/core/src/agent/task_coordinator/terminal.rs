@@ -166,6 +166,28 @@ impl AgentTaskCoordinator {
         Ok(())
     }
 
+    /// Stored results that an earlier recovery pass settled and that no parent has confirmed.
+    /// This costs nothing while there are none.
+    pub(crate) async fn undelivered_results(&self) -> Vec<PendingTerminalOutcome> {
+        let settled = self.reconciled_terminal_outcomes.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let (Some(through), Some(initialized)) = (settled.values().max().copied(), self.store.get()) else {
+            return Vec::new();
+        };
+        let mut undelivered = Vec::new();
+        let mut after = 0;
+        while after < through {
+            let page = initialized.store
+                .pending_terminal_outcome_page(&initialized.root_session_id, after, through).await;
+            let Ok(page) = page else { break };
+            let Some((last, _)) = page.last() else { break };
+            after = *last;
+            undelivered.extend(page.into_iter().filter_map(|(_, pending)| pending.ok())
+                .filter(|pending| settled.contains_key(&(pending.binding.attempt_id, pending.turn_id.clone()))));
+        }
+        undelivered
+    }
+
     async fn reconcile_terminal_outcome(
         &self,
         sequence: i64,

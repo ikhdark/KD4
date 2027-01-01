@@ -282,7 +282,6 @@ pub(crate) fn run_turn<'a>(
         super::candidate::remember_inherited(
             &sess, &turn_context, turn_execution.plan_snapshot(), &mut *turn_diff_tracker.lock().await,
         );
-        turn_execution.rehydrate_argument_failures(sess.state.lock().await.history.raw_items());
 
         // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
         // one instance across retries within this turn.
@@ -291,7 +290,8 @@ pub(crate) fn run_turn<'a>(
         // Only steering admitted after startup waits for the next sampling safe point;
         // compaction reopens the ordinary pending-input drain.
 
-        super::candidate::remember_start(&turn_context, &input, turn_execution.plan_snapshot());
+        sess.deliver_retained_results().await;
+        super::candidate::remember_start(&sess, &turn_context, &input, turn_execution.plan_snapshot()).await;
         let mut state = TurnLoopState::new(
             first_step_context,
             first_router,

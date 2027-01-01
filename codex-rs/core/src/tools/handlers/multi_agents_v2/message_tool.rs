@@ -62,6 +62,31 @@ fn followup_refusal(attempt: TypedFollowupAttempt, reason: &str) -> FunctionCall
     FunctionCallError::structured(failure)
 }
 
+const CORRECTION_FOR_CURRENT_ATTEMPT: &str =
+    "The task has a newer active attempt. If the message still fits it, pass details.current_call unchanged to followup_task.";
+const TASK_WITHOUT_ACTIVE_ATTEMPT: &str =
+    "The task has no active attempt. details.current_task_recovery reads its result; a correction needs agent_control/amend first.";
+
+/// A correction for an ended attempt can be wrong for the next one, so the sender decides.
+async fn refuse_ended_attempt(
+    control: &AgentControl, attempt: TypedFollowupAttempt, text: Option<String>, failure: &mut ToolFailure, details: &mut serde_json::Value,
+) {
+    let Ok(task) = control.task_coordinator().get_agent_task_authorization(attempt.assignment_id).await else { return };
+    let current = TypedFollowupAttempt { attempt_id: task.current_attempt.attempt_id, ..attempt };
+    if attempt.is_active(&task.current_attempt) {
+        return;
+    }
+    if current.is_active(&task.current_attempt) && let Some(text) = text {
+        details["current_call"] = serde_json::json!({
+            "assignment_id": current.assignment_id, "attempt_id": current.attempt_id, "message": text,
+        });
+        failure.safe_next_actions.push(CORRECTION_FOR_CURRENT_ATTEMPT.into());
+    } else {
+        details["current_task_recovery"] = task::task_recovery(attempt.assignment_id, None);
+        failure.safe_next_actions.push(TASK_WITHOUT_ACTIVE_ATTEMPT.into());
+    }
+}
+
 const FOLLOWUP_ADMISSION_UNCONFIRMED: &str = concat!(
     "Mailbox admission was not confirmed. Use details.result_recovery for the exact attempt and any receipt. ",
     "A task snapshot does not prove this message was consumed; keep the original coverage_id open for the native follow-up owner. Do not send a new followup_task for this wake.",
@@ -357,6 +382,9 @@ async fn handle_message_string_tool(
         .session_source
         .get_agent_path()
         .unwrap_or_else(AgentPath::root);
+    // A direct call carries ciphertext, which cannot be addressed to another attempt here.
+    let correction = (matches!(mode, MessageDeliveryMode::Followup(_)) && matches!(source, ToolCallSource::CodeMode { .. }))
+        .then(|| message.clone());
     let communication = match source {
         ToolCallSource::Direct => {
             communication_from_tool_message(author, receiver_agent_path.clone(), message)
@@ -499,6 +527,9 @@ async fn handle_message_string_tool(
         };
         let mut failure = ToolFailure::new(code, message).with_completed_execution();
         let mut details = serde_json::json!({ "coverage_id": coverage.id });
+        if let Some(attempt) = typed_followup {
+            refuse_ended_attempt(control, attempt, correction, &mut failure, &mut details).await;
+        }
         if coverage.is_fresh() {
             failure.dispatch_state = Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted);
             match coverage.refused().await {

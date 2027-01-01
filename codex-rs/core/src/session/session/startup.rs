@@ -34,6 +34,7 @@ use telemetry::start_session_telemetry;
 use thread_identity::ThreadLineage;
 use thread_identity::resolve_session_id;
 use thread_identity::resolve_thread_lineage;
+pub(in crate::session) use thread_persistence::ResumedHistoryChanged;
 use thread_persistence::adopt_opened_history;
 use thread_persistence::open_live_thread;
 
@@ -528,6 +529,7 @@ impl Session {
             sess.send_event_raw_without_materializing_rollout(session_configured)
                 .await;
             startup_warnings.send(&sess).await;
+            sess.name_waiting_mail().await;
 
             // Held to the end of the startup, which owns these elicitations.
             let _startup_route = mcp_launch
