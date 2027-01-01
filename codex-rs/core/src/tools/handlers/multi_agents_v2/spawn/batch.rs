@@ -224,7 +224,7 @@ async fn prepare_all(
         New(SpawnTicket, SpawnRequest),
         Repeated(SpawnOutcome),
     }
-    #[expect(clippy::needless_collect, reason = "Every name has to be registered before the first reference is resolved")]
+    // Every name has to be registered before the first reference is resolved.
     let admitted = requests.into_iter()
         .map(|request| {
             let request = request?;
