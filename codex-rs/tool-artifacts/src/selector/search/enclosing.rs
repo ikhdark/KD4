@@ -23,12 +23,14 @@ pub(super) fn resolve_enclosing_items(
         let mut end = end_line.saturating_add(context_lines).min(source.line_count());
         let mut enclosing_item = None;
         // Only items carry an identity; an import does not enclose anything.
-        if enclosing && let Some((range, identity)) = metadata.sections.iter()
+        if enclosing && let Some((range, identity, _)) = metadata.sections.iter()
             .filter_map(|section| {
-                Some((section.canonical_range?, section.value.as_ref()?.get("_code_identity")?))
+                let value = section.value.as_ref()?;
+                let inline_value = value.get("_inline_value").is_some();
+                Some((section.canonical_range?, value.get("_code_identity")?, inline_value))
             })
-            .filter(|(range, _)| range.start <= match_start as u64 && match_end as u64 <= range.end)
-            .min_by_key(|(range, _)| range.len())
+            .filter(|(range, ..)| range.start <= match_start as u64 && match_end as u64 <= range.end)
+            .min_by_key(|(range, _, inline_value)| (*inline_value, range.len()))
         {
             start = start.min(source.line_at(range.start));
             end = end.max(source.line_at(range.end.saturating_sub(1)));

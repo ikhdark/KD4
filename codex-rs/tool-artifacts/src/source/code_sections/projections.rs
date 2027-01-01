@@ -37,6 +37,9 @@ pub(in crate::source) fn item_sections(
             value: value.map(|identity| {
                 let mut object = serde_json::Map::new();
                 object.insert("_code_identity".into(), identity);
+                if item.inline_value {
+                    object.insert("_inline_value".into(), true.into());
+                }
                 serde_json::Value::Object(object)
             }),
             exact_bytes: (item.end - item.start) as u64,

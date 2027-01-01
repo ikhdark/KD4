@@ -13,6 +13,7 @@ mod build_jobs;
 mod cargo_command;
 mod cargo_inputs;
 mod configuration;
+mod local_packages;
 mod package_graph;
 mod package_scope;
 mod reach;

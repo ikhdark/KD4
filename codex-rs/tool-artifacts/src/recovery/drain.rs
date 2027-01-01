@@ -354,7 +354,18 @@ async fn drain_recovery_snapshot_with_source_budget(
     }
     loop {
         let bytes = envelope_bytes(&result.output, result.continuation_stop.as_ref())?;
-        if bytes <= codex_utils_string::approx_bytes_for_tokens(token_ceiling) {
+        let limit = codex_utils_string::approx_bytes_for_tokens(token_ceiling);
+        if bytes <= limit {
+            let delivered = result.output.represented_source_bytes()
+                .saturating_add(structured_bytes(&result.output.results));
+            let bytes = if crate::selector::search::add_excerpts(
+                &mut result.output.results, &snapshot.bytes, limit - bytes,
+                (max_bytes as u64).saturating_sub(delivered),
+            ) {
+                envelope_bytes(&result.output, result.continuation_stop.as_ref())?
+            } else {
+                bytes
+            };
             return Ok((result, bytes));
         }
         if result.continuation_stop.as_mut().and_then(|stop| stop.page_selectors.pop()).is_none() {

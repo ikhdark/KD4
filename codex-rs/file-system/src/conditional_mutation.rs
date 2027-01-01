@@ -12,8 +12,6 @@ use std::io::{self};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -28,6 +26,7 @@ use crate::directory_guard::missing_guarded_root;
 use crate::directory_guard::normalize_guarded_path;
 use crate::directory_guard::open_pinned_existing;
 use crate::handle_info::file_information;
+use crate::transient_denial::retry_transient_denial;
 pub use retained::RetainedFile;
 use native_handle::RenameIoStatusBlock;
 use native_handle::delete_handle;
@@ -502,24 +501,6 @@ fn preimage_matches(file: &File, expected: &[u8]) -> io::Result<bool> {
     Ok(matches && offset == expected.len())
 }
 
-/// Scanners and other short-lived holders of a mapped section or handle deny
-/// publication and cleanup briefly after a write. Retry only those denials,
-/// within a bound, before reporting the retained recovery object.
-fn retry_transient_denial<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for delay_ms in [10, 40, 100, 250] {
-        match operation() {
-            Err(error)
-                if error.raw_os_error().is_some_and(|code| {
-                    code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
-                }) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            result => return result,
-        }
-    }
-    operation()
-}
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {

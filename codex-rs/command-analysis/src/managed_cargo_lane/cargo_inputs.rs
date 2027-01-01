@@ -2,13 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::path::Path;
+use std::path::PathBuf;
 
 use codex_shell_command::launch::cargo_words;
 
-use super::configuration::CONFIG_MAX_BYTES;
-use super::configuration::CONFIG_MAX_FILES;
 use super::configuration::ConfigInputs;
 use super::configuration::ConfigReadBudget;
 use super::configuration::ConfigWalk;
@@ -17,13 +15,12 @@ use super::configuration::cargo_manifest;
 use super::configuration::config_directories;
 use super::configuration::read_config_override;
 use super::configuration::read_discovered_config;
-use super::configuration::read_toml_with_limits;
 use super::configuration::resolved;
 use super::configuration::workspace_excluded;
 use super::configuration::workspace_paths;
 use super::configuration::workspace_root;
-use super::package_graph::GRAPH_MAX_BYTES;
-use super::package_graph::GRAPH_MAX_FILES;
+use super::local_packages::LocalPackages;
+use super::package_graph::Manifests;
 use super::package_graph::PathBudget;
 use super::package_graph::WorkspaceManifest;
 use super::package_graph::find_workspace_member;
@@ -53,30 +50,21 @@ pub(crate) fn cargo_inputs(
             "--target" => target_specs.extend(value.filter(|value| value.ends_with(".json"))),
             "-p" | "--package" => packages.push(value?),
             "--workspace" | "--all" => whole_workspace = true,
-            "test" | "bench" | "--example" | "--examples" | "--test" | "--tests" | "--bench" | "--benches"
+            "test" | "t" | "nextest" | "bench" | "--example" | "--examples" | "--test" | "--tests" | "--bench" | "--benches"
             | "--all-targets" => include_dev = true,
             _ => {}
         }
     }
     let direct_manifest = cargo_manifest(&cwd, manifest)?;
-    let mut workspace_reads = ConfigReadBudget::default();
-    let workspace = workspace_root(&cwd, Some(&direct_manifest), &mut |path| {
-        read_toml_with_limits(path, &mut workspace_reads, CONFIG_MAX_FILES, CONFIG_MAX_BYTES)
-    }).ok()?;
+    let mut reads = Manifests::default();
+    let workspace = workspace_root(&cwd, Some(&direct_manifest), &mut |path| reads.read(path)).ok()?;
     let workspace_manifest = workspace.join("Cargo.toml");
-    let mut graph_reads = ConfigReadBudget::default();
-    let mut read_manifest = |path: &Path| {
-        read_toml_with_limits(path, &mut graph_reads, GRAPH_MAX_FILES, GRAPH_MAX_BYTES).ok()
-    };
-    let workspace_doc = read_manifest(&workspace_manifest)?;
+    let workspace_doc = reads.read(&workspace_manifest).ok()?;
     let workspace_packages = WorkspaceManifest { root: &workspace, doc: &workspace_doc };
-    let mut pending = VecDeque::new();
-    let direct_doc = (direct_manifest != workspace_manifest)
-        .then(|| read_manifest(&direct_manifest))
-        .flatten();
-    let direct = if direct_manifest == workspace_manifest { Some(&workspace_doc) } else { direct_doc.as_ref() };
+    let mut selected = Vec::new();
+    let direct = reads.read(&direct_manifest).ok();
+    let direct = direct.as_deref();
     let mut paths = PathBudget::default();
-    let mut charge = |path: &Path| paths.charge(path);
     for &package in &packages {
         let name = package.split('@').next()?;
         let selected_manifest = if direct.and_then(package_name) == Some(name) {
@@ -100,50 +88,51 @@ pub(crate) fn cargo_inputs(
             if let Some(path) = shortcut
                 && !excluded(&path)
             {
-                charge(&path)?;
-                if read_manifest(&path).as_ref().and_then(package_name) == Some(name) {
+                paths.charge(&path)?;
+                if reads.read(&path).ok().as_deref().and_then(package_name) == Some(name) {
                     found = Some(path);
                 }
             }
             if found.is_none() {
                 for &member in &members {
-                    found = find_workspace_member(&workspace, member, &mut charge, &mut |manifest| {
+                    found = find_workspace_member(&workspace, member, &mut |path| paths.charge(path), &mut |manifest| {
                         !excluded(manifest)
-                            && read_manifest(manifest).as_ref().and_then(package_name) == Some(name)
+                            && reads.read(manifest).ok().as_deref().and_then(package_name) == Some(name)
                     })?;
                     if found.is_some() { break; }
                 }
             }
             found?
         };
-        charge(&selected_manifest)?;
-        pending.push_back((selected_manifest, true));
+        paths.charge(&selected_manifest)?;
+        selected.push(selected_manifest);
     }
-    if packages.is_empty() { pending.push_back((direct_manifest, true)); }
     let mut manifests = BTreeSet::from([workspace_manifest, workspace.join("Cargo.lock")]);
     for value in target_specs {
         let spec = cwd.join(value);
-        charge(&spec)?;
+        paths.charge(&spec)?;
         manifests.insert(spec);
     }
-    // A root manifest without a package selects the members of its workspace.
-    whole_workspace |= packages.is_empty() && direct.is_some_and(|doc| package_name(doc).is_none());
-    if whole_workspace {
-        pending.clear();
-    }
+    // A root manifest without a package, or with `default-members`, selects members of its workspace.
+    whole_workspace |= packages.is_empty() && direct.is_some_and(|doc| {
+        package_name(doc).is_none()
+            || doc.get("workspace").is_some_and(|table| table.get("default-members").is_some())
+    });
     let mut inputs = LaunchInputs::default();
-    let mut seen = BTreeSet::new();
-    while let Some((manifest, selected)) = pending.pop_front() {
-        let manifest = resolved(&manifest).ok()?;
-        if !seen.insert(manifest.clone()) { continue; }
-        let doc = read_manifest(&manifest)?;
-        let directory = manifest.parent()?;
-        inputs.packages.push(directory.to_path_buf());
-        for dependency in workspace_packages.local_dependencies(&doc, directory, selected && include_dev)? {
-            let path = dependency.join("Cargo.toml");
-            charge(&path)?;
-            pending.push_back((path, false));
+    if whole_workspace {
+        // Its folder holds the members. Only what they use from elsewhere is missing, and
+        // the folder stands also when that cannot be found.
+        let reached = workspace_members(workspace_packages, &mut paths).and_then(|members| {
+            LocalPackages::reached_from(members, include_dev, workspace_packages, &mut reads, &mut paths)
+        });
+        if let Some((reached, root)) = reached.zip(resolved(&workspace).ok()) {
+            inputs.packages.extend(reached.directories.into_iter().filter(|package| !package.starts_with(&root)));
         }
+        inputs.directories.push(workspace.clone());
+    } else {
+        if packages.is_empty() { selected.push(direct_manifest); }
+        let reached = LocalPackages::reached_from(selected, include_dev, workspace_packages, &mut reads, &mut paths)?;
+        inputs.packages.extend(reached.directories);
     }
     let mut config_reads = ConfigReadBudget {
         inputs: Some(ConfigInputs::default()),
@@ -161,19 +150,36 @@ pub(crate) fn cargo_inputs(
     let config_inputs = config_reads.inputs?;
     if config_inputs.exhausted { return None; }
     for config in config_inputs.paths {
-        charge(&config)?;
+        paths.charge(&config)?;
         manifests.insert(config);
     }
     for directory in cwd.ancestors() {
         for name in ["rust-toolchain", "rust-toolchain.toml"] {
             let toolchain = directory.join(name);
-            charge(&toolchain)?;
+            paths.charge(&toolchain)?;
             manifests.insert(toolchain);
         }
     }
-    if whole_workspace {
-        inputs.directories.push(workspace);
-    }
     inputs.files = manifests.into_iter().collect();
     Some(inputs)
+}
+
+/// Manifests of the root package and of every member that exists.
+fn workspace_members(workspace: WorkspaceManifest<'_>, paths: &mut PathBudget) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    if package_name(workspace.doc).is_some() {
+        found.push(workspace.root.join("Cargo.toml"));
+    }
+    let Some(table) = workspace.doc.get("workspace") else { return Some(found); };
+    let members = workspace_paths(table, "members")?;
+    let exclusions = workspace_paths(table, "exclude")?;
+    for &member in &members {
+        find_workspace_member(workspace.root, member, &mut |path| paths.charge(path), &mut |manifest| {
+            if manifest.is_file() && !workspace_excluded(workspace.root, manifest, &members, &exclusions) {
+                found.push(manifest.to_path_buf());
+            }
+            false
+        })?;
+    }
+    Some(found)
 }

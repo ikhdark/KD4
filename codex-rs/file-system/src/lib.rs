@@ -13,9 +13,11 @@ mod file_security;
 mod find_up;
 mod handle_info;
 mod lock_namespace;
+mod native_path;
 mod patch_capture;
 mod persist_synced;
 mod text_diagnostics;
+mod transient_denial;
 mod walk;
 
 pub use bound_output::BoundOutput;

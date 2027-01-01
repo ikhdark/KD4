@@ -19,13 +19,15 @@ fn enclosing<'a>(
                 && item.start_line <= line && line <= item.end_line)
     };
     let item = candidates()
-        .min_by_key(|item| item.end - item.start)
+        .min_by_key(|item| (item.inline_value, item.end - item.start))
         .ok_or_else(|| {
             if Instant::now() >= deadline { lookup_timeout() } else {
                 LookupError::NoEnclosure(line)
             }
         })?;
-    if candidates().any(|other| other.start > item.start || other.end < item.end) {
+    if candidates().any(|other| other.inline_value == item.inline_value
+        && (other.start > item.start || other.end < item.end))
+    {
         *ambiguous_count += 1;
         return Err(LookupError::AmbiguousEnclosure(line));
     }

@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use codex_shell_command::launch::cargo_option;
 
@@ -20,14 +19,13 @@ use super::configuration::cargo_manifest;
 use super::configuration::config_directories;
 use super::configuration::config_exists;
 use super::configuration::read_discovered_config;
-use super::configuration::read_toml_with_limits;
 use super::configuration::workspace_paths;
 use super::configuration::workspace_root;
-use super::package_graph::GRAPH_MAX_BYTES;
-use super::package_graph::GRAPH_MAX_FILES;
+use super::package_graph::Manifests;
 use super::package_graph::PathBudget;
 use super::package_graph::WorkspaceManifest;
 use super::package_graph::find_workspace_member;
+use super::package_graph::local_overrides;
 use super::package_graph::package_name;
 
 pub struct CargoPackageScope {
@@ -94,38 +92,6 @@ fn selected_packages(args: &[String]) -> Option<BTreeSet<&str>> {
         index += 1;
     }
     (!packages.is_empty()).then_some(packages)
-}
-
-/// Parsed manifests of one resolution, each read once.
-#[derive(Default)]
-struct Manifests {
-    budget: ConfigReadBudget,
-    parsed: HashMap<PathBuf, Arc<toml::Value>>,
-}
-
-impl Manifests {
-    fn read(&mut self, path: &Path) -> Result<Arc<toml::Value>, String> {
-        if let Some(doc) = self.parsed.get(path) {
-            return Ok(Arc::clone(doc));
-        }
-        let doc = Arc::new(read_toml_with_limits(
-            path,
-            &mut self.budget,
-            GRAPH_MAX_FILES,
-            GRAPH_MAX_BYTES,
-        )?);
-        self.parsed.insert(path.to_path_buf(), Arc::clone(&doc));
-        Ok(doc)
-    }
-
-    /// The manifest in `directory`; `Some(None)` when it has none.
-    fn read_in(&mut self, directory: &Path) -> Option<Option<Arc<toml::Value>>> {
-        let path = directory.join("Cargo.toml");
-        if !config_exists(&path).ok()? {
-            return Some(None);
-        }
-        self.read(&path).ok().map(Some)
-    }
 }
 
 /// The nearest workspace above `cwd`, or the package in `cwd` itself, provided
@@ -273,9 +239,5 @@ fn has_local_source_overrides(value: &toml::Value) -> bool {
         || tables("source").any(|source| {
             source.get("directory").is_some() || source.get("local-registry").is_some()
         })
-        || tables("patch")
-            .filter_map(toml::Value::as_table)
-            .flat_map(|dependencies| dependencies.values())
-            .chain(tables("replace"))
-            .any(|dependency| dependency.get("path").is_some())
+        || local_overrides(value).next().is_some()
 }

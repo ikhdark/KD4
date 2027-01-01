@@ -1,6 +1,7 @@
 //! Search bounded snapshots, account for matches and price hydrated context.
 mod command_log;
 mod enclosing;
+mod excerpt;
 mod hydration;
 mod match_count;
 mod page;
@@ -35,6 +36,12 @@ macro_rules! exact_selection_hint {
 }
 pub(crate) use exact_selection_hint;
 pub(crate) use command_log::CommandSearchSnapshot;
+pub(crate) use excerpt::EXCERPT_BYTES;
+pub(crate) use excerpt::EXCERPTS_ONLY;
+pub(crate) use excerpt::add_excerpts;
+pub(crate) use excerpt::excerpt_windows;
+pub(crate) use excerpt::push_excerpts;
+pub(crate) use excerpt::whole_characters;
 pub(crate) use page::MatchContext;
 pub(crate) use page::SearchPage;
 pub(crate) use page::mark_missing_search_context;

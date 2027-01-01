@@ -30,8 +30,8 @@ pub(crate) fn copy_file_security(source: &Path, destination: &Path) -> io::Resul
     use windows_sys::Win32::Security::SetFileSecurityW;
     use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
 
-    let source = crate::persist_synced::windows_path_z(source)?;
-    let destination = crate::persist_synced::windows_path_z(destination)?;
+    let source = crate::native_path::windows_path_z(source)?;
+    let destination = crate::native_path::windows_path_z(destination)?;
     let information =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;

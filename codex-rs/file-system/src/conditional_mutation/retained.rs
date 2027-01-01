@@ -16,12 +16,12 @@ use crate::directory_guard::normalize_guarded_path;
 use crate::directory_guard::open_pinned_existing;
 use crate::handle_info::file_information;
 use crate::handle_info::native_file_identity;
+use crate::transient_denial::retry_transient_denial;
 use super::FileMutationOutcome;
 use super::PinnedMutationTarget;
 use super::mutation_file_name;
 use super::native_handle::delete_handle;
 use super::preimage_matches;
-use super::retry_transient_denial;
 
 /// Identity of an actual deleted object, not a byte-copy rollback preimage.
 #[derive(Clone, Debug, PartialEq, Eq)]

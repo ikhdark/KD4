@@ -3,19 +3,8 @@
 use std::io;
 use std::path::Path;
 
-pub(crate) fn windows_path_z(path: &Path) -> io::Result<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path contains an interior NUL",
-        ));
-    }
-    wide.push(0);
-    Ok(wide)
-}
+use crate::native_path::windows_path_z;
+use crate::transient_denial::retry_denied_replacement;
 
 pub fn persist_synced_file(
     temporary: tempfile::NamedTempFile,
@@ -46,8 +35,9 @@ pub fn persist_synced_file(
             return Err(error);
         }
         // MoveFileExW cannot replace a file that a reader has open, such as a scanner
-        // or a backup. std's rename can. It lacks the write-through of the usual path.
-        std::fs::rename(&cleanup, cache_path)?;
+        // or a backup. std's rename can if the reader shares deletion, so wait briefly for one that
+        // does not. It lacks the write-through of the usual path.
+        retry_denied_replacement(|| std::fs::rename(&cleanup, cache_path))?;
     }
     cleanup.disable_cleanup(true);
     Ok(())

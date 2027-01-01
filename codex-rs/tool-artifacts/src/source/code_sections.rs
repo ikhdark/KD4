@@ -8,6 +8,7 @@ use super::structural_metrics::{CacheRejection, Mode};
 
 mod existing_test_changes;
 mod item_kind;
+mod jsdoc;
 mod language;
 mod layout;
 mod module_files;
@@ -31,6 +32,7 @@ pub(super) use language::is_powershell;
 pub(super) use language::source_language;
 use frontend_bindings::javascript_statement;
 use item_kind::item_kind;
+use jsdoc::LeadingDoc;
 pub use language::SourceKind;
 use language::has_extension;
 use language::is_javascript;
@@ -68,6 +70,10 @@ pub(crate) struct CodeItem {
     module_discovery_incomplete: bool,
     /// The item or an owner header used for its qualified identity has errors.
     pub syntax_error: bool,
+    /// An inline JavaScript callback or call result within one line. It encloses that line
+    /// only when no larger item does.
+    #[serde(skip)]
+    pub inline_value: bool,
     /// Preserve the written generic target as well as the short inherent owner.
     #[serde(skip)]
     pub generic_alias: Option<String>,
@@ -181,6 +187,7 @@ fn walk_items<'tree>(
     // Tree-sitter previous siblings are found by rescanning from their parent.
     // Consume the preceding attribute/comment run once, during the forward walk.
     let mut prefixes = vec![RustPrefix::default()];
+    let mut leading_doc = LeadingDoc::default();
     let mut cursor = tree.walk();
     loop {
         if Instant::now() >= deadline {
@@ -203,6 +210,9 @@ fn walk_items<'tree>(
         } else {
             RustPrefix::default()
         };
+        if javascript {
+            leading_doc.observe(node, source);
+        }
         let declaration = if shell {
             powershell::declaration(node, source, deadline)
         } else {
@@ -275,6 +285,11 @@ fn walk_items<'tree>(
                     start = byte;
                     start_line = line;
                 }
+            } else if javascript {
+                if kind != "import" && let Some((byte, line)) = leading_doc.start_for(extent) {
+                    start = byte;
+                    start_line = line;
+                }
             } else if !shell && let Some(parent) = node
                 .parent()
                 .filter(|parent| parent.kind() == "decorated_definition")
@@ -296,6 +311,10 @@ fn walk_items<'tree>(
                     linked = module_files.locate(walked, node, &name, &module_path, &mut budget)?;
                 }
             }
+            let end_line = extent.end_position().row + 1;
+            let inline_value = javascript
+                && matches!(kind, "function_expression" | "binding")
+                && extent.start_position().row + 1 == end_line;
             // Bound outline metadata; the complete signature remains in the exact section.
             let signature_limit = signature.floor_char_boundary(512);
             in_test_context |= is_test;
@@ -308,7 +327,7 @@ fn walk_items<'tree>(
                 signature: signature[..signature_limit].to_owned(),
                 signature_truncated: signature_limit < signature.len(),
                 start_line,
-                end_line: extent.end_position().row + 1,
+                end_line,
                 definition_line: declaration.map_or_else(
                     || node.child_by_field_name("name").unwrap_or(node).start_position().row + 1,
                     |item| item.line,
@@ -319,6 +338,7 @@ fn walk_items<'tree>(
                 linked_path_candidates: linked.linked_path_candidates,
                 module_discovery_incomplete: linked.module_discovery_incomplete,
                 syntax_error,
+                inline_value,
                 generic_alias,
                 trait_method_alias,
                 start,

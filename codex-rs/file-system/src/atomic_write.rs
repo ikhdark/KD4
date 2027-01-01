@@ -8,6 +8,7 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
+use crate::transient_denial::retry_denied_replacement;
 pub use symlink_target::SymlinkWritePaths;
 pub use symlink_target::resolve_symlink_write_paths;
 pub use write_lock::AtomicWriteLock;
@@ -106,6 +107,7 @@ fn stage_and_replace_with_metadata(
     // Clear Windows temporary attributes, then retain cleanup on rename failure.
     let (_file, path) = temporary.keep().map_err(|error| error.error)?;
     let path = tempfile::TempPath::try_from_path(path)?;
-    // std's Windows rename supports replacing a file held by an open reader.
-    std::fs::rename(&path, write_path)
+    // std's Windows rename replaces a file under an open reader, but only one that shares
+    // deletion. Most programs do not, so wait briefly for them.
+    retry_denied_replacement(|| std::fs::rename(&path, write_path))
 }

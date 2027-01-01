@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::scan::{Hits, Index, Reader};
 use super::{FileSelector, MAX_SERIALIZED_RANGE_BYTES, RangeReadOptions, range_row};
 use crate::selector::exact::{successful_exact_selector_result, tail_selector_result, tail_window};
-use crate::selector::search::{SearchPage, mark_missing_search_context};
+use crate::selector::search::{EXCERPT_BYTES, EXCERPTS_ONLY, SearchPage, excerpt_windows, mark_missing_search_context, push_excerpts, whole_characters};
 use crate::{ToolOutputSelector as Selector, ToolOutputSelectorResult as Row, ToolOutputSelectorStatus as Status};
 
 fn bytes(range: CanonicalByteRange) -> Selector {
@@ -81,6 +81,31 @@ async fn search(
     }
     mark_missing_search_context(&mut row, &missing);
     Ok(row)
+}
+
+/// A copy of a response that fits, with the bytes around matches whose lines did not.
+/// `None` when it has no such match or the file can no longer be read.
+async fn with_excerpts(reader: &mut Reader<'_>, output: &Value, remaining: usize) -> Option<Value> {
+    let mut budget = EXCERPT_BYTES.min(remaining as u64);
+    let mut extended = None;
+    for (i, row) in output["results"].as_array()?.iter().enumerate() {
+        let mut excerpts = Vec::new();
+        for window in excerpt_windows(&row["value"], &mut budget) {
+            let body = reader.body(window).await.ok()?;
+            let range = whole_characters(window, &body);
+            let text = std::str::from_utf8(
+                &body[(range.start - window.start) as usize..(range.end - window.start) as usize],
+            ).ok()?;
+            excerpts.push(json!({"selector":bytes(range), "canonical_range":range,
+                "exact_bytes":text.len(), "text":text}));
+        }
+        if !excerpts.is_empty() {
+            let row = &mut extended.get_or_insert_with(|| output.clone())["results"][i];
+            push_excerpts(&mut row["value"], excerpts);
+            row["message"] = json!(EXCERPTS_ONLY);
+        }
+    }
+    extended
 }
 
 fn search_not_scanned() -> String {
@@ -231,7 +256,10 @@ pub(super) async fn select(
     };
     output["results"] = Value::Array(results);
     update_status(&mut output);
-    if args.fits(&output) { return Ok(output); }
+    if args.fits(&output) {
+        let extended = with_excerpts(reader, &output, remaining).await.filter(|extended| args.fits(extended));
+        return Ok(extended.unwrap_or(output));
+    }
 
     output["delivery_note"] = json!(LIVE_SELECTION_OVER_BUDGET);
     for (i, request) in selectors.iter().enumerate().rev() {
