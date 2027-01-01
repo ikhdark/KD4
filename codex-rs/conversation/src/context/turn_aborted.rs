@@ -18,6 +18,8 @@ const STOPPED_AGENTS: &str = " Its agents were told to stop too and keep their w
 const CHECK_EFFECTS: &str = " They may have taken effect: check before repeating them; read_file on context:resume-state has the full inventory.";
 const AFTER_INTERRUPTION: &str = " Follow the user's latest direction; this notice does not authorize resuming work the user stopped.";
 const REPLY_LOST: &str = "The provider stream ended before completion, not at the user's request. Outcome and usage are unknown; automatic replay stopped. Treat partial output as unfinished.";
+/// Stays in history, so it must be true while the turn goes on and after it ended.
+const REPLY_LOST_TURN_GOES_ON: &str = "The provider stream of the previous request ended before completion, not at the user's request. Its outcome and usage are unknown. KD4 went on from here by itself with one new request. The completed items above stand, and unfinished output of the lost reply was discarded: go on from them without repeating finished work or text. At that moment:";
 const RECONCILE_OPEN_WORK: &str = " Reuse recorded results and reconcile uncertain effects and live work with their owners before repeating anything.";
 const SHUT_DOWN: &str = "The previous turn ended because the session shut down, not because the user stopped it.";
 const APP_LOST: &str = "The app closed unexpectedly during the previous turn; the user did not stop it.";
@@ -48,15 +50,17 @@ impl TurnAborted {
         guidance
     }
 
-    /// A turn that ended because the provider's reply was lost: the same facts as for a user stop.
+    /// The provider's reply was lost, and the turn ended or went on by itself: the same facts as
+    /// for a user stop.
     pub fn reply_lost_guidance(
+        goes_on: bool,
         history: &[ResponseItem],
         plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
         current_turn_id: &str,
         pending: &std::collections::BTreeSet<(String, String)>,
         running: &[serde_json::Value],
     ) -> String {
-        let mut guidance = String::from(REPLY_LOST);
+        let mut guidance = String::from(if goes_on { REPLY_LOST_TURN_GOES_ON } else { REPLY_LOST });
         push_open_work(&mut guidance, unfinished_calls(history, current_turn_id, pending), running);
         guidance.push_str(RECONCILE_OPEN_WORK);
         push_checklist(&mut guidance, plan);

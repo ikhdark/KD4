@@ -169,6 +169,8 @@ impl<'a> ResponsesStreamRetryState<'a> {
         self.connection_retries = 0;
         self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
         self.account_wait_started = false;
+        self.limit_reset_due_since = None;
+        self.long_wait_announced = false;
         self.repaired_explicit_rejection = false;
     }
 

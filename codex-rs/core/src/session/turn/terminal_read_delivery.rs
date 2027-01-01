@@ -83,7 +83,6 @@ impl RecoveryCause {
 
 struct RecoverySource<'a> {
     owner: &'a str,
-    call_id: &'a str,
     artifact_id: Option<&'a str>,
     canonical_sha256: Option<&'a str>,
     canonical_bytes: Option<u64>,
@@ -407,7 +406,6 @@ async fn include_clipped_read(
     })?;
     let source = RecoverySource {
         owner: thread_id,
-        call_id: &entry.call_id,
         artifact_id: packet.get("artifact_id").and_then(Value::as_str),
         canonical_sha256: packet.get("source_sha256").and_then(Value::as_str),
         canonical_bytes: packet.get("canonical_bytes").and_then(Value::as_u64),
@@ -525,7 +523,6 @@ async fn recover_compacted_read(
 ) -> Result<String, RecoveryFailure> {
     let source = RecoverySource {
         owner: thread_id,
-        call_id,
         artifact_id: recovery["artifact_id"].as_str(),
         canonical_sha256: recovery["canonical_sha256"].as_str(),
         canonical_bytes: recovery["canonical_bytes"].as_u64(),
