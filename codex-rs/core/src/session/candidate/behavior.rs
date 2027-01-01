@@ -107,7 +107,6 @@ pub(super) struct Required {
 }
 
 /// The files that have to run, as they are now.
-#[derive(Default)]
 struct Files {
     observed: Vec<Observed>,
     /// With the error of the last try.
@@ -183,7 +182,8 @@ impl Required {
             }
             Files { observed, unreadable }
         });
-        observed.await.unwrap_or_default()
+        // Nothing read is not the same as nothing to read.
+        observed.await.unwrap_or_else(|error| Files { observed: Vec::new(), unreadable: vec![error.to_string()] })
     }
 
     /// The files that a run can cover.

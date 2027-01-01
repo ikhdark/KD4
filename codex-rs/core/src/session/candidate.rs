@@ -49,7 +49,8 @@ pub(crate) struct PlanObserved;
 #[derive(Default)]
 struct Inherited {
     finished: Option<String>,
-    /// The last turn of this work ended without an answer, so what comes next is about it.
+    /// The last turn of this work ended without an answer, so what comes next, unless it asks
+    /// something, is about it.
     was_cut_off: bool,
     work: Arc<UnfinishedWork>,
 }

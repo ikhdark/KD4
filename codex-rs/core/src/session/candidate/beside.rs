@@ -56,12 +56,13 @@ pub(crate) async fn remember_start(
         TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => true,
         TurnInput::AdditionalContext { .. } | TurnInput::InternalResponseItem(_) => false,
     });
-    if !user_message || other_work || turn.extension_data.get::<super::Inherited>().is_some_and(|work| work.was_cut_off) {
+    if !user_message || other_work {
         return;
     }
     let has_question = input.iter().any(|input| matches!(input, TurnInput::UserInput { content, .. }
         if content.iter().any(|part| matches!(part, UserInput::Text { text, .. } if asks(text)))));
-    if has_question || !was_asked(session).await {
+    let was_cut_off = turn.extension_data.get::<super::Inherited>().is_some_and(|work| work.was_cut_off);
+    if has_question || !was_cut_off && !was_asked(session).await {
         turn.extension_data.insert(Untouched { plan_progress: plan.map(|plan| plan.progress_revision.clone()) });
     }
 }
