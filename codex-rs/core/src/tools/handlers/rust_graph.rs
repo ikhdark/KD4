@@ -28,7 +28,7 @@ use crate::tools::source_graph::ask;
 
 const DESCRIPTION: &str = concat!(
     "List every name in the Rust sources of a Cargo workspace that nothing declares, over all packages at once, grouped by cause, as the files are on disk and without compiling. ",
-    "Run it before a build that follows edits in several files. ",
+    "After a patch and after a failed build KD4 reports it by itself. ",
     "Method calls, trait bounds, types and borrows are not resolved, and names in macro input are not reported. ",
     "An empty missing list does not show that the code compiles.",
 );

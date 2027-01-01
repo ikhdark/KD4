@@ -535,6 +535,9 @@ impl Session {
                 .await?;
             phases.mark("session_configured_mcp");
             sess.schedule_startup_prewarm().await;
+            if !session_configuration.session_source.is_non_root_agent() {
+                crate::tools::handlers::index_project_history(&sess, config.cwd.to_path_buf());
+            }
             let session_start_source = match &initial_history {
                 InitialHistory::Resumed(_) => codex_hooks::SessionStartSource::Resume,
                 InitialHistory::New | InitialHistory::Forked(_) => {

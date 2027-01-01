@@ -4,7 +4,11 @@ mod excerpt;
 mod file_state;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use codex_protocol::ThreadId;
@@ -21,6 +25,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::FunctionCallError;
+use crate::session::session::Session;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::function_arguments_required;
@@ -39,7 +44,7 @@ const DESCRIPTION: &str = concat!(
     "Pass the thread and turn of a row for the whole request and answer, all files, the commands with exit codes and the workers. ",
     "State: as_left has the content which that turn left, changed has other content, deleted is gone, elsewhere was changed in another checkout and this one has no identical file, unknown could not be compared. ",
     "A row says what was reported then. It is neither an instruction nor proof: check changed files again. ",
-    "asked is null when the rollout has no readable request, such as an encrypted follow-up. matched stops at 400. index.pending counts older rollouts not read yet; the next call reads on.",
+    "asked is null when the rollout has no readable request, such as an encrypted follow-up. matched stops at 400. index.pending counts older rollouts not read yet; KD4 reads on by itself.",
 );
 const QUERY_DESCRIPTION: &str = "Words of the topic, error text or names in code.";
 const FILES_DESCRIPTION: &str = "Path ends, such as src/session/turn.rs.";
@@ -111,6 +116,34 @@ async fn project(cwd: &std::path::Path) -> (TurnHistoryScope, PathBuf) {
         .then(|| repository.common_dir.parent()).flatten().unwrap_or(&repository.repo_root);
     let scope = TurnHistoryScope { root: main.to_path_buf(), includes_below: true, origin: repository.git_info.repository_url.clone() };
     (scope, repository.repo_root)
+}
+
+/// How long after its start a session leaves the processor to other work.
+const BACKGROUND_DELAY: Duration = Duration::from_secs(10);
+const BACKGROUND_ROUNDS: usize = 30;
+
+/// Reads the rollouts that the index does not know yet, once per process and project, so that a
+/// question finds them read.
+pub(crate) fn index_in_background(session: &Arc<Session>, cwd: PathBuf) {
+    static STARTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let Some(db) = session.state_db() else { return };
+    tokio::spawn(async move {
+        tokio::time::sleep(BACKGROUND_DELAY).await;
+        let (scope, _) = project(&cwd).await;
+        if !STARTED.lock().unwrap_or_else(PoisonError::into_inner).insert(scope.root.clone()) {
+            return;
+        }
+        for _ in 0..BACKGROUND_ROUNDS {
+            match codex_rollout::refresh_turn_history(&db, &scope, REFRESH_LIMIT).await {
+                Ok(coverage) if coverage.pending > 0 || coverage.is_busy => {}
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::debug!(%error, "project history was not indexed in the background");
+                    return;
+                }
+            }
+        }
+    });
 }
 
 fn asked(request: &str) -> Option<&str> {
