@@ -20,11 +20,7 @@ pub struct PlanToolOutput {
     pub(super) effect: PlanUpdateEffect,
     pub(super) revision: String,
     pub(super) lineage: Arc<crate::plan_store::PlanLineage>,
-    /// Delegation rows the request named in `resolve`; the rest of it was applied.
-    pub(super) resolve_skipped: Vec<String>,
     pub(super) delegations: crate::plan_store::PlanDelegationObservations,
-    /// Items of the previous answer that the new plan does not track.
-    pub(super) previous_answer: Option<JsonValue>,
     pub(super) verification_gap: Option<String>,
     /// The gap still keeps a tool-owned answer from being delivered.
     pub(super) gap_holds_answer: bool,
@@ -51,9 +47,6 @@ impl PlanToolOutput {
         if let Some(states) = self.lineage.step_states(&self.current_plan) {
             result["step_states"] = serde_json::json!(states);
         }
-        if let Some(items) = &self.previous_answer {
-            result["previous_answer"] = items.clone();
-        }
         let inventory = self.lineage.inventory();
         if !inventory.is_empty() {
             result["inventory"] = serde_json::json!(inventory);
@@ -69,12 +62,6 @@ impl PlanToolOutput {
             } else if !remaining.operations.is_empty() {
                 result["obligations"]["remaining_operations"] = serde_json::json!(remaining.operations);
             }
-        }
-        if !self.resolve_skipped.is_empty() {
-            result["resolve_skipped"] = serde_json::json!({
-                "ids": self.resolve_skipped,
-                "reason": crate::plan_store::DELEGATION_ROWS_NOT_RESOLVED,
-            });
         }
         if let Some(gap) = &self.verification_gap {
             result["verification_gap"] = gap.as_str().into();

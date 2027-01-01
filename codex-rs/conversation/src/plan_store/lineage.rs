@@ -126,10 +126,15 @@ impl PlanLineage {
 
     /// Routes stay beside the text, never in durable scope or completion state.
     pub fn remaining_requirement_view<'a>(&'a self, plan: &UpdatePlanArgs) -> RemainingRequirements<'a> {
-        let (text, operations) = self.unrepresented_requirements(plan)
-            .map(|row| ((row.id, row.text), (row.id, row.operation)))
-            .unzip();
-        RemainingRequirements { text, operations }
+        let mut view = RemainingRequirements { text: BTreeMap::new(), operations: BTreeMap::new() };
+        for row in self.unrepresented_requirements(plan) {
+            view.text.insert(row.id, row.text);
+            // What steps carry closes with them, so it asks for nothing.
+            if row.operation.next_operation != NextOperation::Resolve {
+                view.operations.insert(row.id, row.operation);
+            }
+        }
+        view
     }
 
     /// Open obligations that no checklist row shows. Every consumer projects
@@ -329,39 +334,32 @@ impl PlanLineage {
     pub(super) fn update_statuses(&mut self, plan: &UpdatePlanArgs) {
         // Aggregate actual edges once, rather than scanning every step for
         // every historical requirement (including no-longer-active history).
-        let mut states = HashMap::<String, (bool, bool, bool, bool)>::new();
+        let mut states = HashMap::<String, (bool, bool)>::new();
         for step in &plan.plan {
             let step_id = self.step_id(&step.step);
             for id in self.step_requirements.get(&step_id).into_iter().flatten() {
-                let Some(requirement) = self.requirements.get(id).filter(|r| r.inventory.is_none() && !r.is_input(id)) else {
+                if self.requirements.get(id).is_none_or(|r| r.inventory.is_some() || r.is_input(id)) {
                     continue;
-                };
+                }
                 let state = states
                     .entry(id.clone())
-                    .or_insert((true, false, true, false));
+                    .or_insert((true, false));
                 state.0 &= step.status == StepStatus::Completed;
-                state.1 |= step.status == StepStatus::InProgress;
-                state.2 &= step.step == requirement.text;
-                state.3 |= step.status == StepStatus::Completed && step.step != requirement.text;
+                state.1 |= step.status != StepStatus::Pending;
             }
         }
-        for (id, (completed, in_progress, same_text, renamed_completion)) in states {
-            if !completed {
-                self.resolved_requirements.remove(&id);
-            }
+        for (id, (completed, begun)) in states {
             #[expect(
                 clippy::expect_used,
                 reason = "states contains only existing requirements; the map is unchanged while aggregating"
             )]
             let requirement = self.requirements.get_mut(&id).expect("known requirement");
             requirement.status =
-                // A completed obligation stays completed across a completed
-                // continuation, even when the checklist text changes. Pending
-                // descendants still reopen it and unresolved renames still need resolve.
-                if completed && (same_text || requirement.status == StepStatus::Completed
-                    || self.resolved_requirements.contains(&id)) {
+                // The caller said which steps carry it on. When all of those are done, so is it,
+                // whatever text they have now. An unfinished one reopens it.
+                if completed {
                     StepStatus::Completed
-                } else if in_progress || renamed_completion {
+                } else if begun {
                     StepStatus::InProgress
                 } else {
                     StepStatus::Pending
@@ -407,6 +405,7 @@ pub struct PlanLineage {
     pub(super) step_requirements: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) step_identities: BTreeMap<String, String>,
+    /// Closed by hand in earlier versions. Kept so that old plans still read and hash the same.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) resolved_requirements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

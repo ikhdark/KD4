@@ -31,7 +31,7 @@ const INLINE_ROWS: usize = 8;
 /// Sent once for all rows that take a disposition. It does not count toward the limits above, so
 /// it never displaces a row.
 const DISPOSITION_CALL: &str =
-    "tools.update_plan({expected_revision:<plan_revision>,inventory:{dispositions:[{id:<open obligation ID>,status,evidence:<1-2048 bytes>}]}})";
+    "tools.update_plan({inventory:{dispositions:[{id:<open obligation ID>,status,evidence:<1-2048 bytes>}]}})";
 const FOLLOW_REPAIR_INVENTORY: &str = concat!(
     "Read the retained plan rows and steps. Follow each selector's continuation until rows_exhausted. ",
     "If a row exceeds the read budget, follow read_bytes and its continuations for the exact JSON. ",

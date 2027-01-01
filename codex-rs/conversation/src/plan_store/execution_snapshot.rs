@@ -19,14 +19,13 @@ use super::step_graph::StepStates;
 use crate::plan_store::repair_rows::quoted_step;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
-    "Finish unfinished_steps, then set them completed: set[].step_id with plan_revision as expected_revision. ",
+    "Finish unfinished_steps, then set them completed by set[].step_id. ",
     "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
     "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first. ",
     "open_obligations are what completed steps alone do not close; next_operation says how. ",
-    "resolve: name the ID in update_plan.resolve, at the earliest in the call that completes its unfinished_step_ids. ",
-    "plan.continues: carry the exact ID in a new or replacement step; do not resolve it. ",
-    "inventory.dispositions: use the qualified ID, in a separate update and only with the required evidence. ",
-    "What the user no longer wants: name its IDs in withdrawn (root only), with the user's own words. ",
+    "plan.continues: carry the exact ID in a new or replacement step. ",
+    "inventory.dispositions: use the qualified ID, only with the required evidence. ",
+    "What the user no longer wants: name its IDs in withdrawn (root only). ",
     "Recover missing lineage from the plan owner; if unavailable, report the gap. No route grants permission or proves closure.",
 );
 
@@ -102,6 +101,7 @@ pub struct PlanExecutionSnapshot {
     pub step_states: Option<Arc<StepStates>>,
     /// Open obligations that no open step carries, such as delegated work.
     open_beside_steps: bool,
+    input_while_open: bool,
     /// The step in progress: its position, ID and shortened text.
     pub active_step: Option<(usize, String, String)>,
     repair_lineage: Arc<PlanLineage>,
@@ -129,6 +129,20 @@ impl PlanExecutionSnapshot {
             && self.step_states.as_ref().is_some_and(|states| states.ready.is_empty() && !states.blocked.is_empty())
     }
 
+    /// The step in progress, when it is all that is left: a finished answer completes it. None when
+    /// the user wrote while the plan was open, because those messages have to be accounted for.
+    pub fn last_open_step(&self) -> Option<&str> {
+        let states = self.step_states.as_deref();
+        let mut open = self.repair_steps.iter().enumerate()
+            .filter(|(index, (_, status))| *status != StepStatus::Completed
+                && !states.is_some_and(|states| states.is_parent(*index)));
+        let (index, (id, status)) = open.next()?;
+        (open.next().is_none() && *status == StepStatus::InProgress
+            && !self.open_beside_steps && !self.input_while_open
+            && states.and_then(|states| states.block(index)).is_none())
+            .then_some(id.as_str())
+    }
+
     /// Complete current inventory for a refused answer or seal: the unfinished
     /// steps, and the obligations that completing them does not close. This is
     /// a correction locator, not a request to close every listed row.
@@ -144,19 +158,9 @@ impl PlanExecutionSnapshot {
         let unfinished_steps = self.repair_steps.iter().enumerate()
             .filter(|(_, (_, status))| *status != StepStatus::Completed)
             .filter_map(|(index, (id, status))| {
+                // Whatever this step carries closes with it.
                 for requirement in self.repair_lineage.step_requirements.get(id).into_iter().flatten() {
-                    if self.repair_lineage.requirements.get(requirement)
-                        .is_some_and(|own| self.repair_lineage.step_id(&own.text) == *id)
-                    {
-                        rows.remove(requirement);
-                    } else if let Some(row) = rows.get_mut(requirement) {
-                        if row["unfinished_step_ids"].is_null() {
-                            row["unfinished_step_ids"] = json!([]);
-                        }
-                        if let Some(ids) = row["unfinished_step_ids"].as_array_mut() {
-                            ids.push(json!(id));
-                        }
-                    }
+                    rows.remove(requirement);
                 }
                 let states = self.step_states.as_deref();
                 let block = states.and_then(|states| states.block(index));
@@ -235,6 +239,7 @@ impl PlanStore {
                     has_steps: !plan.plan.is_empty(),
                     step_states: states.map(Arc::new),
                     open_beside_steps,
+                    input_while_open: current.input_while_open,
                     active_step: plan.plan.iter().enumerate()
                         .find(|(_, step)| step.status == StepStatus::InProgress)
                         .map(|(index, step)| (index, lineage.step_id(&step.step), quoted_step(&step.step))),
