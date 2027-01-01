@@ -27,6 +27,8 @@ const EXEC_OUTPUT_STREAMS_COMPLETE_DESCRIPTION: &str =
     "True only when both entire streams are available separately without loss. False means merged (for example PTY), partial, oversized, or undecodable streams; never parse output as a substitute for exact stdout.";
 const EXEC_OUTPUT_LIVE_SHUTDOWN_DESCRIPTION: &str =
     "Process-owner cancellation disposition, independent of root exit and descendant cleanup evidence. Uncertain/requested shutdown retains recovery custody.";
+const EXEC_OUTPUT_IDLE_DESCRIPTION: &str =
+    "How long the whole process tree has used practically no CPU or disk. 0 means that it works. Absent if not measured.";
 const EXEC_OUTPUT_CHUNK_ID_DESCRIPTION: &str =
     "Chunk identifier included when the response reports one.";
 const EXEC_OUTPUT_WALL_TIME_SECONDS_DESCRIPTION: &str =
@@ -206,6 +208,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                         "type": "object",
                         "properties": {
                             "silent_for_ms": {"type": "integer", "minimum": 0},
+                            "idle_for_ms": {"type": "integer", "minimum": 0, "description": EXEC_OUTPUT_IDLE_DESCRIPTION},
                             "reason": {"enum": ExecObservationReason::ALL},
                             "process_exited": {"type": "boolean"},
                             "termination_requested": {"type": "boolean"}

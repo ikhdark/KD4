@@ -3,6 +3,7 @@
 #![allow(clippy::module_inception)]
 
 pub(super) mod events;
+mod idle;
 mod output;
 pub(super) mod shutdown_receipt;
 mod termination;
@@ -69,6 +70,7 @@ pub(crate) struct UnifiedExecProcess {
     cancellation_token: CancellationToken,
     silent_for_ms: AtomicU64,
     silence_notice_at: StdMutex<Option<std::time::Instant>>,
+    idle: StdMutex<idle::IdleSpell>,
     stdin_closed: AtomicBool,
     termination_lock: Semaphore,
     output_drained: CancellationToken,
@@ -161,6 +163,7 @@ impl UnifiedExecProcess {
             cancellation_token,
             silent_for_ms: AtomicU64::new(0),
             silence_notice_at: StdMutex::new(None),
+            idle: StdMutex::default(),
             stdin_closed: AtomicBool::new(false),
             termination_lock: Semaphore::new(1),
             output_drained,

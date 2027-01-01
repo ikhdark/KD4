@@ -118,10 +118,12 @@ function installCommandCollection({
   const maxEvidenceBytes = 4 * 1024 * 1024;
   const maxObservations = 256;
   const unattendedCollectionMs = 60 * 60 * 1000;
-  // Working builds and runs can be quiet for 15 minutes or more. A stuck command
-  // must not hold the caller for the whole unattended budget.
-  const silentCollectionMs = 20 * 60 * 1000;
-  const stillSilent = "no command output for 20 minutes, so this wait ended; the command still runs and may be stuck. Check what it waits for, then resume the retained handle or stop it";
+  // A silent compiler is worth the whole budget, a tree that does nothing is not. Only the
+  // caller can tell a hung command from one that waits for a good reason.
+  const idleHandbackMs = 300_000;
+  // The owner measures idleness in steps of this length.
+  const idleStepMs = 15_000;
+  const idleCommand = ms => `command still runs but printed nothing, and its process tree used practically no CPU or disk for ${Math.floor(ms / 1000)} s; find out what it waits for, end it, or call await_command(error.evidence.terminal) to allow twice as long`;
   // One exit code, or every code that answers the question. Windows DWORDs
   // surface as signed i32, so compare in that form.
   function expectedExitCodes(expected) {
@@ -148,6 +150,7 @@ function installCommandCollection({
       const deadline = started + commandWindowMs;
       const unattendedDeadline = started + unattendedCollectionMs;
       let unattended = true;
+      let idleLimitMs;
       const observations = [];
       const streamParts = [[], []], streamEnds = [0, 0];
       let streamsExact = true;
@@ -380,9 +383,11 @@ function installCommandCollection({
         const silent =
           !exited &&
           current.session_capabilities.observation?.reason === ExecObservationReason.NoOutputObserved;
-        const silenceLeft = silent
-          ? silentCollectionMs - Math.min(current.session_capabilities.observation.silent_for_ms, now() - started)
-          : Infinity;
+        const idleMs = silent ? current.session_capabilities.observation.idle_for_ms ?? 0 : 0;
+        // A resumed wait starts with idleness that its caller already knows of.
+        idleLimitMs ??= Math.max(idleHandbackMs, launch === undefined ? 2 * idleMs : 0);
+        if (idleMs >= idleLimitMs)
+          reject(idleCommand(idleMs), evidence, ToolFailureCode.TimedOut);
         if (observations.length >= maxObservations)
           reject("command observation limit reached", evidence);
         try {
@@ -393,7 +398,8 @@ function installCommandCollection({
           // Renew only the observation window. The monotonic deadline, byte
           // and observation limits, owner, and exact stream cursors span them all.
           const remaining = Math.min(commandWindowMs,
-            Math.floor(Math.min(unattended ? unattendedDeadline : deadline, now() + silenceLeft) - now()));
+            Math.floor((unattended ? unattendedDeadline : deadline) - now()),
+            idleMs > 0 ? Math.max(idleStepMs, idleLimitMs - idleMs) : commandWindowMs);
           if (remaining <= 0) {
             // Record the expired collection budget with the native owner.
             // This acknowledgement does not poll, drain, or touch the process.
@@ -412,7 +418,7 @@ function installCommandCollection({
               evidence.wait_timeout_acknowledgement_error = cause?.tool_failure ?? String(cause);
             }
             reject(
-              silenceLeft < 1 ? stillSilent : silent
+              silent
                 ? "command wait budget reached with no output observed; inspect and resume the retained handle"
                 : "command wait budget reached; inspect and resume the retained handle",
               evidence, ToolFailureCode.TimedOut,

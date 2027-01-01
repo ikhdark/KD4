@@ -131,6 +131,28 @@ impl JobObject {
     }
 
     pub(crate) fn usage(&self) -> Option<crate::process::TreeUsage> {
+        let accounting = self.accounting()?;
+        Some(crate::process::TreeUsage {
+            written_bytes: accounting.IoInfo.WriteTransferCount,
+            processes: accounting.BasicInfo.TotalProcesses,
+        })
+    }
+
+    /// What every process of the job has done so far, including those that still run.
+    pub(crate) fn activity(&self) -> Option<crate::process::TreeActivity> {
+        let accounting = self.accounting()?;
+        let (basic, io) = (&accounting.BasicInfo, &accounting.IoInfo);
+        // SAFETY: Windows fills the 64-bit view of both totals.
+        let ticks = unsafe { [*basic.TotalUserTime.QuadPart(), *basic.TotalKernelTime.QuadPart()] };
+        Some(crate::process::TreeActivity::new(
+            ticks.into_iter().map(i64::unsigned_abs).fold(0, u64::saturating_add),
+            [io.ReadTransferCount, io.WriteTransferCount, io.OtherTransferCount]
+                .into_iter().fold(0, u64::saturating_add),
+            basic.TotalProcesses,
+        ))
+    }
+
+    fn accounting(&self) -> Option<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION> {
         // SAFETY: The integer-only structure is valid when zeroed. This owner
         // retains both the job and the exact accounting output for the query.
         let mut accounting: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -143,10 +165,7 @@ impl JobObject {
                 std::ptr::null_mut(),
             )
         };
-        (queried != 0).then_some(crate::process::TreeUsage {
-            written_bytes: accounting.IoInfo.WriteTransferCount,
-            processes: accounting.BasicInfo.TotalProcesses,
-        })
+        (queried != 0).then_some(accounting)
     }
 
     fn custody_diagnostic(&self, phase: JobCustodyPhase, flags: u32) -> Option<JobCustodyDiagnostic> {

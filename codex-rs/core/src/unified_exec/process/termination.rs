@@ -3,6 +3,8 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use super::UnifiedExecProcess;
+use super::idle::IdleSpell;
+use super::idle::SAMPLE_INTERVAL;
 use tokio::time::Duration;
 use codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED;
 
@@ -22,6 +24,8 @@ impl UnifiedExecProcess {
             let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(last_output_at) + timeout);
             tokio::pin!(deadline);
             let mut notice_armed = true;
+            let mut samples = tokio::time::interval(SAMPLE_INTERVAL);
+            samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
@@ -34,6 +38,7 @@ impl UnifiedExecProcess {
                         if let Some(process) = process.upgrade() {
                             process.silent_for_ms.store(0, Ordering::Release);
                             *process.silence_notice_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            *process.idle_spell() = IdleSpell::default();
                         }
                         deadline.as_mut().reset(tokio::time::Instant::from_std(last_output_at) + timeout);
                         notice_armed = true;
@@ -62,6 +67,18 @@ impl UnifiedExecProcess {
                         drop(output_buffer);
                         process.output_notify.notify_waiters();
                         process.interaction_requested.notify_waiters();
+                        samples.reset_immediately();
+                    }
+                    // A command that prints shows by itself that it works.
+                    _ = samples.tick(), if !notice_armed => {
+                        let Some(process) = process.upgrade() else {
+                            return;
+                        };
+                        if process.has_exited() || process.termination_was_requested() {
+                            return;
+                        }
+                        let activity = process.process_handle.tree_activity();
+                        process.idle_spell().sample(std::time::Instant::now(), activity);
                     }
                 }
             }
@@ -72,6 +89,10 @@ impl UnifiedExecProcess {
         } else {
             tokio::spawn(watchdog);
         }
+    }
+
+    fn idle_spell(&self) -> std::sync::MutexGuard<'_, IdleSpell> {
+        self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Publish one cause and disposition together. Prefer a native exit
@@ -220,6 +241,9 @@ impl UnifiedExecProcess {
             observation: (silent_for_ms != 0).then_some(
                 crate::tools::context::ExecSilenceObservation {
                     silent_for_ms,
+                    idle_for_ms: self.idle_spell().idle_for()
+                        .filter(|_| running)
+                        .map(|idle| u64::try_from(idle.as_millis()).unwrap_or(u64::MAX)),
                     reason: crate::tools::context::ExecObservationReason::NoOutputObserved,
                     process_exited: !running,
                     termination_requested: self.termination_was_requested(),

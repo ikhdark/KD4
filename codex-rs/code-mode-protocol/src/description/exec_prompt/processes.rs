@@ -99,6 +99,8 @@ const COMPARE_DESIGNS: &str = concat!(
 const COMMAND_BOUNDARY: &str = concat!(
     "For long noninteractive work await_command retains the same live handle and accumulated observations across wait windows; no custom poll loop. ",
     "Silence is live progress metadata in session_capabilities.observation, not output or a request to restart. ",
+    "Its idle_for_ms is how long the whole process tree has used practically no CPU or disk; 0 means that it works. ",
+    "After five idle minutes collection stops with the live handle: find out what the command waits for, end it, or resume to allow twice as long. ",
     "Wait and stall limits do not terminate commands. ",
     "For an authorized hard limit, set runtime_timeout_ms on launch; inspect error and shutdown for confirmation, not exit code 124. ",
     "Resume the owned handle; readiness and exit observation are not collected success. ",
@@ -120,7 +122,7 @@ pub(super) fn processes() -> serde_json::Value {
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",
         "run_command": concat!(
             "await run_command(execArgs, options?) launches one noninteractive command (no pipe_stdin or tty) and collects it; options are those of await_command. await await_command(r, {expected_exit_code?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",
-            "Both return {terminal,observations,exit_code,ok,success,output}, with stdout, stderr and streams_complete when exact. Unattended non-TTY commands with closed input continue across 300-second windows for up to 1 hour, or until 20 minutes pass without output; other commands get 300 seconds. ",
+            "Both return {terminal,observations,exit_code,ok,success,output}, with stdout, stderr and streams_complete when exact. Unattended non-TTY commands with closed input continue across 300-second windows for up to 1 hour, or until their process tree has been idle for 5 minutes; other commands get 300 seconds. ",
             "4 MiB bounds the evidence, not the display. output is the whole transcript when terminal.retained_output_complete is true, otherwise the observed display text; output_reduced:true means a part of it was reduced, so never parse it as JSON or JSONL."
         ),
         "outcomes": concat!(

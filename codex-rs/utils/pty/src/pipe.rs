@@ -408,6 +408,7 @@ fn finish_pipe_process_setup(
         let _ = tokio::task::spawn_blocking(finish_exit).await;
     });
 
+    let job = managed.conpty_job();
     let handle = ProcessHandle::new(
         writer_tx,
         Box::new(PipeChildTerminator {
@@ -424,6 +425,7 @@ fn finish_pipe_process_setup(
     )
     .with_output_capture(capture)
     .with_programs(programs)
+    .with_job(&job)
     .with_stdin_close_request(stdin_close_tx)
     .with_stdin_close_receipt(stdin_receipt_rx);
 

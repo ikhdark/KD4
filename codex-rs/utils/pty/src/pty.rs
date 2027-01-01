@@ -281,6 +281,7 @@ fn finish_pty_setup(
         crate::process::release_pty_handles(&wait_pty_handles);
     });
 
+    let activity_job = job.clone();
     let handle = ProcessHandle::new(
         writer_tx,
         Box::new(PtyChildTerminator(killer)),
@@ -294,6 +295,10 @@ fn finish_pty_setup(
     )
     .with_output_capture(capture)
     .with_programs(programs);
+    let handle = match &activity_job {
+        Some(job) => handle.with_job(job),
+        None => handle,
+    };
 
     SpawnedProcess {
         session: handle,

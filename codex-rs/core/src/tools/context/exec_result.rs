@@ -47,6 +47,10 @@ pub struct ExecSessionCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ExecSilenceObservation {
     pub silent_for_ms: u64,
+    /// How long the whole process tree has used practically no processor time or disk. Zero
+    /// while it works. Absent where that was not measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_for_ms: Option<u64>,
     pub reason: ExecObservationReason,
     pub process_exited: bool,
     pub termination_requested: bool,

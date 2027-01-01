@@ -40,6 +40,7 @@ pub use managed_process::install_managed_root_admission_reclaimer;
 pub use process::OutputCapture;
 pub use process::TREE_SHUTDOWN_UNCONFIRMED;
 pub use process::ProcessResources;
+pub use process::TreeActivity;
 pub use process::only_printed;
 /// Handle for interacting with a spawned process (PTY or pipe).
 pub use process::ProcessHandle;

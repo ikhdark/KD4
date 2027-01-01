@@ -93,6 +93,8 @@ pub(crate) type SharedPtyHandles = Arc<StdMutex<Option<ConPtyTerminal>>>;
 pub type StdinCloseResult = Result<(), (io::ErrorKind, String)>;
 pub type StdinCloseReceipt = tokio::sync::watch::Receiver<Option<StdinCloseResult>>;
 
+mod activity;
+pub use activity::TreeActivity;
 mod resources;
 pub use resources::ProcessResources;
 pub use resources::only_printed;
@@ -135,6 +137,8 @@ pub struct ProcessHandle {
     stdin_close_receipt: Option<StdinCloseReceipt>,
     output_capture: OutputCapture,
     programs: Option<Arc<crate::JobPrograms>>,
+    // Never custody: the job must still close with its last owner.
+    job: std::sync::Weak<crate::JobObject>,
     writer_tx: StdMutex<Option<crate::StdinSender>>,
     killer: StdMutex<Option<Box<dyn ChildTerminator>>>,
     reader_handle: StdMutex<Option<JoinHandle<()>>>,
@@ -184,6 +188,7 @@ impl ProcessHandle {
             stdin_close_receipt: None,
             output_capture: OutputCapture::default(),
             programs: None,
+            job: std::sync::Weak::new(),
             writer_tx: StdMutex::new(Some(writer_tx)),
             killer: StdMutex::new(Some(killer)),
             reader_handle: StdMutex::new(Some(reader_handle)),
@@ -206,6 +211,16 @@ impl ProcessHandle {
     pub(crate) fn with_programs(mut self, programs: Option<Arc<crate::JobPrograms>>) -> Self {
         self.programs = programs;
         self
+    }
+
+    pub(crate) fn with_job(mut self, job: &Arc<crate::JobObject>) -> Self {
+        self.job = Arc::downgrade(job);
+        self
+    }
+
+    /// What the whole tree has done so far. Absent once its job is released.
+    pub fn tree_activity(&self) -> Option<TreeActivity> {
+        self.job.upgrade()?.activity()
     }
 
     /// Every program that runs in its tree. Absent if nobody asked for it when it was started.
