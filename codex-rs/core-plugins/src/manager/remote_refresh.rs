@@ -12,7 +12,11 @@ use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tracing::warn;
+
+const SYNC_RETRY_PAUSES: [Duration; 3] =
+    [Duration::from_secs(30), Duration::from_secs(2 * 60), Duration::from_secs(10 * 60)];
 
 struct RemoteInstalledPluginsCacheRefreshRequest {
     service_config: RemotePluginServiceConfig,
@@ -114,6 +118,19 @@ impl PluginsManager {
         auth: Option<CodexAuth>,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
+        self.start_remote_bundle_sync(config, auth, on_effective_plugins_changed, &SYNC_RETRY_PAUSES);
+    }
+
+    /// Repeats the sync for the same account after a failure that may heal, unless
+    /// another sync was started in the meantime.
+    fn start_remote_bundle_sync(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<CodexAuth>,
+        on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+        retry_pauses: &'static [Duration],
+    ) {
+        let run = self.remote_bundle_sync_runs.fetch_add(1, Ordering::AcqRel) + 1;
         let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
         let ticket = self.begin_remote_installed_plugins_fetch();
         let service_config = remote_plugin_service_config(config);
@@ -137,6 +154,25 @@ impl PluginsManager {
                 }
             })
         };
+        let on_incomplete = retry_pauses.split_first().map(|(pause, later_pauses)| {
+            let manager = Arc::downgrade(self);
+            let config = config.clone();
+            let auth = auth.clone();
+            let callback = on_effective_plugins_changed.clone();
+            Arc::new(move || {
+                let (manager, config) = (manager.clone(), config.clone());
+                let (auth, callback) = (auth.clone(), callback.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(*pause).await;
+                    if let Some(manager) = manager.upgrade()
+                        && manager.remote_bundle_sync_runs.load(Ordering::Acquire) == run
+                        && manager.remote_installed_plugins_cache_generation.load(Ordering::Acquire) == generation
+                    {
+                        manager.start_remote_bundle_sync(&config, auth, callback, later_pauses);
+                    }
+                });
+            }) as Arc<dyn Fn() + Send + Sync>
+        });
         let on_installed_snapshot = {
             let manager = Arc::clone(self);
             let service_config = service_config.clone();
@@ -170,8 +206,11 @@ impl PluginsManager {
             self.codex_home.clone(),
             service_config,
             auth,
-            Some(on_local_cache_changed),
-            Some(on_installed_snapshot),
+            crate::remote::SyncListeners {
+                on_local_cache_changed: Some(on_local_cache_changed),
+                on_incomplete,
+                on_installed_snapshot: Some(on_installed_snapshot),
+            },
         );
     }
 

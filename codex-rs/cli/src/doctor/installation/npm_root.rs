@@ -13,7 +13,7 @@ use super::super::DoctorCheck;
 const NPM_COMMAND: &str = "npm.cmd";
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::doctor) enum NpmRootCheck {
+pub(super) enum NpmRootCheck {
     Match {
         package_root: PathBuf,
     },
@@ -25,13 +25,8 @@ pub(in crate::doctor) enum NpmRootCheck {
     NpmUnavailable(String),
 }
 
-pub(in crate::doctor) enum NpmCheckContext {
-    Installation,
-    Updates,
-}
-
 impl NpmRootCheck {
-    pub(in crate::doctor) fn apply(self, check: &mut DoctorCheck, context: NpmCheckContext) {
+    pub(super) fn apply(self, check: &mut DoctorCheck) {
         let summary = match self {
             Self::Match { package_root } => {
                 check
@@ -56,12 +51,7 @@ impl NpmRootCheck {
                 check
                     .details
                     .push(format!("npm package root: {}", npm_package_root.display()));
-                match context {
-                    NpmCheckContext::Installation => {
-                        "The npm global prefix targets a different installation; use matched KD4 packages"
-                    }
-                    NpmCheckContext::Updates => "update would target a different npm install",
-                }
+                "The npm global prefix targets a different installation; use matched KD4 packages"
             }
             Self::MissingPackageRoot => {
                 check.status = check.status.max(CheckStatus::Warning);
@@ -69,29 +59,19 @@ impl NpmRootCheck {
                     "Reinstall or update Codex so the JS shim provides CODEX_MANAGED_PACKAGE_ROOT."
                         .to_string(),
                 );
-                match context {
-                    NpmCheckContext::Installation => {
-                        "npm-managed launch is missing package-root provenance"
-                    }
-                    NpmCheckContext::Updates => "npm update target could not be proven",
-                }
+                "npm-managed launch is missing package-root provenance"
             }
             Self::NpmUnavailable(error) => {
                 check.status = check.status.max(CheckStatus::Warning);
                 check.details.push(format!("npm root -g failed: {error}"));
-                match context {
-                    NpmCheckContext::Installation => {
-                        "npm-managed launch could not inspect npm global root"
-                    }
-                    NpmCheckContext::Updates => "npm update target could not be inspected",
-                }
+                "npm-managed launch could not inspect npm global root"
             }
         };
         check.summary = summary.to_string();
     }
 }
 
-pub(in crate::doctor) fn npm_global_root_check() -> NpmRootCheck {
+pub(super) fn npm_global_root_check() -> NpmRootCheck {
     let Some(running_package_root) = env::var_os("CODEX_MANAGED_PACKAGE_ROOT").map(PathBuf::from)
     else {
         return NpmRootCheck::MissingPackageRoot;

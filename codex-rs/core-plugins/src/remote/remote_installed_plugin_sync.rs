@@ -1,3 +1,5 @@
+//! Owns when remote plugin bundles are synchronized, and who learns the result.
+
 use super::RemoteInstalledPlugin;
 use super::RemotePluginCatalogError;
 use super::RemotePluginServiceConfig;
@@ -30,6 +32,7 @@ static REMOTE_PLUGIN_CACHE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Wea
     OnceLock::new();
 
 type LocalCacheChanged = Arc<dyn Fn() + Send + Sync + 'static>;
+type SyncIncomplete = Arc<dyn Fn() + Send + Sync + 'static>;
 type InstalledSnapshotAccepted = Arc<dyn Fn(Option<Vec<RemoteInstalledPlugin>>) + Send + Sync + 'static>;
 type RemoteInstalledPluginBundleSyncResult =
     Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError>;
@@ -82,9 +85,11 @@ struct SyncRequest {
 }
 
 #[derive(Default)]
-struct SyncListeners {
-    on_local_cache_changed: Option<LocalCacheChanged>,
-    on_installed_snapshot: Option<InstalledSnapshotAccepted>,
+pub(crate) struct SyncListeners {
+    pub(crate) on_local_cache_changed: Option<LocalCacheChanged>,
+    /// A download or an inventory read failed in a way that another pass may heal.
+    pub(crate) on_incomplete: Option<SyncIncomplete>,
+    pub(crate) on_installed_snapshot: Option<InstalledSnapshotAccepted>,
 }
 
 impl SyncListeners {
@@ -92,6 +97,9 @@ impl SyncListeners {
     fn append(&mut self, newer: Self) {
         if newer.on_local_cache_changed.is_some() {
             self.on_local_cache_changed = newer.on_local_cache_changed;
+        }
+        if newer.on_incomplete.is_some() {
+            self.on_incomplete = newer.on_incomplete;
         }
         if newer.on_installed_snapshot.is_some() {
             self.on_installed_snapshot = newer.on_installed_snapshot;
@@ -186,6 +194,7 @@ struct RemoteInstalledPluginBundleSyncOutcome {
     installed_plugin_ids: Vec<String>,
     removed_cache_plugin_ids: Vec<String>,
     failed_remote_plugin_ids: Vec<String>,
+    retryable_failure: bool,
 }
 
 impl RemoteInstalledPluginBundleSyncOutcome {
@@ -235,8 +244,7 @@ pub(crate) fn maybe_start_remote_installed_plugin_bundle_sync(
     codex_home: PathBuf,
     config: RemotePluginServiceConfig,
     auth: Option<CodexAuth>,
-    on_local_cache_changed: Option<LocalCacheChanged>,
-    on_installed_snapshot: Option<InstalledSnapshotAccepted>,
+    listeners: SyncListeners,
 ) {
     let Some(auth) = auth else {
         invalidate_remote_installed_plugin_bundle_sync(&codex_home);
@@ -254,10 +262,7 @@ pub(crate) fn maybe_start_remote_installed_plugin_bundle_sync(
             auth,
             runtime: tokio::runtime::Handle::current(),
         },
-        listeners: SyncListeners {
-            on_local_cache_changed,
-            on_installed_snapshot,
-        },
+        listeners,
     });
 }
 
@@ -424,6 +429,12 @@ fn finish_remote_installed_plugin_bundle_sync(
     if let Some(notify) = notify {
         notify();
     }
+    // Superseded callbacks went to the next pass, which reports for itself.
+    if sync_may_heal(&result)
+        && let Some(on_incomplete) = listeners.on_incomplete
+    {
+        on_incomplete();
+    }
     match &result {
         Ok(outcome) => {
             info!(
@@ -434,6 +445,19 @@ fn finish_remote_installed_plugin_bundle_sync(
             );
         }
         Err(err) => warn!(error = %err, "remote installed plugin bundle sync failed"),
+    }
+}
+
+fn sync_may_heal(result: &RemoteInstalledPluginBundleSyncResult) -> bool {
+    let transient = |error: &RemoteInstalledPluginBundleSyncError| {
+        matches!(error, RemoteInstalledPluginBundleSyncError::Catalog(error) if error.error_data().retryable)
+    };
+    match result {
+        Ok(outcome) => outcome.retryable_failure,
+        Err(RemoteInstalledPluginBundleSyncError::Partial { outcome, source }) => {
+            outcome.retryable_failure || transient(source)
+        }
+        Err(error) => transient(error),
     }
 }
 

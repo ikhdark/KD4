@@ -42,6 +42,8 @@ pub use plugin::fetch_remote_plugin_share_context;
 pub use crate::remote::plugin_mutations::install_remote_plugin;
 pub use crate::remote::plugin_mutations::resolve_remote_plugin_uninstall_target;
 pub use crate::remote::plugin_mutations::uninstall_remote_plugin;
+pub(crate) use transport::before_download_stall;
+pub(crate) use transport::DOWNLOAD_TOTAL_TIMEOUT;
 pub(crate) use transport::MAX_PLUGIN_JSON_BYTES;
 pub(crate) use transport::PluginHttpResponseError;
 use transport::authenticated_request;
@@ -63,6 +65,7 @@ pub(crate) use installed_seed::remote_installed_plugins_seed_path;
 pub(crate) use installed_seed::write_remote_installed_plugins_seed;
 
 pub use remote_installed_plugin_sync::RemotePluginCacheMutationGuard;
+pub(crate) use remote_installed_plugin_sync::SyncListeners;
 pub(crate) use remote_installed_plugin_sync::invalidate_remote_installed_plugin_bundle_sync;
 pub use remote_installed_plugin_sync::mark_remote_plugin_cache_mutation_in_flight;
 pub(crate) use remote_installed_plugin_sync::maybe_start_remote_installed_plugin_bundle_sync;

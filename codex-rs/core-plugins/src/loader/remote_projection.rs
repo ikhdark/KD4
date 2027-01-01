@@ -1,6 +1,7 @@
 //! Owns which remotely installed plugins take part in a load, including precedence over local ones.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use codex_config::types::PluginConfig;
 use codex_plugin::PluginId;
@@ -19,6 +20,7 @@ pub(super) fn remote_plugin_key(key: &str) -> bool {
 pub(super) fn merge_configured_plugins_with_remote_installed(
     mut configured_plugins: HashMap<String, PluginConfig>,
     extra_plugins: HashMap<String, PluginConfig>,
+    account_plugins: &HashSet<String>,
     settings: Option<&toml::Table>,
     store: &PluginStore,
     remote_global_catalog_active: bool,
@@ -42,9 +44,14 @@ pub(super) fn merge_configured_plugins_with_remote_installed(
     }
     configured_plugins.retain(|key, _| !extra_plugins.contains_key(key));
     if remote_global_catalog_active {
+        // The account's version of a plugin replaces the local one of the same name.
+        // A curated plugin that the account does not have keeps running.
         configured_plugins.retain(|plugin_key, _| match PluginId::parse(plugin_key) {
-            Ok(plugin_id) => plugin_id.marketplace_name() != crate::OPENAI_CURATED_MARKETPLACE_NAME,
-            Err(_) => true,
+            Ok(plugin_id) if plugin_id.marketplace_name() == crate::OPENAI_CURATED_MARKETPLACE_NAME => {
+                !account_plugins.contains(plugin_id.plugin_name())
+                    && store.active_plugin_version(&plugin_id).is_some()
+            }
+            _ => true,
         });
         configured_plugins.extend(extra_plugins);
         return configured_plugins;
@@ -91,6 +98,9 @@ pub(crate) struct ProjectedPlugins {
     pub(super) configs: HashMap<String, PluginConfig>,
     pub(super) leases: HashMap<String, crate::store::PluginReadLease>,
     pub(super) remote_ids: HashMap<String, String>,
+    /// Names in the account's own catalog that either run from there or that the
+    /// user or an administrator switched off there.
+    pub(super) account_plugins: HashSet<String>,
     pub(crate) retryable_failure: bool,
 }
 
@@ -119,6 +129,10 @@ pub(crate) fn remote_installed_plugin_seed_to_config(
             continue;
         }
         let key = id.as_key();
+        let account_plugin = id.marketplace_name() == REMOTE_GLOBAL_MARKETPLACE_NAME;
+        if account_plugin && !entry.enabled {
+            projected.account_plugins.insert(id.plugin_name().to_owned());
+        }
         let lease = match store.read_plugin(&id) {
             Ok(lease) => lease,
             Err(err) => {
@@ -132,6 +146,9 @@ pub(crate) fn remote_installed_plugin_seed_to_config(
         if !matches!(lease.remote_plugin_id(), Ok(Some(remote_id)) if remote_id == entry.id) {
             projected.retryable_failure = true;
             continue;
+        }
+        if account_plugin {
+            projected.account_plugins.insert(id.plugin_name().to_owned());
         }
         projected.leases.insert(key.clone(), lease);
         projected.remote_ids.insert(key.clone(), entry.id.clone());

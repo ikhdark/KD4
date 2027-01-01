@@ -1,7 +1,8 @@
-//! Starting curated sync and marketplace upgrades, and publishing their result.
+//! Owns syncing the curated checkout and upgrading marketplaces, and publishing their result.
 
 use super::PluginsConfigInput;
 use super::PluginsManager;
+use crate::manager::maintenance::MaintenanceInputs;
 use crate::loader::configured_curated_plugin_ids;
 use crate::loader::refresh_curated_plugin_cache;
 use crate::loader::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
@@ -46,10 +47,6 @@ impl EffectivePluginsChangedNotifier {
     }
 }
 
-#[derive(Default)]
-pub(super) struct ConfiguredMarketplaceUpgradeState {
-    in_flight: bool,
-}
 
 impl PluginsManager {
     /// Publishes a background rewrite of installed plugin roots. Besides this manager's caches,
@@ -73,76 +70,11 @@ impl PluginsManager {
     ) {
         // Before any turn loads plugins and before the startup fetch below.
         self.arm_remote_installed_plugins_seed(config, auth_manager.auth_cached().as_ref());
-        let local_cache_refresh_notifier =
-            EffectivePluginsChangedNotifier::capture(on_effective_plugins_changed.clone());
-        if !auth_manager.has_auth() {
-            self.start_curated_repo_sync(
-                Arc::clone(&reload_config),
-                local_cache_refresh_notifier.clone(),
-            );
-        }
-        let should_spawn_marketplace_auto_upgrade = {
-            let mut state = match self.configured_marketplace_upgrade_state.write() {
-                Ok(state) => state,
-                Err(err) => err.into_inner(),
-            };
-            if state.in_flight {
-                false
-            } else {
-                state.in_flight = true;
-                true
-            }
-        };
-        if should_spawn_marketplace_auto_upgrade {
-            let manager = Arc::clone(self);
-            let config = config.clone();
-            if let Err(err) = std::thread::Builder::new()
-                .name("plugins-marketplace-auto-upgrade".to_string())
-                .spawn(move || {
-                    let outcome = manager.upgrade_configured_marketplaces(
-                        &config,
-                        /*marketplace_name*/ None,
-                        &reload_config,
-                        local_cache_refresh_notifier.as_ref(),
-                    );
-                    match outcome {
-                        Ok(outcome) => {
-                            for error in outcome.errors {
-                                warn!(
-                                    target: "codex_core_plugins::manager",
-                                    marketplace = error.marketplace_name,
-                                    error = %error.message,
-                                    "failed to auto-upgrade configured marketplace"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                target: "codex_core_plugins::manager",
-                                "failed to auto-upgrade configured marketplaces: {err}"
-                            );
-                        }
-                    }
-
-                    let mut state = match manager.configured_marketplace_upgrade_state.write() {
-                        Ok(state) => state,
-                        Err(err) => err.into_inner(),
-                    };
-                    state.in_flight = false;
-                })
-            {
-                let mut state = match self.configured_marketplace_upgrade_state.write() {
-                    Ok(state) => state,
-                    Err(err) => err.into_inner(),
-                };
-                state.in_flight = false;
-                warn!(
-                    target: "codex_core_plugins::manager",
-                    "failed to start configured marketplace auto-upgrade task: {err}"
-                );
-            }
-        }
-        let config_for_remote_sync = config.clone();
+        self.start_plugin_maintenance(MaintenanceInputs {
+            auth_manager: Arc::clone(&auth_manager),
+            reload_config,
+            notifier: EffectivePluginsChangedNotifier::capture(on_effective_plugins_changed.clone()),
+        });        let config_for_remote_sync = config.clone();
         let manager = Arc::clone(self);
         let auth_manager_for_remote_sync = auth_manager;
         let on_effective_plugins_changed = on_effective_plugins_changed.clone();
@@ -186,7 +118,7 @@ impl PluginsManager {
         )
     }
 
-    fn upgrade_configured_marketplaces(
+    pub(super) fn upgrade_configured_marketplaces(
         &self,
         config: &PluginsConfigInput,
         marketplace_name: Option<&str>,
@@ -248,97 +180,56 @@ impl PluginsManager {
         Ok(outcome)
     }
 
-    fn start_curated_repo_sync(
-        self: &Arc<Self>,
-        reload_config: ConfigLayerReload,
-        on_effective_plugins_changed: Option<EffectivePluginsChangedNotifier>,
-    ) {
-        let manager = Arc::clone(self);
-        let codex_home = self.codex_home.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name("plugins-curated-repo-sync".to_string())
-            .spawn(move || {
-                // Claim the actual destination even when callers use aliases or
-                // the home does not yet exist. Do this off the startup caller.
-                let codex_home = match std::fs::create_dir_all(codex_home.as_path())
-                    .and_then(|()| std::fs::canonicalize(codex_home.as_path()))
-                {
-                    Ok(path) => path,
-                    Err(err) => {
-                        warn!(
-                            target: "codex_core_plugins::manager",
-                            "failed to resolve curated plugin sync home: {err}"
-                        );
-                        return;
-                    }
-                };
-                let homes = CURATED_REPO_SYNC_HOMES.get_or_init(Mutex::default);
-                if !homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(codex_home.clone())
-                {
-                    return;
-                }
-                let release_failed_sync = || {
-                    homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&codex_home);
-                };
-                match sync_openai_plugins_repo(codex_home.as_path()) {
-                    Ok(_) => {
-                        let config_layer_stack = match reload_config() {
-                            Ok(config_layer_stack) => config_layer_stack,
-                            Err(err) => {
-                                // Without the layers the managed policy is unknown.
-                                release_failed_sync();
-                                warn!(
-                                    target: "codex_core_plugins::manager",
-                                    "failed to reload config for the curated plugin cache refresh: {err}"
-                                );
-                                return;
-                            }
-                        };
-                        let configured_curated_plugin_ids = configured_curated_plugin_ids(
-                            &config_layer_stack,
-                            manager.codex_home.as_path(),
-                        );
-                        match refresh_curated_plugin_cache(
-                            codex_home.as_path(),
-                            &configured_curated_plugin_ids,
-                        ) {
-                            Ok(cache_refreshed) => {
-                                if cache_refreshed {
-                                    manager.publish_installed_plugin_cache_refresh(
-                                        on_effective_plugins_changed.as_ref(),
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                // Earlier plugins in this pass may already have been reinstalled.
-                                manager.publish_installed_plugin_cache_refresh(
-                                    on_effective_plugins_changed.as_ref(),
-                                );
-                                release_failed_sync();
-                                warn!(
-                                    target: "codex_core_plugins::manager",
-                                    "failed to refresh curated plugin cache after sync: {err}"
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        release_failed_sync();
-                        warn!(
-                            target: "codex_core_plugins::manager",
-                            "failed to sync curated plugins repo: {err}"
-                        );
-                    }
-                }
-            })
+    /// Synchronizes the curated checkout at most once per process and home, and
+    /// updates the curated plugins installed from it. An error allows another try.
+    pub(super) fn sync_curated_plugins(
+        &self,
+        reload_config: &ConfigLayerReload,
+        on_effective_plugins_changed: Option<&EffectivePluginsChangedNotifier>,
+    ) -> Result<(), String> {
+        // Claim the actual destination even when callers use aliases or
+        // the home does not yet exist.
+        let codex_home = std::fs::create_dir_all(self.codex_home.as_path())
+            .and_then(|()| std::fs::canonicalize(self.codex_home.as_path()))
+            .map_err(|err| format!("failed to resolve curated plugin sync home: {err}"))?;
+        let homes = CURATED_REPO_SYNC_HOMES.get_or_init(Mutex::default);
+        if !homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(codex_home.clone())
         {
-            warn!(
-                target: "codex_core_plugins::manager",
-                "failed to start curated plugins repo sync task: {err}"
-            );
+            return Ok(());
         }
+        let synced = self.sync_claimed_curated_home(
+            &codex_home, reload_config, on_effective_plugins_changed,
+        );
+        if synced.is_err() {
+            homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&codex_home);
+        }
+        synced
     }
 
+    fn sync_claimed_curated_home(
+        &self,
+        codex_home: &std::path::Path,
+        reload_config: &ConfigLayerReload,
+        on_effective_plugins_changed: Option<&EffectivePluginsChangedNotifier>,
+    ) -> Result<(), String> {
+        sync_openai_plugins_repo(codex_home)
+            .map_err(|err| format!("failed to sync curated plugins repo: {err}"))?;
+        // Without the layers the managed policy is unknown.
+        let config_layer_stack = reload_config().map_err(|err| {
+            format!("failed to reload config for the curated plugin cache refresh: {err}")
+        })?;
+        let configured_curated_plugin_ids =
+            configured_curated_plugin_ids(&config_layer_stack, self.codex_home.as_path());
+        let refreshed = refresh_curated_plugin_cache(codex_home, &configured_curated_plugin_ids)?;
+        if refreshed.cache_refreshed {
+            self.publish_installed_plugin_cache_refresh(on_effective_plugins_changed);
+        }
+        if refreshed.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(refreshed.errors.join("; "))
+        }
+    }
 }

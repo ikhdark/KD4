@@ -2,15 +2,12 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use codex_http_client::HttpResponse;
 use codex_http_client::RouteAwareClientPool;
 use url::Url;
 
 use super::RemotePluginBundleInstallError;
-
-const REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -39,9 +36,9 @@ pub(super) async fn download_remote_plugin_bundle(
     // target never reaches a peer the initial and final URL checks would refuse.
     let refused_redirect = Arc::new(OnceLock::new());
     let refused_redirect_slot = Arc::clone(&refused_redirect);
-    let response = http_clients
+    let request = http_clients
         .get(bundle_download_url)
-        .timeout(REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT)
+        .timeout(crate::remote::DOWNLOAD_TOTAL_TIMEOUT)
         .redirect_filter(move |url| {
             let allowed = is_allowed_bundle_download_url(url);
             if !allowed {
@@ -49,8 +46,13 @@ pub(super) async fn download_remote_plugin_bundle(
             }
             allowed
         })
-        .send()
+        .send();
+    let response = crate::remote::before_download_stall(request)
         .await
+        .ok_or_else(|| RemotePluginBundleInstallError::DownloadRequest {
+            url: safe_bundle_url(bundle_download_url),
+            category: "stalled",
+        })?
         .map_err(|source| match refused_redirect.get() {
             Some(final_url) => RemotePluginBundleInstallError::UnsupportedBundleDownloadFinalUrl {
                 url: safe_bundle_url(bundle_download_url),
@@ -97,13 +99,11 @@ async fn read_response_body(
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) =
-        response
-            .chunk()
-            .await
-            .map_err(|_| RemotePluginBundleInstallError::DownloadBody {
-                url: url.to_string(),
-            })?
+    let unreadable = || RemotePluginBundleInstallError::DownloadBody { url: url.to_string() };
+    while let Some(chunk) = crate::remote::before_download_stall(response.chunk())
+        .await
+        .ok_or_else(unreadable)?
+        .map_err(|_| unreadable())?
     {
         let next_len = body.len() as u64 + chunk.len() as u64;
         enforce_download_size_limit(url, next_len)?;

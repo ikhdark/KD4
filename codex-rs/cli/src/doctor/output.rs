@@ -19,7 +19,6 @@ use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorReport;
 use super::redaction::redact_detail;
-use summary::UPDATE_AVAILABLE;
 use summary::notes_for_report;
 use summary::row_description;
 use crate::doctor::runtime;
@@ -47,10 +46,6 @@ const GROUPS: &[OutputGroup] = &[
     OutputGroup {
         title: "Configuration",
         keys: &["config", "auth", "mcp", "permissions"],
-    },
-    OutputGroup {
-        title: "Updates",
-        keys: &["updates"],
     },
     OutputGroup {
         title: "Connectivity",
@@ -246,7 +241,6 @@ fn write_detail_line(out: &mut String, detail: HumanDetail, options: HumanOutput
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DisplayStatus {
     Ok,
-    Update,
     Note,
     Warning,
     Fail,
@@ -270,14 +264,12 @@ fn status_marker(status: DisplayStatus, options: HumanOutputOptions) -> String {
     let marker = if options.ascii {
         match status {
             DisplayStatus::Ok => "[ok]",
-            DisplayStatus::Update => "[up]",
             DisplayStatus::Note | DisplayStatus::Warning => "[!!]",
             DisplayStatus::Fail => "[XX]",
         }
     } else {
         match status {
             DisplayStatus::Ok => "✓",
-            DisplayStatus::Update => "↑",
             DisplayStatus::Note | DisplayStatus::Warning => "⚠",
             DisplayStatus::Fail => "✗",
         }
@@ -285,7 +277,6 @@ fn status_marker(status: DisplayStatus, options: HumanOutputOptions) -> String {
 
     match status {
         DisplayStatus::Ok => green(marker, options),
-        DisplayStatus::Update => amber(marker, options),
         DisplayStatus::Note | DisplayStatus::Warning => orange(marker, options),
         DisplayStatus::Fail => red(marker, options),
     }
@@ -304,7 +295,6 @@ fn style_description(
     let highlighted = highlight_actions(description, options);
     match status {
         DisplayStatus::Ok => dim(&highlighted, options),
-        DisplayStatus::Update => amber(&highlighted, options),
         DisplayStatus::Note | DisplayStatus::Warning | DisplayStatus::Fail => highlighted,
     }
 }
@@ -317,33 +307,7 @@ fn detail_marker(is_issue: bool, options: HumanOutputOptions) -> String {
 }
 
 fn style_note_summary(note: &DoctorNote, options: HumanOutputOptions) -> String {
-    if note.status == DisplayStatus::Update {
-        return style_update_note_summary(&note.summary, options);
-    }
     style_description(&note.summary, note.status, options)
-}
-
-fn style_update_note_summary(summary: &str, options: HumanOutputOptions) -> String {
-    if !options.color_enabled {
-        return summary.to_string();
-    }
-
-    let Some((version, rest)) = summary.split_once(UPDATE_AVAILABLE) else {
-        return amber(summary, options);
-    };
-    let Some((action, parenthetical)) = rest.split_once(" (") else {
-        return format!(
-            "{}{}",
-            amber(&format!("{version}{UPDATE_AVAILABLE}"), options),
-            amber(rest, options)
-        );
-    };
-    format!(
-        "{}{} {}",
-        amber(&format!("{version}{UPDATE_AVAILABLE}"), options),
-        amber(action, options),
-        dim(&format!("({parenthetical}"), options)
-    )
 }
 
 fn summary_line(report: &DoctorReport, note_count: usize, options: HumanOutputOptions) -> String {
@@ -387,7 +351,6 @@ fn count_label(
     let count = dim(&count.to_string(), options);
     let label = match status {
         DisplayStatus::Ok => green(label, options),
-        DisplayStatus::Update => amber(label, options),
         DisplayStatus::Note | DisplayStatus::Warning => orange(label, options),
         DisplayStatus::Fail => red(label, options),
     };
@@ -534,7 +497,7 @@ impl StatusCounts {
                 DisplayStatus::Ok => counts.ok += 1,
                 DisplayStatus::Warning => counts.warning += 1,
                 DisplayStatus::Fail => counts.fail += 1,
-                DisplayStatus::Update | DisplayStatus::Note => {}
+                DisplayStatus::Note => {}
             }
         }
         counts
@@ -634,10 +597,6 @@ fn style_detail_bare_token(bare: &str, options: HumanOutputOptions) -> String {
 
 fn green(text: &str, options: HumanOutputOptions) -> String {
     color256(text, /*code*/ 10, options)
-}
-
-fn amber(text: &str, options: HumanOutputOptions) -> String {
-    color256(text, /*code*/ 220, options)
 }
 
 fn orange(text: &str, options: HumanOutputOptions) -> String {

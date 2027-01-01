@@ -13,9 +13,9 @@ use super::remote_plugin_canonical_marketplace_name;
 use super::remote_plugin_share_context;
 use super::transport::authenticated_request;
 use super::transport::ensure_chatgpt_auth;
+use super::transport::read_and_decode;
 use super::transport::remote_plugin_service_url;
 use super::transport::scan_installed_plugin_pages;
-use super::transport::send_and_decode;
 use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::loader::plugin_app_declarations_from_value;
 use codex_login::CodexAuth;
@@ -93,7 +93,7 @@ async fn build_remote_plugin_detail(
         auth,
         scope,
         /*include_download_urls*/ false,
-        |plugins| match plugins.into_iter().find(|plugin| plugin.plugin.id == plugin_id) {
+        |plugins| match plugins.records.into_iter().find(|plugin| plugin.plugin.id == plugin_id) {
             Some(plugin) => ControlFlow::Break(plugin),
             None => ControlFlow::Continue(()),
         },
@@ -170,11 +170,15 @@ pub(super) async fn fetch_plugin_detail(
 ) -> Result<RemotePluginDirectoryItem, RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", plugin_id])?;
     let client = &config.http_clients;
-    let mut request = authenticated_request(client.get(&url), auth);
-    if include_download_urls {
-        request = request.query(&[("includeDownloadUrls", true)]);
-    }
-    let plugin: RemotePluginDirectoryItem = send_and_decode(request, &url).await?;
+    let request = || {
+        let request = authenticated_request(client.get(&url), auth);
+        if include_download_urls {
+            request.query(&[("includeDownloadUrls", true)])
+        } else {
+            request
+        }
+    };
+    let plugin: RemotePluginDirectoryItem = read_and_decode(request, &url).await?;
     if plugin.id != plugin_id {
         return Err(RemotePluginCatalogError::UnexpectedPluginId {
             expected: plugin_id.to_string(),

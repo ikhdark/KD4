@@ -181,8 +181,12 @@ impl MarketplaceRequestProcessor {
             MarketplaceAddError::InvalidRequest(message) => invalid_request(message),
             MarketplaceAddError::Internal(message) => internal_error(message),
         })?;
-        // The marketplace edit bypasses ConfigManager; publish it to the next read.
-        self.config_manager.invalidate_load_cache();
+        // The marketplace edit bypasses ConfigManager; publish it to the next read and to
+        // the loaded threads.
+        PluginRequestProcessor::invalidate_effective_plugins_and_spawn_refresh(
+            Arc::clone(&self.thread_manager),
+            self.config_manager.clone(),
+        );
         Ok(Some(MarketplaceAddResponse {
             marketplace_name: outcome.marketplace_name,
             installed_root: outcome.installed_root,

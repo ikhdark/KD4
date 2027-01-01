@@ -1,19 +1,23 @@
-use crate::installed_marketplaces::lock_marketplace_publication;
+use crate::installed_marketplaces::base_user_config;
+use crate::installed_marketplaces::configured_plugins_of_marketplace;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::marketplace_operation_unavailable;
-use crate::installed_marketplaces::marketplace_publication_not_locked;
+use crate::loader::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
 use crate::marketplace_policy::validate_marketplace_name_for_add;
 use crate::marketplace_policy::validate_marketplace_source_for_add;
 use crate::installed_marketplaces::metadata::check_git_marketplace_metadata_size;
 use crate::installed_marketplaces::metadata::git_marketplace_source_identity;
 use crate::installed_marketplaces::metadata::installed_marketplace_source_identity;
 use crate::installed_marketplaces::metadata::write_installed_marketplace_metadata;
+use crate::marketplace_upgrade::activation::activate_marketplace_root;
 use codex_config::ConfigRequirements;
+use codex_plugin::PluginId;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use tempfile::Builder;
+use tracing::warn;
 
 mod install;
 mod metadata;
@@ -21,10 +25,10 @@ mod source;
 
 use install::ensure_marketplace_destination_is_inside_install_root;
 use install::marketplace_staging_root;
-use install::replace_marketplace_root;
 use install::safe_marketplace_dir_name;
 use metadata::MarketplaceInstallMetadata;
 use metadata::find_marketplace_root_by_name;
+use metadata::installed_from_repository;
 use metadata::installed_marketplace_root_for_source;
 use metadata::record_added_marketplace_entry;
 pub(crate) use source::MarketplaceSource;
@@ -48,6 +52,8 @@ pub struct MarketplaceAddOutcome {
     pub source_display: String,
     pub installed_root: AbsolutePathBuf,
     pub already_added: bool,
+    /// Another ref or other sparse paths of the same repository were installed before.
+    pub replaced: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,11 +64,21 @@ pub enum MarketplaceAddError {
     Internal(String),
 }
 
-impl MarketplaceAddError {
-    fn changed_during_add() -> Self {
-        Self::InvalidRequest("marketplace changed during add; retry the request".to_string())
-    }
+enum AddFailure {
+    /// The marketplace changed between two reads of one attempt.
+    Changed,
+    Failed(MarketplaceAddError),
+}
 
+impl From<MarketplaceAddError> for AddFailure {
+    fn from(error: MarketplaceAddError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+const KEEPS_CHANGING: &str = "another program keeps changing this marketplace";
+
+impl MarketplaceAddError {
     fn conflicting_source(marketplace_name: &str) -> Self {
         Self::InvalidRequest(format!(
             "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
@@ -92,6 +108,7 @@ fn already_added_outcome(
         source_display: source.display(),
         installed_root: AbsolutePathBuf::try_from(existing_root).map_err(installed_root_unresolved)?,
         already_added: true,
+        replaced: false,
     })
 }
 
@@ -100,6 +117,49 @@ fn add_marketplace_sync(
     requirements: &ConfigRequirements,
     request: MarketplaceAddRequest,
 ) -> Result<MarketplaceAddOutcome, MarketplaceAddError> {
+    let attempt = |request| add_marketplace_once(codex_home, requirements, request);
+    let result = match attempt(request.clone()) {
+        Err(AddFailure::Changed) => attempt(request),
+        result => result,
+    };
+    let outcome = result.map_err(|failure| match failure {
+        AddFailure::Changed => MarketplaceAddError::Internal(KEEPS_CHANGING.to_string()),
+        AddFailure::Failed(error) => error,
+    })?;
+    if outcome.replaced {
+        refresh_installed_plugins(codex_home, &outcome);
+    }
+    Ok(outcome)
+}
+
+/// Installed plugins are bound to the ref they came from. Bind them to the new one.
+fn refresh_installed_plugins(codex_home: &Path, outcome: &MarketplaceAddOutcome) {
+    let refreshed = base_user_config(codex_home).and_then(|config| {
+        let plugins = configured_plugins_of_marketplace(&config, &outcome.marketplace_name)
+            .iter()
+            .map(PluginId::as_key)
+            .collect::<Vec<_>>();
+        refresh_non_curated_plugin_cache_if_contents_changed_detailed(
+            codex_home,
+            std::slice::from_ref(&outcome.installed_root),
+            &plugins,
+        )
+    });
+    let errors = match refreshed {
+        Ok(refreshed) => refreshed.errors.into_iter().map(|error| error.message).collect(),
+        Err(error) => vec![error],
+    };
+    for error in errors {
+        // The next load of such a plugin finds the old source and repairs it.
+        warn!(marketplace = outcome.marketplace_name, %error, "could not refresh an installed plugin");
+    }
+}
+
+fn add_marketplace_once(
+    codex_home: &Path,
+    requirements: &ConfigRequirements,
+    request: MarketplaceAddRequest,
+) -> Result<MarketplaceAddOutcome, AddFailure> {
     let MarketplaceAddRequest {
         source,
         ref_name,
@@ -112,7 +172,8 @@ fn add_marketplace_sync(
     if !sparse_paths.is_empty() && !matches!(source, MarketplaceSource::Git { .. }) {
         return Err(MarketplaceAddError::InvalidRequest(
             "--sparse is only supported for git marketplace sources".to_string(),
-        ));
+        )
+        .into());
     }
 
     canonicalize_git_sparse_paths(&mut sparse_paths);
@@ -131,21 +192,21 @@ fn add_marketplace_sync(
         let marketplace_name = existing.name;
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
-        let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+        let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
             .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
         // The optimistic source lookup is not publication authority. Re-read
         // source, root and revision under the same lease used by remove/upgrade.
         let current =
             installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
                 .filter(|current| current.name == marketplace_name)
-                .ok_or_else(MarketplaceAddError::changed_during_add)?;
+                .ok_or(AddFailure::Changed)?;
         record_added_marketplace_entry(
             codex_home,
             &marketplace_name,
             &install_metadata,
             current.last_revision.as_deref(),
         )?;
-        return already_added_outcome(marketplace_name, &source, current.root);
+        return Ok(already_added_outcome(marketplace_name, &source, current.root)?);
     }
 
     let (url, ref_name) = match &source {
@@ -154,19 +215,19 @@ fn add_marketplace_sync(
             let marketplace_name = validate_marketplace_source_root(path)?;
             validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
                 .map_err(MarketplaceAddError::InvalidRequest)?;
-            let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+            let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
                 .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
             if validate_marketplace_source_root(path)? != marketplace_name {
-                return Err(MarketplaceAddError::changed_during_add());
+                return Err(AddFailure::Changed);
             }
             if let Some(winner) =
                 installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
                     .filter(|winner| winner.name == marketplace_name)
             {
-                return already_added_outcome(marketplace_name, &source, winner.root);
+                return Ok(already_added_outcome(marketplace_name, &source, winner.root)?);
             }
             if find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some() {
-                return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
+                return Err(MarketplaceAddError::conflicting_source(&marketplace_name).into());
             }
             record_added_marketplace_entry(
                 codex_home,
@@ -179,6 +240,7 @@ fn add_marketplace_sync(
                 source_display: source.display(),
                 installed_root: AbsolutePathBuf::try_from(path.clone()).map_err(installed_root_unresolved)?,
                 already_added: false,
+                replaced: false,
             });
         }
     };
@@ -220,7 +282,7 @@ fn add_marketplace_sync(
     ensure_marketplace_destination_is_inside_install_root(&install_root, &destination)?;
     // Downloads remain private and independent. Serialize only this name's
     // final revalidation/publication/config transaction and its rollback.
-    let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+    let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
     // An identical source may have published while this checkout was being
     // prepared. Reuse the verified winner without changing its revision/config.
@@ -234,41 +296,34 @@ fn add_marketplace_sync(
                 .map_err(MarketplaceAddError::Internal)?
         && validate_marketplace_source_root(winner).is_ok_and(|name| name == marketplace_name)
     {
-        return already_added_outcome(marketplace_name, &source, destination);
+        return Ok(already_added_outcome(marketplace_name, &source, destination)?);
     }
-    if destination.exists() || existing_root.is_some() {
-        return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
+    // The repository decides whom the user trusts. Another one never takes over
+    // the name; another ref or other paths of the same one replace the checkout.
+    let replaced = destination.exists() || existing_root.is_some();
+    if replaced
+        && (existing_root.as_ref().is_some_and(|root| root != &destination)
+            || !installed_from_repository(codex_home, &destination, &marketplace_name, url)?)
+    {
+        return Err(MarketplaceAddError::conflicting_source(&marketplace_name).into());
     }
-    let _publication =
-        lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {
-            MarketplaceAddError::Internal(marketplace_publication_not_locked(err))
-        })?;
-    replace_marketplace_root(&staged_root, &destination).map_err(|err| {
-        MarketplaceAddError::Internal(format!(
-            "failed to install marketplace at {}: {err}",
-            destination.display()
-        ))
-    })?;
-    if let Err(err) = record_added_marketplace_entry(
-        codex_home,
-        &marketplace_name,
-        &install_metadata,
-        Some(&revision),
-    ) {
-        if let Err(rollback_err) = fs::rename(&destination, &staged_root) {
-            return Err(MarketplaceAddError::Internal(format!(
-                "{err}; additionally failed to roll back installed marketplace at {}: {rollback_err}",
-                destination.display()
-            )));
-        }
-        return Err(err);
-    }
+    activate_marketplace_root(&destination, &marketplace_name, staged_dir, || {
+        record_added_marketplace_entry(
+            codex_home,
+            &marketplace_name,
+            &install_metadata,
+            Some(&revision),
+        )
+        .map_err(|err| err.to_string())
+    })
+    .map_err(MarketplaceAddError::Internal)?;
 
     Ok(MarketplaceAddOutcome {
         marketplace_name,
         source_display: source.display(),
         installed_root: AbsolutePathBuf::try_from(destination).map_err(installed_root_unresolved)?,
         already_added: false,
+        replaced,
     })
 }
 

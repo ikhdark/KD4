@@ -18,8 +18,8 @@ use tracing::trace_span;
 use tracing::warn;
 
 use crate::client::ModelClientSession;
+use crate::plugins::MentionedPlugins;
 use crate::plugins::collect_explicit_plugin_mentions;
-use crate::plugins::PluginCapabilitySummary;
 use crate::plugins::build_plugin_injections;
 use crate::session::PreparedContextUpdate;
 use crate::session::PreviousTurnSettings;
@@ -63,7 +63,7 @@ pub(super) struct PendingTurnPlan {
     pub(super) pending_soft_limit_waiver: bool,
     warnings: Vec<String>,
     tracking: TrackEventsContext,
-    mentioned_plugins: Vec<PluginCapabilitySummary>,
+    mentioned_plugins: MentionedPlugins,
 }
 
 fn take_stabilized_context_update(
@@ -145,8 +145,8 @@ async fn build_pure_pending_turn_plan(
     .await;
     // Start MCP inventory only when a mentioned plugin can consume it.
     let mentioned_plugins =
-        collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
-    if !mentioned_plugins.is_empty() {
+        collect_explicit_plugin_mentions(&user_input, &loaded_plugins);
+    if !mentioned_plugins.usable.is_empty() {
         time_planning_step("mcp_catalog", || async {
             let mentioned_server_names = step_context
                 .mcp
@@ -156,6 +156,7 @@ async fn build_pure_pending_turn_plan(
                 .into_iter()
                 .filter_map(|(name, attribution)| {
                     mentioned_plugins
+                        .usable
                         .iter()
                         .any(|plugin| plugin.config_name == attribution.plugin_id())
                         .then_some(name)
@@ -435,7 +436,7 @@ pub(super) async fn commit_pending_turn_plan_effects(
             .record_planning_semantic_effect();
     }
 
-    if !plan.mentioned_plugins.is_empty() {
+    if !plan.mentioned_plugins.usable.is_empty() {
         // Observational enrichment must not delay sampling or retain an
         // unbounded number of plugin inventories under blocking-pool pressure.
         static ENRICHMENT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
@@ -444,7 +445,7 @@ pub(super) async fn commit_pending_turn_plan_effects(
             return;
         };
         let plugins_manager = Arc::clone(&sess.services.plugins_manager);
-        let mentioned_plugins = plan.mentioned_plugins.clone();
+        let mentioned_plugins = plan.mentioned_plugins.usable.clone();
         let analytics = sess.services.analytics_events_client.clone();
         let tracking = plan.tracking.clone();
         tokio::task::spawn_blocking(move || {

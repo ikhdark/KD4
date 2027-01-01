@@ -1,7 +1,6 @@
 //! Owns the plugin manifest built from catalog metadata when the plugin has none.
 
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -56,12 +55,7 @@ impl MarketplacePluginManifestFallback {
         &self,
         plugin_root: &Path,
     ) -> Option<crate::manifest::PluginManifest> {
-        parse_plugin_manifest_value(
-            plugin_root,
-            &fallback_plugin_manifest_path(plugin_root),
-            &self.0.manifest,
-        )
-        .ok()
+        parse_plugin_manifest_value(plugin_root, &self.0.manifest).ok()
     }
 
     pub(super) fn parse_for_listing(&self) -> Option<crate::manifest::PluginManifest> {
@@ -85,9 +79,6 @@ impl MarketplacePluginManifestFallback {
     }
 }
 
-fn fallback_plugin_manifest_path(plugin_root: &Path) -> PathBuf {
-    plugin_root.join(".codex-plugin/plugin.json")
-}
 
 pub(super) fn marketplace_plugin_manifest_fallback(
     name: &str,

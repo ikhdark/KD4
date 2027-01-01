@@ -1,12 +1,17 @@
-//! Owns deciding whether an installed plugin tree equals its source.
+//! Owns deciding whether an installed plugin tree still corresponds to its source.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::io;
 use std::path::Path;
+use std::time::SystemTime;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use codex_plugin::find_plugin_manifest_path;
+use sha2::Digest;
+use sha2::Sha256;
 
 /// An unchanged checkout should keep its existing versioned root, including
 /// roots installed before refreshes used content comparison. Compare against
@@ -33,6 +38,43 @@ pub(super) fn installed_tree_matches(source: &Path, installed: &Path, fallback: 
             false
         }
     }
+}
+
+/// Identifies the current state of a local source by the names, sizes and times of
+/// its files. It is compared with the state recorded at installation, so a plugin
+/// that writes into its installed copy does not look like a changed source.
+pub(crate) fn local_source_state(source: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut entries = crate::store::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES;
+    let mut pending = vec![(source.to_path_buf(), 0)];
+    while let Some((directory, depth)) = pending.pop() {
+        let mut children = fs::read_dir(&directory)?
+            .take(entries + 1)
+            .collect::<io::Result<Vec<_>>>()?;
+        if children.len() > entries || depth > crate::store::MAX_LOCAL_PLUGIN_SOURCE_DEPTH {
+            return Err(io::Error::other("local plugin source exceeds the copy limits"));
+        }
+        entries -= children.len();
+        children.sort_unstable_by_key(fs::DirEntry::file_name);
+        for child in children {
+            let path = child.path();
+            let metadata = child.metadata()?;
+            let relative = path.strip_prefix(source).unwrap_or(&path).to_string_lossy();
+            let changed = metadata.modified()?.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+            if metadata.is_dir() {
+                hasher.update(format!("d\0{relative}\n"));
+                pending.push((path, depth + 1));
+            } else {
+                hasher.update(format!(
+                    "f\0{relative}\0{}\0{}\0{}\n",
+                    metadata.len(),
+                    changed.as_nanos(),
+                    metadata.permissions().readonly(),
+                ));
+            }
+        }
+    }
+    Ok(STANDARD.encode(&hasher.finalize()[..]))
 }
 
 struct PluginTreeComparisonBudget {

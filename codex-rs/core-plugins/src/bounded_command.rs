@@ -26,6 +26,19 @@ const COMMAND_POLICY: CapturePolicy = CapturePolicy {
     descendants: HelperDescendants::OutliveExit(|status| status.success()),
 };
 
+/// For Git commands that stay local or only ask a server for its refs.
+pub(crate) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// For Git commands that download objects. Git itself stops an HTTP transfer that
+/// stalls (see [`git_transfer_command`]), so this only bounds one that never ends.
+pub(crate) const GIT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A Git command that gives up after 30 seconds below 1 kB/s, not after a total time.
+pub(crate) fn git_transfer_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = git_command(binary);
+    command.args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"]);
+    command
+}
+
 pub(crate) fn git_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(binary);
     for name in codex_git_utils::GIT_REPOSITORY_ROUTING_ENV {

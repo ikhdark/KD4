@@ -25,8 +25,10 @@ mod installed_cache;
 mod lifecycle;
 mod lifecycle_telemetry;
 mod loading;
+mod maintenance;
 mod marketplace_refresh;
 mod non_curated_refresh;
+mod own_thread;
 mod remote_refresh;
 mod workspace_access;
 
@@ -34,7 +36,8 @@ use installed_cache::PersistedInstalledSeed;
 use installed_cache::RemoteInstalledPluginsSeed;
 pub use lifecycle::PluginInstallError;
 pub use lifecycle::PluginUninstallError;
-use marketplace_refresh::ConfiguredMarketplaceUpgradeState;
+pub(crate) use lifecycle::uninstall_configured_plugin;
+use maintenance::PluginMaintenance;
 use crate::manager::non_curated_refresh::NonCuratedCacheRefreshState;
 use crate::manager::featured::CachedFeaturedPluginIds;
 use crate::manager::featured::FeaturedPluginIdsRefresh;
@@ -92,7 +95,8 @@ pub struct PluginsManager {
     featured_plugin_ids_refreshes:
         std::sync::Mutex<HashMap<(ChatgptAccountScope, u64), Weak<FeaturedPluginIdsRefresh>>>,
     featured_plugin_ids_cache_generation: AtomicU64,
-    configured_marketplace_upgrade_state: RwLock<ConfiguredMarketplaceUpgradeState>,
+    maintenance: PluginMaintenance,
+    downloaded_details: Arc<detail::DownloadedPluginDetails>,
     non_curated_cache_refresh_state: RwLock<NonCuratedCacheRefreshState>,
     // Keep the cache auth-independent so auth changes only need to resolve capabilities again.
     loaded_plugins_cache: RwLock<LoadedPluginsCache>,
@@ -101,6 +105,7 @@ pub struct PluginsManager {
     remote_installed_plugins_cache: RwLock<Option<Arc<[RemoteInstalledPlugin]>>>,
     remote_installed_plugins_cache_generation: AtomicU64,
     remote_installed_plugins_next_fetch: AtomicU64,
+    remote_bundle_sync_runs: AtomicU64,
     remote_installed_plugins_accepted_fetch: AtomicU64,
     remote_installed_plugins_cache_refresh_state: RwLock<RemoteInstalledPluginsCacheRefreshState>,
     // Lock order: `remote_installed_plugins_cache` before `remote_installed_plugins_seed`.
@@ -142,9 +147,8 @@ impl PluginsManager {
             featured_plugin_ids_cache: RwLock::new(None),
             featured_plugin_ids_refreshes: std::sync::Mutex::new(HashMap::new()),
             featured_plugin_ids_cache_generation: AtomicU64::new(0),
-            configured_marketplace_upgrade_state: RwLock::new(
-                ConfiguredMarketplaceUpgradeState::default(),
-            ),
+            maintenance: PluginMaintenance::default(),
+            downloaded_details: Arc::default(),
             non_curated_cache_refresh_state: RwLock::new(NonCuratedCacheRefreshState::default()),
             loaded_plugins_cache: RwLock::new(LoadedPluginsCache::default()),
             loaded_plugins_load_semaphore: Semaphore::new(/*permits*/ 4),
@@ -152,6 +156,7 @@ impl PluginsManager {
             remote_installed_plugins_cache: RwLock::new(None),
             remote_installed_plugins_cache_generation: AtomicU64::new(0),
             remote_installed_plugins_next_fetch: AtomicU64::new(0),
+            remote_bundle_sync_runs: AtomicU64::new(0),
             remote_installed_plugins_accepted_fetch: AtomicU64::new(0),
             remote_installed_plugins_cache_refresh_state: RwLock::new(
                 RemoteInstalledPluginsCacheRefreshState::default(),
@@ -174,6 +179,8 @@ impl PluginsManager {
             return false;
         }
         *stored_auth_mode = auth_mode;
+        // Signing out makes the curated checkout the catalog again.
+        self.maintenance.request_pass();
         true
     }
 
@@ -217,6 +224,9 @@ impl PluginsManager {
         scopes: &[PluginMarketplaceScope],
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
+        for scope in scopes {
+            self.report_missing_marketplaces(&scope.config);
+        }
         self.maybe_start_non_curated_plugin_cache_refresh_for_scopes(
             scopes,
             on_effective_plugins_changed.clone(),

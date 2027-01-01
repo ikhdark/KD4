@@ -17,4 +17,3 @@ codex-utils-absolute-path = { workspace = true }
 codex-utils-home-dir = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
-shlex = { workspace = true }

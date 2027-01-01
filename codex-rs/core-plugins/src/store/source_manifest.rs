@@ -63,22 +63,21 @@ pub(super) fn plugin_manifest_for_source_at(
     canonical_source: &Path,
     manifest: InstallManifest<'_>,
 ) -> Result<PluginManifest, PluginStoreError> {
-    let (path, contents) = match manifest {
+    let contents = match manifest {
         InstallManifest::OnDisk => {
             let path = find_plugin_manifest_path(canonical_source)
                 .ok_or_else(|| PluginStoreError::Invalid(MANIFEST_MISSING.to_string()))?;
-            let contents = crate::manifest::read_manifest_text(&path)
-                .map_err(|err| PluginStoreError::io(MANIFEST_UNREADABLE, err))?;
-            (path, contents)
+            crate::manifest::read_manifest_text(&path)
+                .map_err(|err| PluginStoreError::io(MANIFEST_UNREADABLE, err))?
         }
         InstallManifest::Fallback(contents) => {
             if contents.len() > crate::manifest::MAX_MANIFEST_BYTES {
                 return Err(PluginStoreError::Invalid("fallback plugin manifest exceeds size limit".to_string()));
             }
-            (canonical_source.join(".codex-plugin/plugin.json"), contents.to_string())
+            contents.to_string()
         }
     };
-    parse_plugin_manifest(source_path, &path, &contents)
+    parse_plugin_manifest(source_path, &contents)
         .map_err(manifest_unparsable)
 }
 

@@ -139,7 +139,8 @@ fn acquire_npm_package(
     let output = crate::bounded_command::run_command_with_timeout(
         &mut command,
         operation,
-        std::time::Duration::from_secs(60),
+        // The helper itself stops a download that stalls.
+        std::time::Duration::from_secs(600),
     )
     .map_err(|err| plugin_source_runner_error(operation, &err))?;
     if output.status.success() {

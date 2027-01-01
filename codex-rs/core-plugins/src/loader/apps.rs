@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use codex_connectors::PluginAppDeclarations;
 use codex_connectors::canonical_connector_id;
 use codex_connectors::parse_plugin_app_config;
 use codex_connectors::parse_plugin_app_config_value;
@@ -57,7 +58,7 @@ pub(crate) async fn discover_plugin_apps_from_manifest(
 }
 
 pub fn plugin_app_declarations_from_value(value: &JsonValue) -> Vec<AppDeclaration> {
-    let Ok(mut apps) = parse_plugin_app_config_value(value.clone()) else {
+    let Ok(PluginAppDeclarations { mut apps, .. }) = parse_plugin_app_config_value(value.clone()) else {
         return Vec::new();
     };
     apps.retain(|app| canonical_connector_id(&app.connector_id.0).is_some());
@@ -94,7 +95,7 @@ async fn load_apps_from_paths(
                 continue;
             }
         };
-        let declarations = match parse_plugin_app_config(&contents) {
+        let PluginAppDeclarations { apps, errors } = match parse_plugin_app_config(&contents) {
             Ok(declarations) => declarations,
             Err(err) => {
                 warn!(
@@ -112,7 +113,10 @@ async fn load_apps_from_paths(
             }
         };
 
-        discovery.apps.extend(declarations.into_iter().filter(|app| {
+        discovery.warnings.extend(errors.into_iter().map(|error| {
+            format!("invalid plugin app config {}: {error}", app_config_path.display())
+        }));
+        discovery.apps.extend(apps.into_iter().filter(|app| {
             if canonical_connector_id(&app.connector_id.0).is_none() {
                 warn!(
                     target: "codex_core_plugins::loader",

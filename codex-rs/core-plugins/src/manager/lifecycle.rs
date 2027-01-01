@@ -3,15 +3,19 @@
 use super::PluginsManager;
 use crate::is_openai_curated_marketplace_name;
 use crate::loader::curated_plugin_cache_version;
+use crate::loader::local_plugin_source_identity;
 use crate::loader::materialize_marketplace_plugin_source;
 use crate::loader::plugin_capability_summary_from_root;
 use crate::marketplace::MarketplaceError;
 use crate::marketplace::ResolvedMarketplacePlugin;
 use crate::marketplace::find_installable_marketplace_plugin;
+use crate::marketplace::restart_if_changed;
 use crate::marketplace_policy::MarketplacePolicy;
 use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::read_curated_plugins_sha;
+use crate::store::PluginStore;
 use crate::store::PluginStoreError;
+use crate::store::RetiredPluginRoot;
 use codex_config::ConfigLayerStack;
 use codex_config::clear_user_plugin_config_blocking;
 use codex_config::restore_user_plugin_enabled_blocking;
@@ -59,7 +63,7 @@ impl PluginsManager {
         let request = request.clone();
         let codex_home = self.codex_home.clone();
         let restriction_product = self.restriction_product;
-        let result = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || restart_if_changed(|| {
             let curated_root = curated_plugins_repo_path(&codex_home);
             let curated_path = request.marketplace_path.as_path().starts_with(&curated_root)
                 || std::fs::canonicalize(request.marketplace_path.as_path()).ok()
@@ -92,7 +96,7 @@ impl PluginsManager {
             }
             let marketplace_snapshot = if !is_openai_curated_marketplace_name(resolved.plugin_id.marketplace_name()) {
                 let marketplace_name = resolved.plugin_id.marketplace_name().to_string();
-                let lease = crate::installed_marketplaces::try_lock_marketplace_operation(&codex_home, &marketplace_name)
+                let lease = crate::installed_marketplaces::lock_marketplace_operation(&codex_home, &marketplace_name)
                     .map_err(|err| MarketplaceError::InvalidMarketplaceFile {
                         path: request.marketplace_path.to_path_buf(),
                         message: crate::installed_marketplaces::marketplace_operation_unavailable(err),
@@ -101,9 +105,8 @@ impl PluginsManager {
                     &request.marketplace_path, &request.plugin_name, restriction_product,
                 )?;
                 if resolved.plugin_id.marketplace_name() != marketplace_name {
-                    return Err(MarketplaceError::InvalidMarketplaceFile {
+                    return Err(MarketplaceError::SourceChanged {
                         path: request.marketplace_path.to_path_buf(),
-                        message: "marketplace name changed during install; retry".to_string(),
                     });
                 }
                 let root = crate::marketplace::marketplace_root_dir(&request.marketplace_path)?;
@@ -142,7 +145,7 @@ impl PluginsManager {
                 None
             };
             Ok::<_, MarketplaceError>((resolved, curated_snapshot, marketplace_snapshot))
-        })
+        }))
         .await
         .map_err(PluginInstallError::join)?;
         match result {
@@ -174,13 +177,15 @@ impl PluginsManager {
                 Some((snapshot, version)) => (Some(snapshot), Some(version)),
                 None => (None, None),
             };
+            let local_source =
+                local_plugin_source_identity(&resolved.source, manifest_fallback_contents.as_deref());
             let materialized =
                 materialize_marketplace_plugin_source(codex_home.as_path(), &resolved.source)
                     .map_err(PluginStoreError::Invalid)?;
-            let source_revision = materialized.plugin_source_revision_identity(
+            let source_revision = local_source.or_else(|| materialized.plugin_source_revision_identity(
                 &resolved.source,
                 manifest_fallback_contents.as_deref(),
-            );
+            ));
             let source_path = materialized.path;
             let mut pending_install = match (plugin_version, manifest_fallback_contents.as_deref()) {
                 (Some(plugin_version), Some(manifest_contents)) => store
@@ -308,11 +313,7 @@ impl PluginsManager {
         let uninstall_id = plugin_id.clone();
         // Keep rollback ownership with the config write even if the request ends.
         let retired = tokio::task::spawn_blocking(move || -> Result<_, PluginUninstallError> {
-            let mut pending_uninstall = store.begin_uninstall(&uninstall_id)?;
-            pending_uninstall.prepare_config_clear(codex_home.as_path(), &uninstall_id)?;
-            clear_user_plugin_config_blocking(codex_home.as_path(), &uninstall_id.as_key())
-                .map_err(anyhow::Error::from)?;
-            let retired = pending_uninstall.commit_with_retired_root()?;
+            let retired = uninstall_configured_plugin(&store, codex_home.as_path(), &uninstall_id)?;
             if collect_telemetry {
                 Ok(retired)
             } else {
@@ -355,6 +356,19 @@ impl PluginsManager {
     }
 }
 
+/// Removes the installed files and the user's config entry of one plugin together.
+pub(crate) fn uninstall_configured_plugin(
+    store: &PluginStore,
+    codex_home: &std::path::Path,
+    plugin_id: &PluginId,
+) -> Result<Option<RetiredPluginRoot>, PluginUninstallError> {
+    let mut pending_uninstall = store.begin_uninstall(plugin_id)?;
+    pending_uninstall.prepare_config_clear(codex_home, plugin_id)?;
+    clear_user_plugin_config_blocking(codex_home, &plugin_id.as_key())
+        .map_err(anyhow::Error::from)?;
+    Ok(pending_uninstall.commit_with_retired_root()?)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PluginInstallError {
     #[error("{0}")]
@@ -380,11 +394,12 @@ impl PluginInstallError {
             self,
             Self::Marketplace(
                 MarketplaceError::MarketplaceNotFound { .. }
+                    | MarketplaceError::SourceChanged { .. }
                     | MarketplaceError::InvalidMarketplaceFile { .. }
                     | MarketplaceError::PluginNotFound { .. }
                     | MarketplaceError::PluginNotAvailable { .. }
                     | MarketplaceError::InvalidPlugin(_)
-            ) | Self::Store(PluginStoreError::Invalid(_))
+            ) | Self::Store(PluginStoreError::Uncommitted | PluginStoreError::Invalid(_))
         )
     }
 }

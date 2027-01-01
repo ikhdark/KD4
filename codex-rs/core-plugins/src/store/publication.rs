@@ -18,7 +18,7 @@ use super::recovery::TransactionRecovery;
 use super::recovery::config_plugin_state;
 use super::recovery::plugin_path_exists;
 use super::resolve_install_manifest;
-use super::try_lock_plugin_cache_entry;
+use super::lock_plugin_cache_entry;
 use super::validate_plugin_version_segment;
 use crate::manifest::parse_plugin_manifest;
 use codex_file_system::write_bytes_atomically;
@@ -231,7 +231,7 @@ pub(super) fn replace_plugin_root_atomically<G>(
     // A source inside our own destination still needs exclusive authority
     // during staging: another publisher could otherwise remove it mid-copy.
     let lock_target = || {
-        let lock = try_lock_plugin_cache_entry(target_root)
+        let lock = lock_plugin_cache_entry(target_root)
             .map_err(|err| PluginStoreError::io(super::ENTRY_UNAVAILABLE, err))?;
         store.recover_under_entry_lock(target_root)
             .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;
@@ -420,7 +420,7 @@ fn validate_staged_manifest(
     if normalize_name {
         // Resolve against the original source basename, enforcing full
         // manifest validation before a JSON map could collapse duplicate keys.
-        let original = parse_plugin_manifest(source, &path, &contents)
+        let original = parse_plugin_manifest(source, &contents)
             .map_err(staged_manifest_invalid)?;
         let mut value: JsonValue = serde_json::from_str(&contents)
             .map_err(staged_manifest_unparsable)?;
@@ -435,7 +435,7 @@ fn validate_staged_manifest(
             return Err(PluginStoreError::Invalid("staged plugin manifest exceeds size limit".to_string()));
         }
     }
-    let finalized = parse_plugin_manifest(staged_root, &path, &contents)
+    let finalized = parse_plugin_manifest(staged_root, &contents)
         .map_err(staged_manifest_invalid)?;
     if finalized.name != result.plugin_id.plugin_name() {
         return Err(PluginStoreError::Invalid(

@@ -29,6 +29,8 @@ pub struct PluginManifestDiscoveryWarnings {
     pub mcp_servers: Vec<String>,
     pub apps: Vec<String>,
     pub hooks: Vec<String>,
+    /// Icons, screenshots and starter prompts. They do not affect what the plugin can do.
+    pub interface: Vec<String>,
 }
 
 /// MCP server declarations embedded in or referenced by a plugin manifest.

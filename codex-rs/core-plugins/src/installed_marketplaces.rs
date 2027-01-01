@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_config::ConfigLayerStack;
+use codex_plugin::PluginId;
 use codex_plugin::validate_plugin_segment;
 use tracing::warn;
 
@@ -18,8 +19,34 @@ pub(crate) use publication::lock_marketplace_publication;
 pub(crate) use publication::lock_marketplace_publication_for_detail;
 pub(crate) use publication::marketplace_operation_unavailable;
 pub(crate) use publication::marketplace_publication_not_locked;
-pub(crate) use publication::try_lock_marketplace_operation;
+pub(crate) use publication::lock_marketplace_operation;
 pub(crate) use publication::with_marketplace_publication_read;
+
+/// The `config.toml` in the home folder, which the marketplace commands edit.
+pub(crate) fn base_user_config(codex_home: &Path) -> Result<toml::Table, String> {
+    let path = codex_home.join(codex_config::CONFIG_TOML_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(config) => toml::from_str(&config)
+            .map_err(|err| format!("failed to parse user config {}: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(err) => Err(format!("failed to read user config {}: {err}", path.display())),
+    }
+}
+
+/// The plugins of one marketplace that the base user config names, enabled or not.
+pub(crate) fn configured_plugins_of_marketplace(
+    base_user_config: &toml::Table,
+    marketplace_name: &str,
+) -> Vec<PluginId> {
+    base_user_config
+        .get("plugins")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::keys)
+        .filter_map(|key| PluginId::parse(key).ok())
+        .filter(|id| id.marketplace_name() == marketplace_name)
+        .collect()
+}
 
 pub const INSTALLED_MARKETPLACES_DIR: &str = ".tmp/marketplaces";
 

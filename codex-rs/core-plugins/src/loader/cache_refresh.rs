@@ -1,14 +1,18 @@
 //! Refreshing installed plugins from non-curated marketplaces.
 
+use super::materialize::RefreshGitObservationKey;
+use super::materialize::local_plugin_source_identity;
 use super::materialize::materialize_marketplace_plugin_source;
 use super::materialize::observe_refresh_plugin_source_revision;
 use super::materialize::refresh_git_observation_key;
 use crate::is_openai_curated_marketplace_name;
 use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
+use crate::marketplace::MarketplacePlugin;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::list_marketplaces_from_roots;
 use crate::store::PluginStore;
+use crate::store::PluginStoreError;
 use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
 use codex_plugin::PluginId;
@@ -96,7 +100,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
 
     let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
     let marketplace_outcome = discover();
-    let mut plugin_sources = HashMap::<String, (MarketplacePluginSource, Option<String>, String, AbsolutePathBuf)>::new();
+    let mut plugin_sources = HashMap::<String, RefreshCandidate>::new();
 
     for marketplace in marketplace_outcome.marketplaces {
         if is_openai_curated_marketplace_name(&marketplace.name) {
@@ -131,14 +135,12 @@ fn refresh_non_curated_plugin_cache_with_discovery(
                 continue;
             }
 
-            let manifest_fallback = plugin
-                .manifest_fallback
-                .as_ref()
-                .and_then(|fallback| fallback.contents_if_has_metadata())
-                .map(str::to_string);
-            plugin_sources.insert(plugin_key, (
-                plugin.source, manifest_fallback, marketplace.source_identity.clone(), marketplace.path.clone(),
-            ));
+            plugin_sources.insert(plugin_key, RefreshCandidate {
+                manifest_fallback: fallback_contents(&plugin),
+                source: plugin.source,
+                source_identity: marketplace.source_identity.clone(),
+                marketplace_path: marketplace.path.clone(),
+            });
         }
     }
 
@@ -154,8 +156,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
     let mut git_observations = HashMap::new();
     for plugin_id in configured_non_curated_plugin_ids {
         let plugin_key = plugin_id.as_key();
-        let Some((source, manifest_fallback_contents, source_identity, marketplace_path)) = plugin_sources.get(&plugin_key).cloned()
-        else {
+        let Some(candidate) = plugin_sources.remove(&plugin_key) else {
             warn!(
                 target: "codex_core_plugins::loader",
                 plugin = plugin_key,
@@ -163,160 +164,26 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             );
             continue;
         };
-        let refresh_result = (|| -> Result<bool, String> {
-            let validate = || {
-                lease_current_marketplace_plugin(
-                    codex_home,
-                    &plugin_id,
-                    &marketplace_path,
-                    &source,
-                    &source_identity,
-                    manifest_fallback_contents.as_deref(),
-                )
-            };
-            let mut lease = Some(validate()?);
-            // Use proof attached to the committed installation, not the configured
-            // selector or the plugin.json version. An install without that proof is
-            // materialized and compared.
-            let recorded_revision = if source.is_install_materialized() {
-                let installed = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
-                if installed.root.is_some() && installed.matches_marketplace_source(&source_identity) {
-                    installed.plugin_source_revision().map(str::to_string)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            // Local directories and local Git URLs may be inside the live
-            // checkout. Network Git/npm staging needs no live checkout.
-            let lease_for_materialization =
-                source_needs_marketplace_lease_during_materialization(&source);
-            if !lease_for_materialization {
-                drop(lease.take());
-            }
-            let git_observation_key = refresh_git_observation_key(&source, &source_identity);
-            if let Some(recorded_revision) = recorded_revision
-                && let Some(revision) = observe_refresh_plugin_source_revision(
-                    codex_home, &source, git_observation_key.as_ref(), &mut git_observations,
-                )
-                && let Some(identity) =
-                    revision.identity(&source, manifest_fallback_contents.as_deref())
-                && identity == recorded_revision
-            {
-                // The catalog and installed publication may have changed during
-                // the probe. Confirm both again before skipping installation.
-                if lease.is_none() {
-                    lease = Some(validate()?);
-                }
-                let installed = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
-                if installed.root.is_some()
-                    && installed.matches_marketplace_source(&source_identity)
-                    && installed.plugin_source_revision() == Some(identity.as_str())
-                {
-                    return Ok(false);
-                }
-                if !lease_for_materialization {
-                    drop(lease.take());
-                }
-            }
-            // Materialization can observe a newer tip. Do not let a later
-            // candidate skip installation based on the pre-checkout observation.
-            if let Some(key) = &git_observation_key {
-                git_observations.remove(key);
-            }
-            let materialized = materialize_marketplace_plugin_source(codex_home, &source)
-                .map_err(|err| format!("failed to materialize plugin source for {plugin_key}: {err}"))?;
-            let has_verified_remote_revision = materialized.source_revision.is_some();
-            let plugin_source_revision = materialized.plugin_source_revision_identity(
-                &source,
-                manifest_fallback_contents.as_deref(),
-            );
-            let _marketplace_lease = match lease {
-                Some(lease) => lease,
-                None => validate()?,
-            };
-            let source_path = materialized.path;
-            let plugin_version = match manifest_fallback_contents.as_deref() {
-                Some(manifest_contents) => plugin_version_for_source_with_fallback_manifest(
-                    source_path.as_path(),
-                    manifest_contents,
-                ),
-                None => plugin_version_for_source(source_path.as_path()),
-            }
-            .map_err(|err| format!("failed to read plugin version for {plugin_key}: {err}"))?;
-
-            let current = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
-            if current.matches_marketplace_source(&source_identity)
-                && let Some(root) = current.root.as_ref()
-            {
-                let observed_same_revision = plugin_source_revision
-                    .as_deref()
-                    .is_some_and(|revision| current.plugin_source_revision() == Some(revision));
-                let unchanged = observed_same_revision
-                    || match mode {
-                        // Local paths and unproven remote selectors retain their
-                        // existing manifest-version refresh semantics.
-                        NonCuratedCacheRefreshMode::IfVersionChanged
-                            if !has_verified_remote_revision =>
-                        {
-                            root == &store.plugin_root(&plugin_id, &plugin_version)
-                        }
-                        _ => installed_tree_matches(
-                            source_path.as_path(),
-                            root.as_path(),
-                            manifest_fallback_contents.as_deref(),
-                        ),
-                    };
-                if unchanged {
-                    let observed = if !observed_same_revision {
-                        current.installation_id.clone()
-                    } else {
-                        None
-                    };
-                    // Preserve the active root and capability identity while
-                    // recording the revision of an equal publication.
-                    drop(current);
-                    if let (Some(expected), Some(revision)) =
-                        (observed.as_deref(), plugin_source_revision.as_deref())
-                        && let Err(err) = store.record_plugin_source_revision_if_current(
-                            &plugin_id, expected, revision,
-                        )
-                    {
-                        tracing::debug!(
-                            target: "codex_core_plugins::loader",
-                            plugin = plugin_key, error = %err, "could not record unchanged plugin source revision"
-                        );
-                    }
-                    return Ok(false);
-                }
-            }
-            drop(current);
-
-            let mut pending = match manifest_fallback_contents.as_deref() {
-                Some(manifest_contents) => store.begin_install_with_version_and_fallback_manifest(
-                    source_path,
-                    plugin_id.clone(),
-                    plugin_version,
-                    manifest_contents,
-                ),
-                None => store.begin_install_with_version(source_path, plugin_id.clone(), plugin_version),
-            }
-            .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))?;
-            pending.bind_marketplace_source(&source_identity).map_err(|err| err.to_string())?;
-            if let Some(identity) = plugin_source_revision.as_deref() {
-                pending
-                    .bind_marketplace_plugin_source_revision(identity)
-                    .map_err(|err| err.to_string())?;
-            }
-            pending.commit().map_err(|err| format!("failed to commit plugin cache for {plugin_key}: {err}"))?;
-            Ok(true)
-        })();
-        match refresh_result {
+        let mut refresh = |candidate: &RefreshCandidate| {
+            refresh_plugin(codex_home, &store, &plugin_id, candidate, mode, &mut git_observations)
+        };
+        let result = match refresh(&candidate) {
+            // Start over once with what the same marketplace declares now.
+            Err(RefreshFailure::Changed) => candidate
+                .read_again(&plugin_id)
+                .and_then(|candidate| refresh(&candidate)),
+            result => result,
+        };
+        match result {
             Ok(refreshed) => cache_refreshed |= refreshed,
-            Err(message) => refresh_errors.push(NonCuratedCacheRefreshError {
+            Err(failure) => refresh_errors.push(NonCuratedCacheRefreshError {
                 marketplace_name: plugin_id.marketplace_name().to_string(),
-                message,
+                message: match failure {
+                    RefreshFailure::Changed => {
+                        format!("marketplace source for `{plugin_key}` keeps changing during refresh")
+                    }
+                    RefreshFailure::Failed(message) => message,
+                },
             }),
         }
     }
@@ -327,7 +194,211 @@ fn refresh_non_curated_plugin_cache_with_discovery(
     })
 }
 
-fn source_needs_marketplace_lease_during_materialization(source: &MarketplacePluginSource) -> bool {
+/// What an admitted marketplace declares about one configured plugin.
+struct RefreshCandidate {
+    source: MarketplacePluginSource,
+    manifest_fallback: Option<String>,
+    source_identity: String,
+    marketplace_path: AbsolutePathBuf,
+}
+
+enum RefreshFailure {
+    /// The marketplace no longer declares what this attempt had read.
+    Changed,
+    Failed(String),
+}
+
+impl From<String> for RefreshFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl RefreshCandidate {
+    fn declared_now(&self, plugin_id: &PluginId) -> Result<Option<Self>, RefreshFailure> {
+        let plugin_name = plugin_id.plugin_name();
+        let current = crate::marketplace::load_marketplace_for_plugin(&self.marketplace_path, plugin_name)
+            .map_err(|err| err.to_string())?;
+        // Policy admitted this name and source identity. Others need a new discovery.
+        if current.name != plugin_id.marketplace_name()
+            || current.source_identity != self.source_identity
+        {
+            return Ok(None);
+        }
+        Ok(current.plugins.into_iter().find(|plugin| plugin.name == plugin_name).map(|plugin| Self {
+            manifest_fallback: fallback_contents(&plugin),
+            source: plugin.source,
+            source_identity: self.source_identity.clone(),
+            marketplace_path: self.marketplace_path.clone(),
+        }))
+    }
+
+    fn read_again(&self, plugin_id: &PluginId) -> Result<Self, RefreshFailure> {
+        self.declared_now(plugin_id)?.ok_or(RefreshFailure::Changed)
+    }
+
+    /// Marketplaces that the client manages change their installed copies on purpose,
+    /// for example to add the paths of this machine. Only a new version replaces those.
+    fn follows_local_contents(&self, codex_home: &Path) -> bool {
+        matches!(self.source, MarketplacePluginSource::Local { .. })
+            && crate::marketplace::marketplace_root_dir(&self.marketplace_path).is_ok_and(|root| {
+                !crate::marketplace_policy::client_manages_marketplace_root(codex_home, root.as_path())
+            })
+    }
+}
+
+fn fallback_contents(plugin: &MarketplacePlugin) -> Option<String> {
+    plugin
+        .manifest_fallback
+        .as_ref()
+        .and_then(|fallback| fallback.contents_if_has_metadata())
+        .map(str::to_string)
+}
+
+fn refresh_plugin(
+    codex_home: &Path,
+    store: &PluginStore,
+    plugin_id: &PluginId,
+    candidate: &RefreshCandidate,
+    mode: NonCuratedCacheRefreshMode,
+    git_observations: &mut HashMap<RefreshGitObservationKey, String>,
+) -> Result<bool, RefreshFailure> {
+    let plugin_key = plugin_id.as_key();
+    let RefreshCandidate { source, manifest_fallback, source_identity, .. } = candidate;
+    let manifest_fallback = manifest_fallback.as_deref();
+    let validate = || lease_current_marketplace_plugin(codex_home, plugin_id, candidate);
+    let read_installed = || match store.read_plugin(plugin_id) {
+        Ok(installed) if installed.root.is_some() && installed.matches_marketplace_source(source_identity) => {
+            Ok(Some(installed))
+        }
+        Ok(_) | Err(PluginStoreError::Uncommitted) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    };
+    let mut lease = Some(validate()?);
+    // Use proof attached to the committed installation, not the configured
+    // selector or the plugin.json version. An install without that proof is
+    // materialized and compared.
+    let recorded_revision = if source.is_install_materialized() {
+        read_installed()?.and_then(|installed| installed.plugin_source_revision().map(str::to_string))
+    } else {
+        None
+    };
+    // Local directories and local Git URLs may be inside the live
+    // checkout. Network Git/npm staging needs no live checkout.
+    let lease_for_materialization = source_needs_marketplace_lease_during_materialization(source);
+    if !lease_for_materialization {
+        drop(lease.take());
+    }
+    let git_observation_key = refresh_git_observation_key(source, source_identity);
+    if let Some(recorded_revision) = recorded_revision
+        && let Some(revision) = observe_refresh_plugin_source_revision(
+            codex_home, source, git_observation_key.as_ref(), git_observations,
+        )
+        && let Some(identity) = revision.identity(source, manifest_fallback)
+        && identity == recorded_revision
+    {
+        // The catalog and installed publication may have changed during
+        // the probe. Confirm both again before skipping installation.
+        if lease.is_none() {
+            lease = Some(validate()?);
+        }
+        if read_installed()?
+            .is_some_and(|installed| installed.plugin_source_revision() == Some(identity.as_str()))
+        {
+            return Ok(false);
+        }
+        if !lease_for_materialization {
+            drop(lease.take());
+        }
+    }
+    // Materialization can observe a newer tip. Do not let a later
+    // candidate skip installation based on the pre-checkout observation.
+    if let Some(key) = &git_observation_key {
+        git_observations.remove(key);
+    }
+    let local_identity = candidate
+        .follows_local_contents(codex_home)
+        .then(|| local_plugin_source_identity(source, manifest_fallback))
+        .flatten();
+    let materialized = materialize_marketplace_plugin_source(codex_home, source)
+        .map_err(|err| format!("failed to materialize plugin source for {plugin_key}: {err}"))?;
+    let compare_contents = mode == NonCuratedCacheRefreshMode::IfContentsChanged
+        || materialized.source_revision.is_some()
+        || local_identity.is_some();
+    let plugin_source_revision = local_identity
+        .or_else(|| materialized.plugin_source_revision_identity(source, manifest_fallback));
+    let _marketplace_lease = match lease {
+        Some(lease) => lease,
+        None => validate()?,
+    };
+    let source_path = materialized.path;
+    let plugin_version = match manifest_fallback {
+        Some(manifest_contents) => plugin_version_for_source_with_fallback_manifest(
+            source_path.as_path(),
+            manifest_contents,
+        ),
+        None => plugin_version_for_source(source_path.as_path()),
+    }
+    .map_err(|err| format!("failed to read plugin version for {plugin_key}: {err}"))?;
+
+    if let Some(current) = read_installed()?
+        && let Some(root) = current.root.as_ref()
+    {
+        let observed_same_revision = plugin_source_revision
+            .as_deref()
+            .is_some_and(|revision| current.plugin_source_revision() == Some(revision));
+        // Client-managed local sources and unproven remote selectors change with
+        // their manifest version only.
+        let unchanged = observed_same_revision
+            || if compare_contents {
+                installed_tree_matches(source_path.as_path(), root.as_path(), manifest_fallback)
+            } else {
+                root == &store.plugin_root(plugin_id, &plugin_version)
+            };
+        if unchanged {
+            let observed = if !observed_same_revision {
+                current.installation_id.clone()
+            } else {
+                None
+            };
+            // Preserve the active root and capability identity while
+            // recording the revision of an equal publication.
+            drop(current);
+            if let (Some(expected), Some(revision)) =
+                (observed.as_deref(), plugin_source_revision.as_deref())
+                && let Err(err) = store.record_plugin_source_revision_if_current(
+                    plugin_id, expected, revision,
+                )
+            {
+                tracing::debug!(
+                    target: "codex_core_plugins::loader",
+                    plugin = plugin_key, error = %err, "could not record unchanged plugin source revision"
+                );
+            }
+            return Ok(false);
+        }
+    }
+
+    let mut pending = match manifest_fallback {
+        Some(manifest_contents) => store.begin_install_with_version_and_fallback_manifest(
+            source_path,
+            plugin_id.clone(),
+            plugin_version,
+            manifest_contents,
+        ),
+        None => store.begin_install_with_version(source_path, plugin_id.clone(), plugin_version),
+    }
+    .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))?;
+    pending.bind_marketplace_source(source_identity).map_err(|err| err.to_string())?;
+    if let Some(identity) = plugin_source_revision.as_deref() {
+        pending
+            .bind_marketplace_plugin_source_revision(identity)
+            .map_err(|err| err.to_string())?;
+    }
+    pending.commit().map_err(|err| format!("failed to commit plugin cache for {plugin_key}: {err}"))?;
+    Ok(true)
+}
+pub(crate) fn source_needs_marketplace_lease_during_materialization(source: &MarketplacePluginSource) -> bool {
     match source {
         MarketplacePluginSource::Local { .. } => true,
         MarketplacePluginSource::Git { url, .. } => {
@@ -340,43 +411,25 @@ fn source_needs_marketplace_lease_during_materialization(source: &MarketplacePlu
 fn lease_current_marketplace_plugin(
     codex_home: &Path,
     plugin_id: &PluginId,
-    marketplace_path: &AbsolutePathBuf,
-    source: &MarketplacePluginSource,
-    source_identity: &str,
-    fallback_manifest: Option<&str>,
-) -> Result<fs::File, String> {
+    candidate: &RefreshCandidate,
+) -> Result<fs::File, RefreshFailure> {
     // The selected declaration must still belong to the admitted marketplace
     // and carry the same materialization and fallback inputs.
-    let lease = crate::installed_marketplaces::try_lock_marketplace_operation(
+    let lease = crate::installed_marketplaces::lock_marketplace_operation(
         codex_home,
         plugin_id.marketplace_name(),
     )
     .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
-    let current = crate::marketplace::load_marketplace_for_plugin(
-        marketplace_path,
-        plugin_id.plugin_name(),
-    )
-    .map_err(|err| err.to_string())?;
-    let plugin_key = plugin_id.as_key();
-    let current_plugin = current
-        .plugins
-        .iter()
-        .find(|plugin| plugin.name == plugin_id.plugin_name())
-        .ok_or_else(|| format!("marketplace plugin `{plugin_key}` changed during refresh; retry"))?;
-    if current.name != plugin_id.marketplace_name()
-        || current.source_identity != source_identity
-        || &current_plugin.source != source
-        || current_plugin
-            .manifest_fallback
-            .as_ref()
-            .and_then(|fallback| fallback.contents_if_has_metadata())
-            != fallback_manifest
-    {
-        return Err(format!("marketplace source for `{plugin_key}` changed during refresh; retry"));
+    match candidate.declared_now(plugin_id)? {
+        Some(current)
+            if current.source == candidate.source
+                && current.manifest_fallback == candidate.manifest_fallback =>
+        {
+            Ok(lease)
+        }
+        _ => Err(RefreshFailure::Changed),
     }
-    Ok(lease)
 }
-
 #[derive(Debug)]
 pub(crate) struct NonCuratedCacheRefreshOutcome {
     pub(crate) cache_refreshed: bool,

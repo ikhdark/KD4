@@ -1,25 +1,59 @@
+//! Find the plugins that the user's message names.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use codex_core_plugins::PluginLoadOutcome;
+use codex_plugin::PluginId;
 use codex_protocol::user_input::UserInput;
 
 use crate::PLUGIN_TEXT_MENTION_SIGIL;
 
 use super::PluginCapabilitySummary;
 
-/// Collect explicit structured or linked `plugin://...` mentions.
+const PLUGIN_SWITCHED_OFF: &str = "it is switched off in the user's configuration";
+const PLUGIN_NOT_AVAILABLE: &str = "it is not installed, or plugins are switched off for this workspace";
+const PLUGIN_ONLY_HOOKS: &str = "it only provides hooks, which run by themselves";
+const PLUGIN_NOTHING_USABLE: &str = "it provides no MCP server, app or hook that works here";
+
+/// The plugins that the user's message names, split by what they offer here.
+#[derive(Default)]
+pub(crate) struct MentionedPlugins {
+    pub(crate) usable: Vec<PluginCapabilitySummary>,
+    pub(crate) unusable: Vec<UnusablePluginMention>,
+}
+
+pub(crate) struct UnusablePluginMention {
+    pub(crate) config_name: String,
+    pub(crate) reason: String,
+}
+
+impl MentionedPlugins {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.usable.is_empty() && self.unusable.is_empty()
+    }
+}
+
+/// Collect explicit structured or linked `plugin://...` mentions, and a plain `@name`
+/// that is the name of exactly one loaded plugin.
 pub(crate) fn collect_explicit_plugin_mentions(
     input: &[UserInput],
-    plugins: &[PluginCapabilitySummary],
-) -> Vec<PluginCapabilitySummary> {
-    if plugins.is_empty() {
-        return Vec::new();
-    }
-
+    loaded: &PluginLoadOutcome,
+) -> MentionedPlugins {
+    let plugins = loaded.capability_summaries();
+    let plain_names = plugins
+        .iter()
+        .filter_map(|plugin| PluginId::parse(&plugin.config_name).ok())
+        .collect::<Vec<_>>();
     let mut mentioned_config_names = HashSet::new();
     let mut collect_path = |path: &str| {
         if let Some(config_name) = plugin_config_name_from_path(path) {
             mentioned_config_names.insert(config_name.to_string());
+        } else if let Some(name) = path.strip_prefix(PLUGIN_TEXT_MENTION_SIGIL) {
+            let mut named = plain_names.iter().filter(|id| id.plugin_name().eq_ignore_ascii_case(name));
+            if let (Some(id), None) = (named.next(), named.next()) {
+                mentioned_config_names.insert(id.as_key());
+            }
         }
     };
 
@@ -29,23 +63,49 @@ pub(crate) fn collect_explicit_plugin_mentions(
                 // Plugin plaintext links use `@`, not the default `$` tool sigil.
                 collect_linked_plugins(text, &mut collect_path);
             }
+            // Only a typed text can hold a plain name.
+            UserInput::Mention { path, .. } if path.starts_with(PLUGIN_TEXT_MENTION_SIGIL) => {}
             UserInput::Mention { path, .. } => collect_path(path),
             _ => {}
         }
     }
 
     if mentioned_config_names.is_empty() {
-        return Vec::new();
+        return MentionedPlugins::default();
     }
 
-    let mut mentioned_plugins: Vec<_> = plugins
+    let mut usable: Vec<_> = plugins
         .iter()
-        .filter(|plugin| mentioned_config_names.contains(plugin.config_name.as_str()))
+        .filter(|plugin| mentioned_config_names.remove(plugin.config_name.as_str()))
         .cloned()
         .collect();
+    let mut unusable: Vec<_> = mentioned_config_names
+        .into_iter()
+        // Only a valid id is repeated to the model.
+        .filter(|config_name| PluginId::parse(config_name).is_ok())
+        .map(|config_name| UnusablePluginMention {
+            reason: unusable_reason(loaded, &config_name),
+            config_name,
+        })
+        .collect();
     // Canonicalize the model-facing projection, not the execution or UI inventory.
-    mentioned_plugins.sort_unstable_by(|left, right| left.config_name.cmp(&right.config_name));
-    mentioned_plugins
+    usable.sort_unstable_by(|left, right| left.config_name.cmp(&right.config_name));
+    unusable.sort_unstable_by(|left, right| left.config_name.cmp(&right.config_name));
+    MentionedPlugins { usable, unusable }
+}
+
+fn unusable_reason(loaded: &PluginLoadOutcome, config_name: &str) -> String {
+    let Some(plugin) = loaded.plugins().iter().find(|plugin| plugin.config_name == config_name) else {
+        return PLUGIN_NOT_AVAILABLE.to_string();
+    };
+    if !plugin.enabled {
+        return PLUGIN_SWITCHED_OFF.to_string();
+    }
+    match &plugin.error {
+        Some(error) => error.clone(),
+        None if plugin.hook_sources.is_empty() => PLUGIN_NOTHING_USABLE.to_string(),
+        None => PLUGIN_ONLY_HOOKS.to_string(),
+    }
 }
 
 /// Ignore app/browser targeting parameters when matching the plugin identity.
@@ -103,8 +163,36 @@ fn collect_linked_plugins(text: &str, mut collect_path: impl FnMut(&str)) {
             index = end_index;
             continue;
         }
+        if byte == sigil as u8
+            && let Some(name_end) = plain_mention_end(text_bytes, index)
+        {
+            collect_path(&text[index..name_end]);
+            index = name_end;
+            continue;
+        }
         index += 1;
     }
+}
+
+/// The end of a name that stands alone after the sigil. Scopes, addresses and paths
+/// such as `@scope/package`, `me@example.org` or `@file.rs` are none.
+fn plain_mention_end(text: &[u8], sigil: usize) -> Option<usize> {
+    if sigil > 0 && !text[sigil - 1].is_ascii_whitespace() && text[sigil - 1] != b'(' {
+        return None;
+    }
+    let length = text[sigil + 1..]
+        .iter()
+        .take_while(|byte| is_mention_name_char(**byte) && **byte != b':')
+        .count();
+    let end = sigil + 1 + length;
+    let ends_word = match text[end..] {
+        [] => true,
+        [next, after, ..] if matches!(next, b'.' | b',' | b':' | b';' | b'!' | b'?' | b')') => {
+            after.is_ascii_whitespace()
+        }
+        [next, ..] => next.is_ascii_whitespace() || matches!(next, b'.' | b',' | b':' | b'!' | b'?' | b')'),
+    };
+    (length > 0 && ends_word).then_some(end)
 }
 
 /// Syntactic Markdown literals are examples, not invocations. Keep offsets into

@@ -17,6 +17,7 @@ use crate::remote::RemoteMarketplace;
 use crate::remote::RemoteMarketplaceLoadFailure;
 use crate::remote::RemoteMarketplaceSource;
 use crate::remote::RemotePluginCatalogError;
+use crate::remote::RemotePluginInstalledItem;
 use crate::remote::RemotePluginScope;
 use crate::remote::RemotePluginServiceConfig;
 use crate::remote::RemotePluginSummary;
@@ -63,10 +64,19 @@ async fn fetch_remote_installed_plugins_with_client(
     let mut installed_plugins = [global, workspace, user]
         .into_iter()
         .flat_map(|(_scope, plugins)| plugins)
-        .map(|plugin| remote_installed_plugin_to_cache_entry(&plugin))
-        .collect::<Result<Vec<_>, _>>()?;
+        .filter_map(|plugin| readable_cache_entry(&plugin))
+        .collect::<Vec<_>>();
     sort_remote_installed_plugins_by_marketplace(&mut installed_plugins);
     Ok(installed_plugins)
+}
+
+/// One malformed record is left out with a warning and does not hide the others.
+pub(in crate::remote) fn readable_cache_entry(plugin: &RemotePluginInstalledItem) -> Option<RemoteInstalledPlugin> {
+    remote_installed_plugin_to_cache_entry(plugin)
+        .inspect_err(|error| {
+            tracing::warn!(remote_plugin_id = %plugin.plugin.id, %error, "skipping a malformed installed plugin record");
+        })
+        .ok()
 }
 
 pub(in crate::remote) fn sort_remote_installed_plugins_by_marketplace(plugins: &mut [RemoteInstalledPlugin]) {
@@ -85,11 +95,12 @@ pub(crate) async fn fetch_remote_installed_plugins_partial(
 ) -> Result<(Vec<RemoteInstalledPlugin>, Vec<RemoteMarketplaceLoadFailure>), RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let fetch = |scope| async move {
-        fetch_installed_plugins_for_scope_with_client(&config.http_clients, config, auth, scope)
-            .await?
-            .iter()
-            .map(remote_installed_plugin_to_cache_entry)
-            .collect::<Result<Vec<_>, _>>()
+        let plugins =
+            fetch_installed_plugins_for_scope_with_client(&config.http_clients, config, auth, scope)
+                .await?;
+        Ok::<_, RemotePluginCatalogError>(
+            plugins.iter().filter_map(readable_cache_entry).collect::<Vec<_>>(),
+        )
     };
     let (global, workspace, user) = tokio::join!(
         fetch(RemotePluginScope::Global),

@@ -1,9 +1,15 @@
+use crate::installed_marketplaces::base_user_config;
+use crate::installed_marketplaces::configured_plugins_of_marketplace;
 use crate::installed_marketplaces::lock_marketplace_publication;
 use crate::installed_marketplaces::marketplace_operation_unavailable;
 use crate::installed_marketplaces::marketplace_publication_not_locked;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
+use crate::manager::PluginUninstallError;
+use crate::manager::uninstall_configured_plugin;
+use crate::marketplace_policy::client_manages_marketplace;
 use crate::marketplace_upgrade::ConfigLayerReload;
+use crate::store::PluginStore;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
@@ -27,6 +33,10 @@ pub struct MarketplaceRemoveRequest {
 pub struct MarketplaceRemoveOutcome {
     pub marketplace_name: String,
     pub removed_installed_root: Option<AbsolutePathBuf>,
+    /// Plugins of the marketplace that were uninstalled with it.
+    pub uninstalled_plugins: Vec<String>,
+    /// Plugins that could not be uninstalled, with the reason.
+    pub kept_plugins: Vec<(String, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,10 +66,11 @@ fn remove_marketplace_sync(
     reload_config: &ConfigLayerReload,
     request: MarketplaceRemoveRequest,
 ) -> Result<MarketplaceRemoveOutcome, MarketplaceRemoveError> {
-    let marketplace_name = request.marketplace_name;
+    let base_config = base_user_config(codex_home).map_err(MarketplaceRemoveError::Internal)?;
+    let marketplace_name = configured_spelling(&base_config, request.marketplace_name);
     validate_plugin_segment(&marketplace_name, "marketplace name")
         .map_err(MarketplaceRemoveError::InvalidRequest)?;
-    let operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+    let operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceRemoveError::Internal(marketplace_operation_unavailable(err)))?;
 
     let reload_layers = || reload_config().map_err(|err| MarketplaceRemoveError::Internal(
@@ -102,7 +113,12 @@ fn remove_marketplace_sync(
         // A new layer may own the snapshot, or we may be unable to check.
         // The base removal succeeded, but the staged root must be restored.
         if removed_config {
-            return Ok(MarketplaceRemoveOutcome { marketplace_name, removed_installed_root: None });
+            return Ok(MarketplaceRemoveOutcome {
+                marketplace_name,
+                removed_installed_root: None,
+                uninstalled_plugins: Vec::new(),
+                kept_plugins: Vec::new(),
+            });
         }
         return Err(err);
     }
@@ -120,10 +136,59 @@ fn remove_marketplace_sync(
         }));
     }
 
+    let (uninstalled_plugins, kept_plugins) =
+        uninstall_marketplace_plugins(codex_home, &base_config, &marketplace_name);
     Ok(MarketplaceRemoveOutcome {
         marketplace_name,
         removed_installed_root,
+        uninstalled_plugins,
+        kept_plugins,
     })
+}
+
+/// The name as the base user config spells it, if exactly one entry differs by case only.
+fn configured_spelling(base_config: &toml::Table, requested: String) -> String {
+    let Some(marketplaces) = base_config.get("marketplaces").and_then(toml::Value::as_table) else {
+        return requested;
+    };
+    if marketplaces.contains_key(&requested) {
+        return requested;
+    }
+    let mut similar = marketplaces.keys().filter(|name| name.eq_ignore_ascii_case(&requested));
+    match (similar.next(), similar.next()) {
+        (Some(name), None) => name.clone(),
+        _ => requested,
+    }
+}
+
+/// Without its marketplace a plugin would keep running but appear in no list. The
+/// client replaces its own marketplaces during an update, so their plugins stay.
+fn uninstall_marketplace_plugins(
+    codex_home: &Path,
+    base_config: &toml::Table,
+    marketplace_name: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut uninstalled, mut kept) = (Vec::new(), Vec::new());
+    let removable = base_config
+        .get("marketplaces")
+        .and_then(|marketplaces| marketplaces.get(marketplace_name))
+        .is_some_and(|marketplace| !client_manages_marketplace(codex_home, marketplace));
+    if !removable {
+        return (uninstalled, kept);
+    }
+    for plugin_id in configured_plugins_of_marketplace(base_config, marketplace_name) {
+        let result = PluginStore::try_new(codex_home.to_path_buf())
+            .map_err(PluginUninstallError::from)
+            .and_then(|store| uninstall_configured_plugin(&store, codex_home, &plugin_id));
+        match result {
+            Ok(_retired) => uninstalled.push(plugin_id.as_key()),
+            Err(err) => {
+                tracing::warn!(plugin = %plugin_id.as_key(), error = %err, "failed to uninstall a plugin of a removed marketplace");
+                kept.push((plugin_id.as_key(), err.to_string()));
+            }
+        }
+    }
+    (uninstalled, kept)
 }
 
 fn ensure_no_other_layer_references(

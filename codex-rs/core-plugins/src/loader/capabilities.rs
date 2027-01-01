@@ -11,6 +11,22 @@ use std::path::Path;
 use tracing::warn;
 use crate::loader::apps::load_plugin_apps_from_manifest;
 use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
+use codex_plugin::AppDeclaration;
+
+const NOTHING_USABLE: &str = "it provides no MCP server or hook, so nothing of it works here";
+
+/// Parts of a valid plugin that this program cannot use: it runs no apps and no skills.
+pub(crate) fn unusable_parts(apps: &[AppDeclaration], nothing_else: bool) -> Vec<String> {
+    let mut parts = apps
+        .iter()
+        .filter(|app| app.required)
+        .map(|app| format!("it cannot work without the app `{}`, which is not available here", app.name))
+        .collect::<Vec<_>>();
+    if nothing_else && parts.is_empty() {
+        parts.push(NOTHING_USABLE.to_string());
+    }
+    parts
+}
 
 pub(super) fn default_config_path(plugin_root: &Path, name: &str) -> std::io::Result<Vec<AbsolutePathBuf>> {
     let path = plugin_root.join(name);

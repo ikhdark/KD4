@@ -1,8 +1,6 @@
 use super::MarketplaceAddError;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub(super) fn clone_git_source(
     url: &str,
@@ -15,7 +13,6 @@ pub(super) fn clone_git_source(
         ref_name,
         sparse_paths,
         destination,
-        Duration::from_secs(30),
     )
     .map_err(MarketplaceAddError::Internal)
 }
@@ -74,15 +71,6 @@ pub(super) fn ensure_marketplace_destination_is_inside_install_root(
     Ok(())
 }
 
-pub(super) fn replace_marketplace_root(
-    staged_root: &Path,
-    destination: &Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(staged_root, destination)
-}
 
 pub(super) fn marketplace_staging_root(install_root: &Path) -> PathBuf {
     install_root.join(".staging")

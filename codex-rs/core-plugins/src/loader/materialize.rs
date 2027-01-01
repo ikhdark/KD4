@@ -31,6 +31,25 @@ impl MaterializedMarketplacePluginSource {
 pub(super) enum MarketplacePluginSourceRevision {
     Git(String),
     Npm(String),
+    Local(String),
+}
+
+/// What an installation from a local source records about that source. Take it before
+/// copying: a later edit then looks like a change, never the other way round.
+pub(crate) fn local_plugin_source_identity(
+    source: &MarketplacePluginSource,
+    fallback: Option<&str>,
+) -> Option<String> {
+    let MarketplacePluginSource::Local { path } = source else {
+        return None;
+    };
+    let state = super::tree_comparison::local_source_state(path.as_path())
+        .inspect_err(|err| tracing::debug!(
+            target: "codex_core_plugins::loader",
+            error = %err, "could not record the state of a local plugin source"
+        ))
+        .ok()?;
+    MarketplacePluginSourceRevision::Local(state).identity(source, fallback)
 }
 
 impl MarketplacePluginSourceRevision {
@@ -54,6 +73,9 @@ impl MarketplacePluginSourceRevision {
                 MarketplacePluginSource::Npm { package, version, registry },
             ) if registry.as_deref().is_none_or(revision_identity_url_safe) => {
                 serde_json::to_string(&("npm1", package, version, registry, integrity, fallback))
+            }
+            (Self::Local(state), MarketplacePluginSource::Local { path }) => {
+                serde_json::to_string(&("local1", path, state, fallback))
             }
             _ => return None,
         }
@@ -382,7 +404,8 @@ impl GitPluginCommandError {
 }
 
 fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<std::process::Output, GitPluginCommandError> {
-    run_git_with_timeout(args, cwd, std::time::Duration::from_secs(120))
+    let command = crate::bounded_command::git_transfer_command("git");
+    run_git_command(command, args, cwd, crate::bounded_command::GIT_TRANSFER_TIMEOUT)
 }
 
 fn run_git_with_timeout(
@@ -390,7 +413,15 @@ fn run_git_with_timeout(
     cwd: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, GitPluginCommandError> {
-    let mut command = crate::bounded_command::git_command("git");
+    run_git_command(crate::bounded_command::git_command("git"), args, cwd, timeout)
+}
+
+fn run_git_command(
+    mut command: std::process::Command,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, GitPluginCommandError> {
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);

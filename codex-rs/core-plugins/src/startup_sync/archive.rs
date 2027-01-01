@@ -34,6 +34,7 @@ const CURATED_PLUGINS_MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
 const DOWNLOADING_EXPORT_ARCHIVE: &str = "downloading the curated plugins export archive";
 const EXTRACTING_ARCHIVE: &str = "extracting the curated plugins archive";
+const NO_ANSWER: &str = "the server did not answer";
 
 #[derive(Debug, Deserialize)]
 struct GitHubRepositorySummary {
@@ -353,9 +354,12 @@ async fn fetch_github_bytes(
     url: &str,
     context: &str,
 ) -> Result<Vec<u8>, String> {
-    let response = github_request(http_clients, url)
-        .send()
+    let request = github_request(http_clients, url)
+        .timeout(crate::remote::DOWNLOAD_TOTAL_TIMEOUT)
+        .send();
+    let response = crate::remote::before_download_stall(request)
         .await
+        .ok_or_else(|| request_failed(context, url, NO_ANSWER))?
         .map_err(|err| request_failed(context, url, err))?;
     let body =
         crate::remote::read_plugin_http_response(response, CURATED_PLUGINS_MAX_ARCHIVE_BYTES)
@@ -398,12 +402,14 @@ async fn fetch_public_bytes(
             "failed to {context}: backend returned an unsupported download URL {safe_url}"
         ));
     }
-    let response = http_clients
+    let request = http_clients
         .get(url)
-        .timeout(CURATED_PLUGINS_BACKUP_ARCHIVE_TIMEOUT)
+        .timeout(crate::remote::DOWNLOAD_TOTAL_TIMEOUT)
         .redirect_filter(crate::remote_bundle::is_allowed_bundle_download_url)
-        .send()
+        .send();
+    let response = crate::remote::before_download_stall(request)
         .await
+        .ok_or_else(|| request_failed(context, &safe_url, NO_ANSWER))?
         .map_err(|err| request_failed(context, &safe_url, err.without_url()))?;
     let body =
         crate::remote::read_plugin_http_response(response, CURATED_PLUGINS_MAX_ARCHIVE_BYTES)

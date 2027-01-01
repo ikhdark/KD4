@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
 use codex_config::ConfigLayerStack;
+use codex_config::types::McpServerConfig;
 
 const REMOTE_DISCOVERY_INCOMPLETE: &str =
     "Remote plugin discovery is incomplete; some remotely installed plugins may be missing.";
@@ -32,31 +33,40 @@ fn plugin_publication(
     )
 }
 
-fn retain_first_active_plugin_mcp_server_by_name(plugins: &mut [LoadedPlugin]) -> Vec<String> {
-    let mut winning_plugins = HashMap::<String, String>::new();
+/// The first active plugin keeps a server name. A later plugin with another server of
+/// that name provides it as `<plugin>_<server>`; the same server is not started twice.
+/// The user's settings were applied under the original name before.
+fn separate_plugin_mcp_servers_by_name(plugins: &mut [LoadedPlugin]) -> Vec<String> {
+    let mut taken = plugins
+        .iter()
+        .filter(|plugin| plugin.is_active())
+        .flat_map(|plugin| plugin.mcp_servers.keys().cloned())
+        .collect::<HashSet<_>>();
+    let mut winners = HashMap::<String, (String, McpServerConfig)>::new();
     let mut warnings = Vec::new();
-    for plugin in plugins {
-        if !plugin.is_active() {
-            continue;
-        }
-        let plugin_config_name = plugin.config_name.clone();
-        plugin.mcp_servers.retain(|server_name, _| {
-            let Some(winning_plugin) = winning_plugins.get(server_name) else {
-                winning_plugins.insert(server_name.clone(), plugin_config_name.clone());
-                return true;
+    for plugin in plugins.iter_mut().filter(|plugin| plugin.is_active()) {
+        let plugin_name = plugin.config_name.split('@').next().unwrap_or_default().to_owned();
+        let mut servers = std::mem::take(&mut plugin.mcp_servers).into_iter().collect::<Vec<_>>();
+        servers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (server_name, config) in servers {
+            let Some((winning_plugin, winning_config)) = winners.get(&server_name) else {
+                winners.insert(server_name.clone(), (plugin.config_name.clone(), config.clone()));
+                plugin.mcp_servers.insert(server_name, config);
+                continue;
             };
-            warn!(
-                target: "codex_core_plugins::manager",
-                server = %server_name,
-                winning_plugin = %winning_plugin,
-                ignored_plugin = %plugin_config_name,
-                "ignoring duplicate plugin MCP server name"
-            );
+            if *winning_config == config {
+                continue;
+            }
+            let own_name = format!("{plugin_name}_{server_name}");
+            if taken.insert(own_name.clone()) {
+                plugin.mcp_servers.insert(own_name, config);
+                continue;
+            }
             warnings.push(format!(
-                "Plugin `{plugin_config_name}` cannot provide MCP server `{server_name}` because plugin `{winning_plugin}` already provides that name. Other plugin capabilities remain available."
+                "Plugin `{}` cannot provide MCP server `{server_name}` because plugin `{winning_plugin}` already provides that name. Other plugin capabilities remain available.",
+                plugin.config_name
             ));
-            false
-        });
+        }
     }
     warnings.sort();
     warnings
@@ -73,7 +83,7 @@ fn resolve_loaded_plugins_for_auth_mode(
         }
     }
     let (mut capability_warnings, mut discovery_warnings) = plugin_load_warnings(&plugins);
-    capability_warnings.extend(retain_first_active_plugin_mcp_server_by_name(&mut plugins));
+    capability_warnings.extend(separate_plugin_mcp_servers_by_name(&mut plugins));
     if remote_discovery_incomplete {
         discovery_warnings.push(REMOTE_DISCOVERY_INCOMPLETE.to_string());
     }
@@ -140,6 +150,7 @@ impl PluginsManager {
                 return PluginLoadOutcome::default().with_load_diagnostics(Vec::new(), vec![warning]);
             }
         };
+        self.maintenance.report_missing(config, loaded.missing.clone());
         let resolved_auth_mode = self.auth_mode();
         let outcome = resolve_loaded_plugins_for_auth_mode(
             loaded.plugins.clone(),
@@ -268,6 +279,7 @@ impl PluginsManager {
             remote_ids,
             remote_discovery_incomplete,
             retryable_failure,
+            missing: _,
         } = loaded;
         let mut cache = match self.loaded_plugins_cache.write() {
             Ok(cache) => cache,
