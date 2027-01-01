@@ -2,7 +2,6 @@ mod environment;
 mod local_file_system;
 mod regular_file;
 
-pub use codex_file_system::CopyOptions;
 pub use codex_file_system::CreateDirectoryOptions;
 pub use codex_file_system::ExecutorFileSystem;
 pub use codex_file_system::FileMetadata;

@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use codex_context_fragments::ModelContextBudget;
 use codex_context_fragments::RenderedContextFragment;
-use codex_hooks::hook_output_fits_inline;
 use codex_protocol::items::HookPromptFragment;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::ContentItem;
@@ -277,9 +276,7 @@ pub(super) async fn admit_hook_feedback(
     role: &str,
     text: String,
 ) -> String {
-    if hook_output_fits_inline(&text)
-        && turn_context.hook_context_budget.lock().await.try_take(&text)
-    {
+    if turn_context.hook_context_budget.lock().await.try_take(&text) {
         return text;
     }
     retain_omitted_hook_source(
@@ -307,8 +304,7 @@ pub(super) async fn admit_stop_hook_fragments(
             if fragment.text.trim().is_empty() {
                 continue;
             }
-            if hook_output_fits_inline(&fragment.text)
-                && let Some(ResponseItem::Message { content, .. }) =
+            if let Some(ResponseItem::Message { content, .. }) =
                     build_hook_prompt_message(std::slice::from_ref(&fragment))
                 && let [ContentItem::InputText { text }] = content.as_slice()
                 && budget.try_take(text)
@@ -354,9 +350,8 @@ fn additional_context_messages_with_budget(
         .into_iter()
         .enumerate()
         .filter_map(|(index, source)| {
-            let within_fragment_budget = hook_output_fits_inline(&source);
             let text = HookAdditionalContext::new(source).render();
-            if !within_fragment_budget || !budget.try_take(&text) {
+            if !budget.try_take(&text) {
                 omitted.push((index, text));
                 return None;
             }

@@ -12,10 +12,12 @@ use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 use codex_tools::builtin_specs::create_update_plan_tool_for_role;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::decoded_by;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::unsupported_payload;
 use codex_protocol::plan_tool::PlanUpdateEffect;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde_json::Value as JsonValue;
@@ -286,6 +288,10 @@ impl PlanHandler {
 }
 
 impl CoreToolRuntime for PlanHandler {
+    fn check_arguments(&self, arguments: &str) -> Option<Result<(), ToolFailure>> {
+        Some(decoded_by::<PlanToolArgs>(arguments))
+    }
+
     fn delegates_workspace_admission(&self) -> bool {
         // Publication is admitted by PlanStore, not by a workspace lease.
         true

@@ -109,14 +109,6 @@ pub trait ToolOutput: Send {
         false
     }
 
-    /// Whether generic recovery storage may retain this producer's evidence.
-    /// Model-only/private outputs must opt out until typed recovery enforces
-    /// their access boundary. Fitting outputs stay native; oversized delivery
-    /// is explicitly unavailable rather than spilling into ordinary artifacts.
-    fn allows_generic_artifact_retention(&self) -> bool {
-        true
-    }
-
     /// Host delivery status, distinct from execution success and output text.
     fn model_delivery_unavailable(&self) -> bool {
         false
@@ -265,10 +257,6 @@ where
 
     fn requires_canonical_artifact(&self) -> bool {
         (**self).requires_canonical_artifact()
-    }
-
-    fn allows_generic_artifact_retention(&self) -> bool {
-        (**self).allows_generic_artifact_retention()
     }
 
     fn model_delivery_unavailable(&self) -> bool {

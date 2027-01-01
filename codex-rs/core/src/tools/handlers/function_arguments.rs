@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 use serde_json::Value;
 
+use codex_protocol::tool_failure::ToolFailure;
+
 use crate::FunctionCallError;
 
 const CORRECT_FIELD_BY_ADVERTISED_TYPE: &str =
@@ -121,6 +123,14 @@ pub(crate) fn parse_function_argument_value(arguments: &str) -> Result<Value, Fu
         .value
         .map(Arc::unwrap_or_clone)
         .map_err(|failure| FunctionCallError::structured(Arc::unwrap_or_clone(failure)))
+}
+
+/// `CoreToolRuntime::check_arguments` of a tool whose arguments are one type.
+pub(crate) fn decoded_by<T>(arguments: &str) -> Result<(), ToolFailure>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    parse_arguments::<T>(arguments).map(|_| ()).map_err(|error| error.failure())
 }
 
 pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>

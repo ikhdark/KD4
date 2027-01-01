@@ -15,6 +15,7 @@ use crate::program_resolver;
 use crate::server_environment::create_env_for_mcp_server;
 use crate::stdio_process_transport::StdioProcessTransport;
 
+mod batch_command;
 mod native_launch;
 
 use native_launch::ServerCommand;

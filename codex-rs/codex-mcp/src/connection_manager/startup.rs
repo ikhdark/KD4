@@ -57,6 +57,10 @@ pub(super) struct ClientReuseContext {
 }
 
 impl ClientReuseContext {
+    pub(super) fn serves(&self, context: &McpRuntimeContext, server: &McpServerConfig) -> bool {
+        self.discover_tools && self.runtime_context.server_scope_matches(context, server)
+    }
+
     fn is_compatible_with(&self, other: &Self) -> bool {
         self.runtime_context
                 .is_compatible_with(&other.runtime_context)
@@ -87,29 +91,38 @@ impl StartupTerminalStatus {
     }
 }
 
+/// What a manager takes over from the one before it.
+enum ReusableClient<'a> {
+    /// It works, or starts on its first use.
+    Ready(&'a AsyncManagedClient),
+    /// Its start goes on.
+    Starting(&'a AsyncManagedClient),
+}
+
 impl McpConnectionManager {
     async fn reusable_client(
         &self,
         server_name: &str,
         server: &McpServerConfig,
-    ) -> Option<&AsyncManagedClient> {
+    ) -> Option<ReusableClient<'_>> {
         if !self.tool_plugin_provenance.admits(server_name) { return None; }
         let previous_server = self.server_definitions.get(server_name)?;
         let client = self.clients.get(server_name)?;
         if previous_server == server && client.is_deferred_unstarted() {
             // Reuse the unstarted deferred owner; a health check would start it.
-            return Some(client);
+            return Some(ReusableClient::Ready(client));
         }
-        if previous_server != server
-            || !client.startup_complete.load(Ordering::Acquire)
-        {
+        if previous_server != server {
             return None;
+        }
+        if !client.startup_complete.load(Ordering::Acquire) {
+            return Some(ReusableClient::Starting(client));
         }
         let ready = client.client().await.ok()?;
-        if !ready.client.is_healthy().await {
+        if ready.client.is_lost().await {
             return None;
         }
-        Some(client)
+        Some(ReusableClient::Ready(client))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -225,6 +238,9 @@ impl McpConnectionManager {
             tool_catalog_cache: StdMutex::new(None),
             elicitation_requests: elicitation_requests.clone(),
             client_reuse_context,
+            restarts: previous_manager
+                .map(|previous| previous.restarts.clone())
+                .unwrap_or_default(),
             shutdown_started: AtomicBool::new(false),
             shutdown_complete: tokio::sync::watch::channel(false).0,
             startup_diagnostics_complete: tokio::sync::watch::channel(diagnostics.is_none()).0,
@@ -245,11 +261,36 @@ impl McpConnectionManager {
                 Some(_) => None,
                 None => None,
             };
-            if let Some(mut client) = reusable_client.and_then(AsyncManagedClient::retain_for_manager) {
+            let (retained, is_starting) = match reusable_client {
+                Some(ReusableClient::Ready(client)) => (client.retain_for_manager(), false),
+                // A reload by the user is the way to end a start that hangs.
+                Some(ReusableClient::Starting(client)) if !explicit_refresh => {
+                    (client.retain_for_manager(), true)
+                }
+                Some(ReusableClient::Starting(_)) | None => (None, false),
+            };
+            let retained = retained.map(|mut client| {
                 client.tool_plugin_provenance = Arc::clone(&tool_plugin_provenance);
-                manager.clients.insert(server_name.clone(), client);
+                client
+            });
+            if let Some(client) = retained.as_ref().filter(|_| !is_starting) {
+                manager.clients.insert(server_name.clone(), client.clone());
                 reused_server_names.push(server_name.clone());
                 continue;
+            }
+            if retained.is_none() {
+                let previous_client = previous_manager
+                    .filter(|previous| {
+                        !explicit_refresh
+                            && previous.server_definitions.get(server_name) == Some(server)
+                    })
+                    .and_then(|previous| previous.clients.get(server_name));
+                match previous_client {
+                    Some(client) if client.is_lost().await => {
+                        manager.restarts.note_restart(server_name, client.has_started());
+                    }
+                    _ => manager.restarts.note_start(server_name),
+                }
             }
             let cancel_token = startup_cancellation_token.child_token();
             // Ad hoc status clients are never catalog donors for threads.
@@ -263,7 +304,7 @@ impl McpConnectionManager {
                 ));
             let deferred_catalog = match deferred_key
                 .as_ref()
-                .filter(|_| runtime_context.defers_optional_stdio_startup())
+                .filter(|_| retained.is_none() && runtime_context.defers_optional_stdio_startup())
             {
                 Some(key) => find_deferred_catalog(key).await,
                 None => None,
@@ -287,10 +328,11 @@ impl McpConnectionManager {
                 },
             )
             .await;
-            let async_managed_client = AsyncManagedClient::new(
+            let outlives_limit = defer_optional_servers && !server.required;
+            let async_managed_client = retained.unwrap_or_else(|| AsyncManagedClient::new(
                 server_name.clone(),
                 server.clone(),
-                cancel_token.clone(),
+                cancel_token,
                 tx_event.clone(),
                 diagnostics.clone(),
                 elicitation_requests.clone(),
@@ -301,7 +343,8 @@ impl McpConnectionManager {
                 Arc::clone(&tool_catalog_revision),
                 discover_tools,
                 deferred_key,
-            );
+                outlives_limit,
+            ));
             let server_name = server_name.clone();
             if let Some(catalog) = deferred_catalog {
                 // The startup future stays unpolled until an operation needs it.
@@ -322,31 +365,37 @@ impl McpConnectionManager {
             let (terminal, observation) = tokio::sync::oneshot::channel();
             terminal_observations.push(observation);
             join_set.spawn(async move {
-                let mut outcome = async_managed_client.initial_startup_result().await;
-                if cancel_token.is_cancelled() {
-                    outcome = Err(StartupOutcomeError::Cancelled);
-                }
-                let status = match outcome {
-                    Ok(()) => StartupTerminalStatus::Ready,
-                    Err(StartupOutcomeError::Cancelled) => StartupTerminalStatus::Cancelled,
-                    Err(error) => StartupTerminalStatus::Failed {
-                        status_error: mcp_init_error_display(server_name.as_str(), &error),
-                        summary_error: startup_outcome_error_message(error),
-                    },
+                let outcome = async_managed_client.client_within_limit().await.map(|_| ());
+                let goes_on = matches!(outcome, Err(StartupOutcomeError::StillStarting { .. }));
+                let status = terminal_status(&server_name, &async_managed_client, outcome);
+                let update = McpStartupUpdateEvent {
+                    server: server_name.clone(),
+                    startup_attempt_id: server_attempt_id,
+                    refresh_id: server_refresh_id,
+                    status: status.as_update(),
                 };
-
                 let event = Event {
-                    id: submit_id,
-                    msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
-                        server: server_name.clone(),
-                        startup_attempt_id: server_attempt_id,
-                        refresh_id: server_refresh_id,
-                        status: status.as_update(),
-                    }),
+                    id: submit_id.clone(),
+                    msg: EventMsg::McpStartupUpdate(update.clone()),
                 };
                 record_mcp_diagnostic(diagnostics.as_ref(), &event, SystemTime::now()).await;
-                let _ = terminal.send((server_name, status));
+                let _ = terminal.send((server_name.clone(), status));
                 crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh).await;
+                if goes_on {
+                    // The summary does not wait for it, but the client hears how the start ended.
+                    tokio::spawn(async move {
+                        let outcome = async_managed_client.client().await.map(|_| ());
+                        let status = terminal_status(&server_name, &async_managed_client, outcome);
+                        emit_update(
+                            submit_id.as_str(),
+                            &tx_event,
+                            diagnostics.as_ref(),
+                            explicit_refresh,
+                            McpStartupUpdateEvent { status: status.as_update(), ..update },
+                        )
+                        .await;
+                    });
+                }
             });
         }
         let startup_diagnostics_complete =
@@ -454,7 +503,7 @@ impl McpConnectionManager {
                     Ok(_) => {}
                     Err(error) => failures.push(McpStartupFailure {
                         server: server_name.clone(),
-                        error: startup_outcome_error_message(error),
+                        error: error.for_user(),
                     }),
                 }
             }
@@ -482,20 +531,31 @@ impl McpConnectionManager {
     }
 }
 
-fn mcp_init_error_display(server_name: &str, err: &StartupOutcomeError) -> String {
-    if err.is_timeout() {
-        format!(
-            "MCP client for `{server_name}` timed out during startup: {err}. Check `startup_timeout_sec` for initialization and `tool_timeout_sec` for tool discovery."
-        )
-    } else {
-        format!("MCP client for `{server_name}` failed to start: {err:#}")
+fn terminal_status(
+    server_name: &str,
+    client: &AsyncManagedClient,
+    outcome: Result<(), StartupOutcomeError>,
+) -> StartupTerminalStatus {
+    match outcome {
+        _ if client.cancel_token.is_cancelled() => StartupTerminalStatus::Cancelled,
+        Ok(()) => StartupTerminalStatus::Ready,
+        Err(StartupOutcomeError::Cancelled) => StartupTerminalStatus::Cancelled,
+        Err(error) => StartupTerminalStatus::Failed {
+            status_error: mcp_init_error_display(server_name, &error),
+            summary_error: error.for_user(),
+        },
     }
 }
 
-fn startup_outcome_error_message(error: StartupOutcomeError) -> String {
-    match error {
-        StartupOutcomeError::Cancelled => "MCP startup cancelled".to_string(),
-        StartupOutcomeError::Failed { error, .. }
-        | StartupOutcomeError::InvalidConfiguration { error } => error,
+fn mcp_init_error_display(server_name: &str, err: &StartupOutcomeError) -> String {
+    let reason = err.for_user();
+    if matches!(err, StartupOutcomeError::StillStarting { .. }) {
+        format!("MCP client for `{server_name}`: {reason}")
+    } else if err.is_timeout() {
+        format!(
+            "MCP client for `{server_name}` timed out during startup: {reason}. Check `startup_timeout_sec` for initialization and `tool_timeout_sec` for tool discovery."
+        )
+    } else {
+        format!("MCP client for `{server_name}` failed to start: {reason}")
     }
 }

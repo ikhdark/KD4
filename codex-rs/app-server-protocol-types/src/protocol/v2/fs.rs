@@ -316,11 +316,9 @@ pub struct FsCopyParams {
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
     pub destination_path: AbsolutePathBuf,
-    /// Whether to copy what a directory contains. Defaults to `true`; a directory
-    /// is refused if this is `false`. Ignored for file copies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub recursive: Option<bool>,
+    /// Ignored: a directory is always copied with its contents. Older clients still send it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
 }
 
 /// Successful response for `fs/copy`.

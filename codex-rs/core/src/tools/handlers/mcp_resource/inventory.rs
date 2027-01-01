@@ -40,6 +40,19 @@ pub(super) const TEMPLATES: Inventory<ListResourceTemplatesResult, rmcp::model::
     meta: |page| page.meta.as_ref(),
 };
 
+/// The page of the one server that was asked, or why there is none.
+pub(super) fn take_server_result<Page>(
+    mut collection: McpServerCollection<Page>,
+    server: &str,
+    operation: &str,
+) -> Result<Page, FunctionCallError> {
+    collection.results.remove(server).ok_or_else(|| {
+        let message = collection.errors.into_iter().find(|error| error.server == server)
+            .map_or_else(|| format!("{operation} failed: no answer from '{server}'"), |error| error.message);
+        FunctionCallError::RespondToModel(message)
+    })
+}
+
 fn collection_page_error(meta: Option<&rmcp::model::MetaObject>) -> Option<&str> {
     meta.and_then(|meta| meta.get("codex/collectionError"))
         .and_then(Value::as_str)

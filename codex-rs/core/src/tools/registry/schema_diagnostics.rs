@@ -19,12 +19,6 @@ const CHOOSE_ALTERNATIVE: &str =
 const CUSTOM_CONSTRAINT: &str = "the advertised custom constraint";
 const CORRECT_CUSTOM_FIELD: &str = "Correct this field using the advertised contract.";
 const SEE_FIRST_FIELD: &str = "See the first field in this schema diagnostic for accepted inputs.";
-const VALIDATOR_LIMITATION: &str = concat!(
-    "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. ",
-    "Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate. ",
-    "Otherwise report the unevaluable pattern to the tool contract's owner. ",
-    "Continue authorized work; use another permitted route only if it meets the same requirements and verification, or leave the affected requirement open.",
-);
 
 /// Property names an object schema accepts.
 ///
@@ -332,15 +326,6 @@ pub(crate) fn argument_schema_diagnostic(
 ) -> Option<codex_protocol::tool_failure::ToolFailure> {
     argument_schema_diagnostic_with_focus(validator, schema, value, false, None)
         .map(|(failure, _)| failure)
-}
-
-/// An evaluator failure is rejected like any unadmitted call, but it is not
-/// `InvalidInput`: no argument correction is known to satisfy it.
-pub(super) fn is_validator_indeterminate(failure: &codex_protocol::tool_failure::ToolFailure) -> bool {
-    failure
-        .details
-        .as_ref()
-        .is_some_and(|details| details.get("validator_indeterminate").is_some())
 }
 
 #[derive(Default)]
@@ -665,28 +650,10 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     let mut shown = 0;
     let mut example = None;
     for (index, error) in considered.iter().enumerate() {
-        // Keep the evaluator failure distinct from a proved violation. It
-        // names no accepted shape to correct towards, so it carries no field
-        // errors and never asks the caller to satisfy the constraint.
-        if let Some(reason) = validator_indeterminate_reason(error) {
-            let pointer = error.instance_path().as_str();
-            let schema_pointer = error.schema_path().as_str();
-            tracing::warn!(target: "codex_core::tools::registry", reason, schema_pointer, "argument validator indeterminate; not classified as invalid input");
-            let mut failure = ToolFailure::no_effects(ToolFailureCode::Failed, format!(
-                "{}; the argument validator could not evaluate this schema pattern for the supplied value, so the call was neither accepted nor proved invalid",
-                describe(error, schema),
-            ));
-            failure.safe_next_actions = vec![
-                VALIDATOR_LIMITATION.into(),
-            ];
-            // As with field paths, never put a truncated pointer on the wire.
-            let bounded_pointer = |pointer: &str| (pointer.len() <= MAX_FIELD_PATH_BYTES).then(|| pointer.to_string());
-            failure.details = Some(serde_json::json!({"validator_indeterminate": {
-                "reason": reason,
-                "instance_pointer": bounded_pointer(pointer),
-                "schema_pointer": bounded_pointer(schema_pointer),
-            }}));
-            return Some((failure, None));
+        // An evaluator failure proves nothing: the tool's decoder or its server decides.
+        if !codex_protocol::schema_validation::is_proved_violation(error) {
+            tracing::warn!(target: "codex_core::tools::registry", schema_pointer = error.schema_path().as_str(), "argument validator indeterminate; not classified as invalid input");
+            continue;
         }
         if repeats[index].is_some() {
             // Named with the first occurrence; only the focus below needs it.
@@ -767,18 +734,4 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     failure.field_errors = fields;
     failure.details = Some(serde_json::json!({"field_errors_complete": !omitted}));
     Some((failure, focused.filter(|summary| !summary.fields.is_empty())))
-}
-
-/// Names a regex match the validator could not finish. The vendor reports it
-/// as its whole result when the outcomes it tried disagree or exceed its
-/// search bound, so the value is neither accepted nor proved invalid.
-pub(crate) fn validator_indeterminate_reason(
-    error: &jsonschema::ValidationError<'_>,
-) -> Option<&'static str> {
-    use jsonschema::error::ValidationErrorKind;
-    match error.kind() {
-        ValidationErrorKind::BacktrackLimitExceeded { .. } => Some("backtrack_limit"),
-        ValidationErrorKind::RegexEngineFailure { .. } => Some("regex_engine_failure"),
-        _ => None,
-    }
 }

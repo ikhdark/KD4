@@ -67,7 +67,7 @@ impl LiveDeferredCatalog {
     }
 
     async fn settle(&self, purpose: CatalogUse) {
-        self.refresh.settled(purpose, purpose.limit(), &self.cancel_token).await;
+        self.refresh.settled(purpose, purpose.borrowed_limit(), &self.cancel_token).await;
     }
 
     pub(crate) fn register(self: &Arc<Self>) {

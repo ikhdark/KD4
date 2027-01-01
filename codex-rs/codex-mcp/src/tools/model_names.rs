@@ -13,7 +13,7 @@ use super::ToolInfo;
 const MCP_TOOL_NAME_DELIMITER: &str = "__";
 
 /// Marks a tool name as one of an MCP server, for the model and in recordings.
-const MCP_TOOL_NAME_PREFIX: &str = "mcp__";
+pub(crate) const MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 
 /// Returns MCP tools with model-visible names normalized.
 ///
@@ -58,20 +58,7 @@ where
             warn!(target: super::LOG_TARGET, identity = ?raw_tool_identity, "quarantining conflicting MCP tool definitions");
             continue;
         };
-        let raw_namespace_identity = format!(
-            "{}\0{}\0",
-            tool.server_name,
-            tool.callable_namespace
-        );
-        let sanitized_namespace = callable_identifier(&tool.callable_namespace);
-        let mut namespace = prefixed_namespace(&sanitized_namespace);
-        // Hash lossy identities even in singleton catalogs. Adding another
-        // server must never change an existing callable name.
-        if sanitized_namespace != tool.callable_namespace
-            || tool.callable_namespace != tool.server_name
-        {
-            namespace = append_namespace_hash_suffix(&namespace, &raw_namespace_identity);
-        }
+        let mut namespace = namespace_of(&tool.server_name, &tool.callable_namespace);
         let mut name = callable_identifier(&tool.callable_name);
         if name != tool.callable_name || tool.callable_name != tool.tool.name {
             name = append_hash_suffix(&name, &raw_tool_identity);
@@ -103,6 +90,23 @@ where
         valid
     });
     (candidates, partial_servers)
+}
+
+/// The namespace that the tools of a server show, unless a long tool name shortens it.
+pub(crate) fn server_namespace(server: &str) -> String {
+    namespace_of(server, server)
+}
+
+fn namespace_of(server: &str, callable_namespace: &str) -> String {
+    let sanitized = callable_identifier(callable_namespace);
+    let namespace = prefixed_namespace(&sanitized);
+    // Hash lossy identities even in singleton catalogs. Adding another
+    // server must never change an existing callable name.
+    if sanitized != callable_namespace || callable_namespace != server {
+        append_namespace_hash_suffix(&namespace, &format!("{server}\0{callable_namespace}\0"))
+    } else {
+        namespace
+    }
 }
 
 // Keep existing durable dispatch names and JS aliases stable. The raw

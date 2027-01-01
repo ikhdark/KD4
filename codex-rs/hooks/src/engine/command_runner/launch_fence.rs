@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant as TokioInstant;
 
 use super::process_custody::HookProcess;
-use super::super::HookExecution;
 
 pub(super) const HOOK_LAUNCH_PENDING: u8 = 0;
 
@@ -16,21 +15,17 @@ const HOOK_LAUNCH_ENTERED: u8 = 1;
 
 const HOOK_LAUNCH_CANCELLED: u8 = 2;
 
-pub(super) struct HookLaunchFence<'a> {
+pub(super) struct HookLaunchFence {
     pub(super) state: Arc<AtomicU8>,
-    execution: &'a HookExecution,
 }
 
-impl<'a> HookLaunchFence<'a> {
-    pub(super) fn new(execution: &'a HookExecution) -> Self {
-        Self {
-            state: Arc::new(AtomicU8::new(HOOK_LAUNCH_PENDING)),
-            execution,
-        }
+impl HookLaunchFence {
+    pub(super) fn new() -> Self {
+        Self { state: Arc::new(AtomicU8::new(HOOK_LAUNCH_PENDING)) }
     }
 }
 
-impl Drop for HookLaunchFence<'_> {
+impl Drop for HookLaunchFence {
     fn drop(&mut self) {
         if self.state.compare_exchange(
             HOOK_LAUNCH_PENDING,
@@ -39,7 +34,7 @@ impl Drop for HookLaunchFence<'_> {
             Ordering::Acquire,
         ) == Err(HOOK_LAUNCH_ENTERED)
         {
-            self.execution.mark_effects_possible();
+            super::super::mark_effects_possible();
         }
     }
 }

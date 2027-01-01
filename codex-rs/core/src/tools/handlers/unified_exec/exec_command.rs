@@ -355,6 +355,10 @@ impl ExecCommandHandler {
 }
 
 impl CoreToolRuntime for ExecCommandHandler {
+    fn check_arguments(&self, arguments: &str) -> Option<Result<(), codex_protocol::tool_failure::ToolFailure>> {
+        Some(crate::tools::handlers::decoded_by::<super::arguments::ExecCommandArgs>(arguments))
+    }
+
     fn prepares_during_workspace_baseline(&self) -> bool {
         true
     }

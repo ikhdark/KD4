@@ -19,7 +19,7 @@ pub(super) async fn persist_canonical(
     canonical_artifact_required: bool,
     recovery_owner: Option<Arc<crate::session::Session>>,
     materialization: ProjectionMaterialization,
-) -> Option<(codex_tool_artifacts::CanonicalOutputArtifact, String, bool)> {
+) -> Option<(String, bool)> {
     let lazy_inline_admission = materialization == ProjectionMaterialization::AdmissionOnly
         && !canonical_artifact_required
         && !admission_only_artifact_is_profitable(canonical);
@@ -75,7 +75,7 @@ pub(super) async fn persist_canonical(
                 .await
                 .is_ok())
         {
-            Some((artifact, artifact_id, artifact_created))
+            Some((artifact_id, artifact_created))
         } else {
             None
         }

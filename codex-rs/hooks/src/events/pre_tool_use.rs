@@ -14,13 +14,12 @@ use super::common;
 use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::PreToolUseCommandInput;
-use crate::schema::SubagentCommandInputFields;
 
 const OUTPUT_UNUSABLE: &str = "PreToolUse hook blocked execution because its output could not be used";
 const NO_REASON: &str = "PreToolUse hook blocked execution without providing a reason";
@@ -29,7 +28,6 @@ const NO_REASON: &str = "PreToolUse hook blocked execution without providing a r
 pub struct PreToolUseRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: AbsolutePathBuf,
     /// Local command execution cwd reported in hook stdin. `None` retains `cwd`
     /// (remote commands and tools without a per-call cwd). Hooks still run in `cwd`.
@@ -67,7 +65,7 @@ struct PreToolUseHandlerData {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PreToolUseRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
     let matched = dispatcher::matching_handlers_for_matcher_inputs(
@@ -99,11 +97,11 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     mut request: PreToolUseRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
     tool_history: impl FnOnce() -> Vec<String>,
 ) -> PreToolUseOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let matched = dispatcher::claim_handlers(
+    let matched = dispatcher::handlers_to_run(
         handlers,
         gate,
         HookEventName::PreToolUse,
@@ -116,8 +114,8 @@ pub(crate) async fn run(
     // Command hooks receive the full stdin payload. MCP hooks only
     // receive their declared inputs, so omit the history when no placeholder
     // can observe it.
-    let needs_tool_history = matched.iter().any(|claimed| {
-        claimed.handler.mcp_tool.as_ref().is_none_or(|target| {
+    let needs_tool_history = matched.iter().any(|handler| {
+        handler.mcp_tool.as_ref().is_none_or(|target| {
             target.references_event_field("turn_tool_calls")
         })
     });
@@ -204,12 +202,9 @@ fn configured_updated_input(
 /// stable. Shell-like tools pass `{ "command": ... }` as `tool_input`; MCP
 /// tools pass their resolved JSON arguments.
 fn command_input_json(request: PreToolUseRequest) -> Result<String, serde_json::Error> {
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PreToolUseCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id,
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
         hook_event_name: HookEventName::PreToolUse.into(),

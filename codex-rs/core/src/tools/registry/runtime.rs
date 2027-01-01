@@ -7,6 +7,7 @@ use crate::tools::handlers::parsed_function_argument_value;
 use crate::tools::hook_names::HookToolName;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -80,6 +81,12 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
     /// Canonical input contract for local Code Mode discovery. API-facing
     /// compatibility projections remain in `spec()`.
     fn code_mode_input_schema(&self) -> Option<Value> {
+        None
+    }
+
+    /// The runtime's own argument decoder, where it alone decides what a call may hold. It has
+    /// no effects. The advertised schema then only explains what it refuses.
+    fn check_arguments(&self, _arguments: &str) -> Option<Result<(), ToolFailure>> {
         None
     }
 

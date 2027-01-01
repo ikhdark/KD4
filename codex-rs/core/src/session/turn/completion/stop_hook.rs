@@ -99,6 +99,7 @@ pub(in crate::session::turn) async fn run_completion_stop_hook(
             Arc::clone(owner_turn),
             Arc::clone(owner_tracker),
             owner_cancel.clone(),
+            Default::default(),
             async move {
                 run_turn_stop_hooks(
                     &hook_session,

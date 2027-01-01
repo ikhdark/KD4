@@ -65,6 +65,19 @@ fn build_freeform_tool_payload(
 ) -> Result<ToolPayload, String> {
     match input {
         Some(JsonValue::String(input)) => Ok(ToolPayload::Custom { input }),
+        Some(JsonValue::Object(fields)) => match sole_text(fields) {
+            Some(input) => Ok(ToolPayload::Custom { input }),
+            None => Err(format!("tool `{tool_name}` expects a string input")),
+        },
         _ => Err(format!("tool `{tool_name}` expects a string input")),
+    }
+}
+
+/// `{input: "..."}` can only mean its text.
+fn sole_text(fields: serde_json::Map<String, JsonValue>) -> Option<String> {
+    let mut values = fields.into_values();
+    match (values.next(), values.next()) {
+        (Some(JsonValue::String(text)), None) => Some(text),
+        _ => None,
     }
 }

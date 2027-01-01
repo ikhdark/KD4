@@ -29,6 +29,7 @@ use tracing::warn;
 
 use crate::elicitation_client_service::ElicitationClientService;
 use crate::elicitation_timing::ElicitationPauseRegistry;
+use crate::stdio_process_transport::StderrTail;
 use crate::stdio_process_transport::StdioProcessTransport;
 use crate::stdio_process_transport::StdioServerProcessHandle;
 use crate::stdio_server_launcher::StdioServerLauncher;
@@ -142,6 +143,7 @@ pub type SendToolListChanged = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + S
 pub struct RmcpClient {
     state: Mutex<ClientState>,
     stdio_process: StdioServerProcessHandle,
+    stderr_tail: StderrTail,
     elicitation_pause_state: ElicitationPauseRegistry,
 }
 
@@ -160,10 +162,12 @@ impl RmcpClient {
         .launch(program, args, env, env_vars, cwd, startup_deadline)
         .await?;
         let stdio_process = transport.process_handle();
+        let stderr_tail = transport.stderr_tail();
 
         Ok(Self {
             state: Mutex::new(ClientState::Connecting { transport: Box::new(transport) }),
             stdio_process,
+            stderr_tail,
             elicitation_pause_state: ElicitationPauseRegistry::default(),
         })
     }
@@ -242,6 +246,11 @@ impl RmcpClient {
         Ok(initialize_result)
     }
 
+    /// The newest stderr text of the server, for the user who reads why it did not start.
+    pub fn stderr_tail(&self) -> Option<String> {
+        self.stderr_tail.text()
+    }
+
     async fn service(&self) -> Result<Arc<RunningClientService>> {
         let guard = self.state.lock().await;
         match &*guard {
@@ -258,6 +267,27 @@ impl RmcpClient {
         self.service()
             .await
             .is_ok_and(|service| !service.is_closed() && !service.is_transport_closed())
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.elicitation_pause_state.is_idle()
+    }
+
+    /// This session cannot serve another call: it is closed, or silent while nothing is in flight.
+    pub async fn is_lost(&self) -> bool {
+        if !self.is_healthy().await {
+            return true;
+        }
+        let Ok(service) = self.service().await else {
+            return true;
+        };
+        self.is_idle()
+            && service
+                .service()
+                .liveness()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_silent
     }
 
     /// Ask the MCP transport to close gracefully and release a reaped stdio root.

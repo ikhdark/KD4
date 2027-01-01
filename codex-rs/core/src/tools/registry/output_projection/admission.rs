@@ -28,7 +28,6 @@ use crate::tools::registry::output_projection::fragments::drop_essential_diagnos
 use crate::tools::registry::output_projection::fragments::select_fragments;
 use crate::tools::registry::output_projection::limits::ProjectionLimits;
 use crate::tools::registry::output_projection::limits::resolve_limits;
-use crate::tools::registry::unavailable_delivery::withhold_private_output;
 use crate::tools::registry::output_projection::source_dependencies::resolve_dependencies;
 
 pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
@@ -57,6 +56,7 @@ pub(super) fn admission_only_artifact_is_profitable(canonical: &CanonicalToolRes
 
 pub(in crate::tools::registry) async fn prepare_model_projection(
     invocation: &ToolInvocation,
+    // Exclusive only because a tool output is `Send`, not `Sync`.
     result: &mut AnyToolResult,
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
     force_inline_carrier: bool,
@@ -155,15 +155,6 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         admit_code_mode_output,
     )
     .await;
-    if !result.result.allows_generic_artifact_retention() {
-        if projection_truncated {
-            withhold_private_output(result);
-        }
-        // Do not admit even fitting private attachments into completed-tool
-        // recovery storage. Their producer-owned canonical packet is not a
-        // grant of access to code mode or generic read_tool_output.
-        return None;
-    }
     // Preset selectors describe how to recover omitted evidence; they do not
     // establish that anything was omitted. Projecting a fitting result solely
     // for these hints needlessly reads its artifact and, in code mode, merges
@@ -264,7 +255,6 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         outcome: metadata.outcome,
         essential_inline: metadata.essential_inline,
         origin_call_id: result.call_id.clone(),
-        selection_facts,
         applied_token_limit,
         cell_token_limit,
         direct_history_bytes: {

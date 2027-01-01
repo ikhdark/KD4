@@ -94,38 +94,12 @@ pub(super) fn serialize_projection_fragments(
                     ToolProjectionInclusion::Omitted
                 };
             }
-            if let Some(facts) = envelope.result.get_mut("selection") {
-                facts["mode"] = serde_json::json!(selection.mode);
-                facts["available_fragments"] = selection.available_fragments.into();
-                facts["selected_fragments"] = selection.selected_fragments.into();
-                facts["exact_duplicates_removed"] = selection.exact_duplicates_removed.into();
-                facts["selected_ids"] = serde_json::json!(selection.selected_ids);
-                facts["partial_ids"] = serde_json::json!(selection.partial_ids);
-                facts["omitted_inline_ids"] = serde_json::json!(selection.omitted_inline_ids);
-            }
             text
         };
         if retained != output {
             for section in &mut envelope.sections {
                 if fragments.is_empty() && section.inclusion == ToolProjectionInclusion::Included {
                     section.inclusion = ToolProjectionInclusion::Omitted;
-                }
-            }
-            if fragments.is_empty()
-                && let Some(selection) = envelope.result.get_mut("selection")
-            {
-                let selected = selection["selected_ids"].clone();
-                selection["partial_ids"] = selected.clone();
-                if retained.is_empty() {
-                    let mut omitted = selection["omitted_inline_ids"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    omitted.extend(selected.as_array().cloned().unwrap_or_default());
-                    selection["omitted_inline_ids"] = omitted.into();
-                    selection["selected_ids"] = serde_json::json!([]);
-                    selection["partial_ids"] = serde_json::json!([]);
-                    selection["selected_fragments"] = 0.into();
                 }
             }
         }

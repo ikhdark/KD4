@@ -82,25 +82,11 @@ impl Hooks {
         self.engine.warnings()
     }
 
-    /// Keeps the `once_per` run history of the hook set this one replaces, so a
-    /// config refresh does not re-admit handlers that already ran in their scope.
-    pub fn with_run_history_from(mut self, previous: &Hooks) -> Self {
-        self.engine.inherit_scoped_runs(&previous.engine);
-        self
-    }
-
-    /// Releases completed-turn claims without disturbing session-scoped limits.
-    pub fn finish_turn(&self, session_id: codex_protocol::ThreadId, turn_id: &str) {
-        self.engine.finish_turn(session_id, turn_id);
-    }
-
-    /// Previews the handlers `run_session_start` would spawn with the same `turn_id`.
     pub fn preview_session_start(
         &self,
         request: &SessionStartRequest,
-        turn_id: Option<&str>,
     ) -> Vec<codex_protocol::protocol::HookRunSummary> {
-        self.engine.preview_session_start(request, turn_id)
+        self.engine.preview_session_start(request)
     }
 
     pub fn preview_pre_tool_use(
@@ -212,11 +198,8 @@ impl Hooks {
             .has_pre_tool_use_handler_for(tool_name, matcher_aliases)
     }
 
-    pub fn preview_user_prompt_submit(
-        &self,
-        request: &UserPromptSubmitRequest,
-    ) -> Vec<codex_protocol::protocol::HookRunSummary> {
-        self.engine.preview_user_prompt_submit(request)
+    pub fn preview_user_prompt_submit(&self) -> Vec<codex_protocol::protocol::HookRunSummary> {
+        self.engine.preview_user_prompt_submit()
     }
 
     pub async fn run_user_prompt_submit(
@@ -244,12 +227,9 @@ impl Hooks {
 
     pub fn preview_interrupt(
         &self,
-        session_id: codex_protocol::ThreadId,
-        turn_id: &str,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<codex_protocol::protocol::HookRunSummary> {
-        self.engine
-            .preview_interrupt(session_id, turn_id, dispatched_mcp_servers)
+        self.engine.preview_interrupt(dispatched_mcp_servers)
     }
 
     pub async fn run_interrupt(

@@ -11,7 +11,6 @@ use serde_json::value::RawValue;
 use tokio::time::Instant as TokioInstant;
 
 use crate::engine::ConfiguredHandler;
-use crate::engine::HookExecution;
 use crate::engine::command_runner::CommandOutputFailure;
 use crate::engine::command_runner::CommandRunResult;
 
@@ -57,7 +56,7 @@ pub struct HookMcpCall {
     pub server: String,
     pub tool: String,
     pub input: Map<String, Value>,
-    /// Absolute wall-clock limit, shared by input preparation, plugin trust and the call.
+    /// Absolute wall-clock limit of the call. Its preparation has a limit of its own.
     pub wall_deadline: TokioInstant,
 }
 
@@ -95,25 +94,26 @@ pub(crate) async fn run_mcp_tool(
     handler: &ConfiguredHandler,
     target: &McpHookTarget,
     event: &SharedMcpEvent<'_>,
-    execution: &HookExecution,
 ) -> CommandRunResult {
     let started = Instant::now();
-    // Let Tokio choose the representable cutoff for large configured timeouts.
-    let wall_deadline = tokio::time::sleep(Duration::from_secs(handler.timeout_sec)).deadline();
+    let preparation_deadline =
+        TokioInstant::now() + crate::engine::command_runner::preparation_limit(handler);
     let started_at = chrono::Utc::now().timestamp();
     let result = async {
         let executor = executor.context("MCP hook executor is unavailable")?;
-        let mut budget = InputBudget::new(wall_deadline, MAX_INPUT_BYTES);
+        let mut budget = InputBudget::new(preparation_deadline, MAX_INPUT_BYTES);
         let input = budget.expand_object(&target.input, event, 0)?;
         budget.check_deadline()?;
         if let Some(trust) = &handler.plugin_trust {
-            tokio::time::timeout_at(wall_deadline, trust.verify())
+            tokio::time::timeout_at(preparation_deadline, trust.verify())
                 .await
                 .context(TRUST_CHECK_TIMED_OUT)??;
-            if TokioInstant::now() >= wall_deadline {
+            if TokioInstant::now() >= preparation_deadline {
                 bail!(TRUST_CHECK_TIMED_OUT);
             }
         }
+        // Let Tokio choose the representable cutoff for large configured timeouts.
+        let wall_deadline = tokio::time::sleep(Duration::from_secs(handler.timeout_sec)).deadline();
         let call = HookMcpCall {
             workspace_access: handler.workspace_access.clone(),
             server: target.server.clone(),
@@ -121,16 +121,10 @@ pub(crate) async fn run_mcp_tool(
             input,
             wall_deadline,
         };
-        ensure!(
-            TokioInstant::now() < wall_deadline,
-            "MCP hook timed out before dispatch"
-        );
         ensure!(handler.admitted(), crate::engine::PLUGIN_HOOK_DISABLED);
         // This shares the existing effects ledger; timing out is not rollback.
         if handler.can_change_workspace() {
-            execution.mark_effects_possible();
-        } else {
-            execution.mark_entered();
+            crate::engine::mark_effects_possible();
         }
         let text = executor.execute(call).await?;
         if text.len() > MAX_MCP_HOOK_OUTPUT_BYTES {

@@ -12,7 +12,7 @@ use super::common;
 use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
@@ -84,7 +84,7 @@ struct StopHandlerData {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &StopRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(
         handlers,
@@ -98,9 +98,9 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: StopRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> StopOutcome {
-    let matched = dispatcher::claim_handlers(
+    let matched = dispatcher::handlers_to_run(
         handlers,
         gate,
         request.target.event_name(),

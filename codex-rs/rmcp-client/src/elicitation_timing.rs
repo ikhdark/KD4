@@ -1,4 +1,4 @@
-//! Active-time accounting shared by outbound requests and incoming elicitation.
+//! Active-time accounting shared by outbound requests, their progress and incoming elicitation.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -19,6 +19,10 @@ pub(crate) struct ElicitationPauseState {
 // of the outstanding cohort, but cannot keep unrelated work alive indefinitely.
 const MAX_UNCORRELATED_ELICITATION_PAUSE: Duration = Duration::from_secs(300);
 
+/// Progress restarts the limit of its request, but a server that only ever reports progress
+/// still ends here, unless its configured limit is longer.
+const MAX_ACTIVE_TIME_WITH_PROGRESS: Duration = Duration::from_secs(3600);
+
 #[derive(Clone, Default)]
 pub(crate) struct ElicitationPauseRegistry {
     operations: Arc<StdMutex<Vec<ElicitationPauseState>>>,
@@ -34,6 +38,14 @@ impl ElicitationPauseRegistry {
             registry: self.clone(),
             state,
         }
+    }
+
+    /// No request waits for an answer.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 
     pub(crate) fn enter(&self) -> Vec<ElicitationPauseGuard> {
@@ -84,6 +96,8 @@ struct ElicitationTiming {
     ambiguous_pause: bool,
     active_elapsed: Duration,
     active_since: Instant,
+    /// Active time at the newest progress notification of this request.
+    progress_at: Duration,
 }
 
 impl ElicitationTiming {
@@ -121,6 +135,7 @@ impl ElicitationPauseState {
             ambiguous_pause: false,
             active_elapsed: Duration::ZERO,
             active_since: Instant::now(),
+            progress_at: Duration::ZERO,
         });
         Self { timing }
     }
@@ -145,6 +160,11 @@ impl ElicitationPauseState {
 
     pub(crate) fn active_time(&self) -> Duration {
         self.timing.borrow().active_time()
+    }
+
+    /// The server still works on this request.
+    pub(crate) fn note_progress(&self) {
+        self.timing.send_modify(|timing| timing.progress_at = timing.active_time());
     }
 }
 
@@ -178,16 +198,16 @@ where
     let started = pause_state.borrow_and_update().active_time();
     tokio::pin!(operation);
     loop {
-        let (active_count, active_time, bounded_remaining) = {
+        let (active_count, active_time, progress_at, bounded_remaining) = {
             let timing = pause_state.borrow_and_update();
             let bounded_remaining = if timing.bounded_count > 0 {
                 timing.bounded_remaining.saturating_sub(timing.active_since.elapsed())
             } else {
                 Duration::ZERO
             };
-            (timing.active_count, timing.active_time(), bounded_remaining)
+            (timing.active_count, timing.active_time(), timing.progress_at, bounded_remaining)
         };
-        let remaining = duration.saturating_sub(active_time.saturating_sub(started));
+        let remaining = remaining_time(duration, started, progress_at, active_time);
         if remaining.is_zero() {
             return Err(());
         }
@@ -196,12 +216,26 @@ where
             _ = time::sleep(remaining.saturating_add(bounded_remaining)), if active_count == 0 => {},
             changed = pause_state.changed() => {
                 if changed.is_err() {
-                    let remaining = duration.saturating_sub(
-                        pause_state.borrow().active_time().saturating_sub(started)
-                    );
+                    let remaining = {
+                        let timing = pause_state.borrow();
+                        remaining_time(duration, started, timing.progress_at, timing.active_time())
+                    };
                     return time::timeout(remaining, operation).await.map_err(|_| ());
                 }
             }
         }
     }
+}
+
+fn remaining_time(
+    duration: Duration,
+    started: Duration,
+    progress_at: Duration,
+    active_time: Duration,
+) -> Duration {
+    let since_progress = active_time.saturating_sub(progress_at.max(started));
+    let longest = duration.max(MAX_ACTIVE_TIME_WITH_PROGRESS);
+    duration
+        .saturating_sub(since_progress)
+        .min(longest.saturating_sub(active_time.saturating_sub(started)))
 }

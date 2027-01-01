@@ -164,6 +164,26 @@ impl SharedSchemaValidator {
     }
 }
 
+/// Whether the error shows that the value is wrong. A pattern that the validator could not
+/// finish shows nothing, and neither does a union with such a branch.
+pub fn is_proved_violation(error: &jsonschema::ValidationError<'_>) -> bool {
+    use jsonschema::error::ValidationErrorKind;
+    match error.kind() {
+        ValidationErrorKind::BacktrackLimitExceeded { .. }
+        | ValidationErrorKind::RegexEngineFailure { .. } => false,
+        ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } => {
+            context.iter().all(|branch| branch.iter().any(is_proved_violation))
+        }
+        ValidationErrorKind::PropertyNames { error } => is_proved_violation(error),
+        _ => true,
+    }
+}
+
+/// Whether the schema rules the value out.
+pub fn proves_invalid(validator: &jsonschema::Validator, value: &Value) -> bool {
+    !validator.is_valid(value) && validator.iter_errors(value).any(|error| is_proved_violation(&error))
+}
+
 #[derive(Default)]
 struct SharedSchemaValidators {
     by_digest: HashMap<u64, Vec<Weak<SharedSchemaValidator>>>,

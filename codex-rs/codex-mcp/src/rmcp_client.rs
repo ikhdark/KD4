@@ -50,12 +50,11 @@ use tool_catalog::ToolDiscoveryTimeout;
 pub use startup::DEFAULT_TOOL_TIMEOUT;
 use duration_metric::ToolListDuration;
 pub(crate) use startup::DEFAULT_STARTUP_TIMEOUT;
+use startup::LateStart;
 use startup::ManagedClientStartup;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
-
-const MCP_SERVER_NAME_PATTERN: &str = "^[a-zA-Z0-9_-]+$";
 
 /// MCP server capability indicating that Codex should include [`SandboxState`]
 /// in tool-call request `_meta` under this key.
@@ -92,7 +91,7 @@ impl ManagedClient {
         purpose: CatalogUse,
     ) -> Result<Arc<NegotiatedCatalog>, McpCatalogGap> {
         self.tool_catalog_refresh
-            .settled(purpose, purpose.limit(), &self.catalog_refresh_cancel)
+            .settled(purpose, purpose.limit().min(self.tool_timeout), &self.catalog_refresh_cancel)
             .await;
         let observed = self.current_catalog(purpose);
         if observed.is_err() && !self.client.is_healthy().await {
@@ -130,6 +129,8 @@ pub(crate) struct AsyncManagedClient {
     pub(crate) tool_filter: ToolFilter,
     tool_catalog_refresh: Arc<CatalogRefresh>,
     pub(crate) startup_complete: Arc<AtomicBool>,
+    /// Only for a start that goes on after the limit of its server.
+    late_start: Option<LateStart>,
     pub(crate) tool_plugin_provenance: Arc<ToolPluginProvenance>,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) manager_owners: Arc<AtomicUsize>,
@@ -248,7 +249,9 @@ impl AsyncManagedClient {
         tool_catalog_revision: Arc<AtomicU64>,
         discover_tools: bool,
         deferred_key: Option<DeferredCatalogKey>,
+        outlives_limit: bool,
     ) -> Self {
+        let late_start = outlives_limit.then(|| LateStart::new(&server));
         let tool_filter = ToolFilter::from_config(&server);
         let startup_complete = Arc::new(AtomicBool::new(false));
         let (tool_catalog_refresh, notifications) = CatalogRefresh::new(Arc::clone(&tool_catalog_revision));
@@ -267,6 +270,7 @@ impl AsyncManagedClient {
             provenance: Arc::clone(&tool_plugin_provenance),
             deferred_key,
             startup_complete: Arc::clone(&startup_complete),
+            late_start: late_start.clone(),
             discover_tools,
         }.start();
 
@@ -275,6 +279,7 @@ impl AsyncManagedClient {
             approval_incarnation: Self::next_approval_incarnation(),
             tool_filter,
             startup_complete,
+            late_start,
             tool_catalog_refresh,
             tool_plugin_provenance,
             cancel_token,
@@ -316,18 +321,47 @@ impl AsyncManagedClient {
         }
     }
 
-    pub(crate) async fn initial_startup_result(&self) -> Result<(), StartupOutcomeError> {
-        self.client().await.map(|_| ())
-    }
-
     pub(crate) async fn client(&self) -> Result<ManagedClient, StartupOutcomeError> {
         self.drive_startup();
         self.client.clone().await
     }
 
+    /// The same, but it does not wait for a start that outlives the limit of its server.
+    pub(crate) async fn client_within_limit(&self) -> Result<ManagedClient, StartupOutcomeError> {
+        let Some(late_start) = &self.late_start else {
+            return self.client().await;
+        };
+        tokio::select! {
+            biased;
+            client = self.client() => client,
+            limit = late_start.passed() => Err(StartupOutcomeError::StillStarting { limit }),
+        }
+    }
+
+    /// The server ended, fell silent or did not start. Never drives a startup.
+    pub(crate) async fn is_lost(&self) -> bool {
+        self.cancel_token.is_cancelled()
+            || match self.client.peek() {
+                Some(Ok(managed)) => managed.client.is_lost().await,
+                // The same configuration fails again.
+                None | Some(Err(StartupOutcomeError::InvalidConfiguration { .. })) => false,
+                Some(Err(_)) => true,
+            }
+    }
+
+    /// Started, and no request waits for an answer.
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self.client.peek(), Some(Ok(managed)) if managed.client.is_idle())
+    }
+
+    /// Whether the start succeeded, if it has ended.
+    pub(crate) fn has_started(&self) -> bool {
+        matches!(self.client.peek(), Some(Ok(_)))
+    }
+
     /// Started, and with its tools as they are now if they arrive within the limit.
     pub(crate) async fn ready(&self, limit: Duration) -> Result<ManagedClient, StartupOutcomeError> {
-        let client = self.client().await?;
+        let client = self.client_within_limit().await?;
         self.tool_catalog_refresh.settled(CatalogUse::Listing, limit, &self.cancel_token).await;
         Ok(client)
     }
@@ -341,7 +375,7 @@ impl AsyncManagedClient {
         if self.cancel_token.is_cancelled() {
             return Err(StartupOutcomeError::Cancelled);
         }
-        let client = self.client().or_cancel(&self.cancel_token).await;
+        let client = self.client_within_limit().or_cancel(&self.cancel_token).await;
         if self.cancel_token.is_cancelled() {
             return Err(StartupOutcomeError::Cancelled);
         }
@@ -396,6 +430,7 @@ impl AsyncManagedClient {
 }
 
 pub(crate) const STARTUP_FAILED: &str = "MCP startup failed";
+const SERVER_OUTPUT: &str = "Last stderr output of the server:";
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum StartupOutcomeError {
@@ -409,13 +444,39 @@ pub(crate) enum StartupOutcomeError {
     Failed {
         error: String,
         is_timeout: bool,
+        /// Only for the user: it can hold anything that the server prints.
+        server_output: Option<String>,
     },
+    #[error("the server has not started within {limit:?}. Its start goes on, and its tools are added when it is ready")]
+    StillStarting { limit: Duration },
 }
 
 impl StartupOutcomeError {
+    /// Say what the server itself printed: the transport only knows that it stopped or kept silent.
+    fn with_server_output(self, stderr: Option<String>) -> Self {
+        match self {
+            Self::Failed { error, is_timeout, .. } => {
+                Self::Failed { error, is_timeout, server_output: stderr }
+            }
+            error => error,
+        }
+    }
+
+    /// The reason, as the user reads it.
+    pub(crate) fn for_user(&self) -> String {
+        match self {
+            Self::Failed { error, server_output: Some(stderr), .. } => {
+                format!("{error}\n{SERVER_OUTPUT}\n{stderr}")
+            }
+            Self::Failed { error, .. } | Self::InvalidConfiguration { error } => error.clone(),
+            Self::Cancelled | Self::StillStarting { .. } => self.to_string(),
+        }
+    }
+
     pub(crate) fn is_timeout(&self) -> bool {
         match self {
             Self::Cancelled | Self::InvalidConfiguration { .. } => false,
+            Self::StillStarting { .. } => true,
             Self::Failed { is_timeout, .. } => *is_timeout,
         }
     }
@@ -428,15 +489,14 @@ impl From<anyhow::Error> for StartupOutcomeError {
         Self::Failed {
             error: error.to_string(),
             is_timeout,
+            server_output: None,
         }
     }
 }
 
-pub(crate) fn is_valid_mcp_server_name(server_name: &str) -> bool {
-    !server_name.is_empty()
-        && server_name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+/// Model and hook names are derived safely from any text, and settings use the name as it is.
+pub fn is_valid_mcp_server_name(server_name: &str) -> bool {
+    !server_name.trim().is_empty() && !server_name.chars().any(char::is_control)
 }
 
 const MCP_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -459,6 +519,7 @@ async fn retire_rmcp_client(client: &RmcpClient) -> Result<(), StartupOutcomeErr
     .map_err(|_| StartupOutcomeError::Failed {
         error: "MCP client retirement timed out without confirmed termination".to_string(),
         is_timeout: true,
+        server_output: None,
     })?
     .map_err(StartupOutcomeError::from)
 }

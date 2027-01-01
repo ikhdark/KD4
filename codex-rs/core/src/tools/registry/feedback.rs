@@ -130,10 +130,6 @@ impl ToolOutput for PostToolUseFeedbackOutput {
         }
     }
 
-    fn allows_generic_artifact_retention(&self) -> bool {
-        self.original.allows_generic_artifact_retention()
-    }
-
     fn model_delivery_unavailable(&self) -> bool {
         self.original.model_delivery_unavailable()
     }

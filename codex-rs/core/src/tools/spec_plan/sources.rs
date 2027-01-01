@@ -297,9 +297,7 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
 
     if let Some(deferred_mcp_tools) = context.deferred_mcp_tools {
         for tool in deferred_mcp_tools {
-            // Deferred exposure also defers compiling the input contract to the
-            // tool's first call; admission limits are still enforced here.
-            match McpHandler::deferred(tool.clone()) {
+            match McpHandler::new(tool.clone()) {
                 Ok(handler) => {
                     planned_tools.add_mcp_runtime(handler, ToolExposure::Deferred, authority(tool))
                 }

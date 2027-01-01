@@ -20,6 +20,7 @@ use codex_mcp::McpCatalogGap;
 use codex_mcp::McpConnectionManager;
 use codex_mcp::McpOutputContractError;
 use codex_mcp::mcp_tool_contract_matches;
+use codex_mcp::mcp_tool_takes_same_call;
 use codex_mcp::ToolInfo;
 use codex_mcp::tool_is_model_visible;
 use codex_protocol::approvals::ElicitationReplyFailure;
@@ -56,12 +57,12 @@ use telemetry::mcp_tool_call_span;
 
 const TOOL_NO_LONGER_AVAILABLE: &str = "MCP tool is no longer available; no tool was executed";
 const PROVIDER_AUTHORITY_CHANGED: &str =
-    "MCP provider authority changed during approval; no tool was executed. Request fresh consent.";
+    "MCP provider authority changed during approval; no tool was executed. The same call asks for consent again.";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-pub(crate) fn mcp_owner_call_id(turn: &TurnContext, call_id: &str) -> String {
+fn mcp_owner_call_id(turn: &TurnContext, call_id: &str) -> String {
     format!("{}/{call_id}", turn.sub_id)
 }
 
@@ -122,7 +123,7 @@ pub(crate) async fn handle_mcp_tool_call(
     };
     events.started(&sess, turn_context).await;
     let outcome = match live.as_ref() {
-        Ok(Some(tool)) if mcp_tool_contract_matches(tool_info, tool) => {
+        Ok(Some(tool)) if mcp_tool_takes_same_call(tool_info, tool) => {
             approve_and_dispatch_mcp_tool_call(
                 &sess,
                 step_context,
@@ -214,66 +215,44 @@ async fn approve_and_dispatch_mcp_tool_call(
             .mcp
             .manager()
             .tool_approval_mode(&invocation.server, &invocation.tool);
-
-        if let Some(decision) = maybe_request_mcp_tool_approval(
-            sess,
-            step_context,
-            call_id,
-            invocation,
-            &hook_tool_name,
-            metadata,
-            approval_mode,
-        )
-        .await
-        {
-            match decision {
-                McpToolApprovalDecision::Accept
-                | McpToolApprovalDecision::AcceptForSession => {}
-                McpToolApprovalDecision::Decline { message } => {
-                    return McpToolCallOutcome::skipped(
-                        message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
-                        McpFailure::new(
-                            ToolFailureCode::PermissionDenied,
-                            McpFailurePhase::ApprovalDeclined,
-                        ),
-                    );
-                }
-                McpToolApprovalDecision::Cancel => {
-                    return McpToolCallOutcome::skipped(
-                        "MCP tool approval was cancelled".to_string(),
-                        McpFailure::new(ToolFailureCode::Cancelled, McpFailurePhase::ApprovalCancelled),
-                    );
-                }
-                McpToolApprovalDecision::NoDecision(failure) => {
-                    let (message, reason) = match failure {
-                        ElicitationReplyFailure::ClientUnavailable => (
-                            "MCP tool approval could not reach an authorized client",
-                            McpFailurePhase::ApprovalClientUnavailable,
-                        ),
-                        ElicitationReplyFailure::MissingResponse => (
-                            "MCP tool approval did not receive a client response",
-                            McpFailurePhase::ApprovalMissingResponse,
-                        ),
-                        ElicitationReplyFailure::InvalidResponse => (
-                            "MCP tool approval received an invalid client response",
-                            McpFailurePhase::ApprovalInvalidResponse,
-                        ),
-                    };
-                    return McpToolCallOutcome::skipped(
-                        message.to_string(),
-                        McpFailure::new(ToolFailureCode::RequiredOperationBlocked, reason),
-                    );
-                }
+        // What the user is asked about, and what may run: always the same contract.
+        let mut approved = ApprovedCall { tool: live_tool_info.clone(), metadata: metadata.cloned() };
+        for is_asked_again in [false, true] {
+            if let Some(refusal) = refused_by_approval(
+                maybe_request_mcp_tool_approval(
+                    sess,
+                    step_context,
+                    call_id,
+                    invocation,
+                    &hook_tool_name,
+                    approved.metadata.as_ref(),
+                    approval_mode,
+                    is_asked_again,
+                )
+                .await,
+            ) {
+                return refusal;
+            }
+            match still_approved(sess, step_context, &approved).await {
+                ApprovalState::Stands => break,
+                ApprovalState::Outdated(current) if !is_asked_again => approved = *current,
+                ApprovalState::Outdated(_) => return McpToolCallOutcome::skipped(
+                    PROVIDER_AUTHORITY_CHANGED.into(),
+                    McpFailure::new(
+                        ToolFailureCode::PermissionDenied,
+                        McpFailurePhase::AuthorityChangedDuringApproval,
+                    ),
+                ),
+                ApprovalState::Gone(refusal) => return *refusal,
             }
         }
-
         execute_approved_mcp_tool_call(
             sess.as_ref(),
             step_context.as_ref(),
             call_id,
             invocation,
-            live_tool_info,
-            metadata,
+            &approved.tool,
+            approved.metadata.as_ref(),
             &observation,
         )
         .await
@@ -289,9 +268,84 @@ async fn approve_and_dispatch_mcp_tool_call(
     }
 }
 
+/// The outcome of a call that the user, a hook or a missing client did not let through.
+fn refused_by_approval(decision: Option<McpToolApprovalDecision>) -> Option<McpToolCallOutcome> {
+    let (message, code, phase) = match decision? {
+        McpToolApprovalDecision::Accept | McpToolApprovalDecision::AcceptForSession => return None,
+        McpToolApprovalDecision::Decline { message } => (
+            message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
+            ToolFailureCode::PermissionDenied,
+            McpFailurePhase::ApprovalDeclined,
+        ),
+        McpToolApprovalDecision::Cancel => (
+            "MCP tool approval was cancelled".to_string(),
+            ToolFailureCode::Cancelled,
+            McpFailurePhase::ApprovalCancelled,
+        ),
+        McpToolApprovalDecision::NoDecision(failure) => {
+            let (message, phase) = match failure {
+                ElicitationReplyFailure::ClientUnavailable => (
+                    "MCP tool approval could not reach an authorized client",
+                    McpFailurePhase::ApprovalClientUnavailable,
+                ),
+                ElicitationReplyFailure::MissingResponse => (
+                    "MCP tool approval did not receive a client response",
+                    McpFailurePhase::ApprovalMissingResponse,
+                ),
+                ElicitationReplyFailure::InvalidResponse => (
+                    "MCP tool approval received an invalid client response",
+                    McpFailurePhase::ApprovalInvalidResponse,
+                ),
+            };
+            (message.to_string(), ToolFailureCode::RequiredOperationBlocked, phase)
+        }
+    };
+    Some(McpToolCallOutcome::skipped(message, McpFailure::new(code, phase)))
+}
+
+struct ApprovedCall {
+    tool: ToolInfo,
+    metadata: Option<McpToolApprovalMetadata>,
+}
+
+enum ApprovalState {
+    Stands,
+    /// The arguments still fit, but the consent was for something else. This is what holds now.
+    Outdated(Box<ApprovedCall>),
+    Gone(Box<McpToolCallOutcome>),
+}
+
+/// Approval may wait on user input. Do not carry it over a change of the tool, its server or
+/// the sign-in, even when the sampled contract was current at handler entry.
+async fn still_approved(sess: &Session, step_context: &StepContext, approved: &ApprovedCall) -> ApprovalState {
+    let manager = step_context.mcp.manager();
+    let live = match visible_mcp_tool(manager, &approved.tool).await {
+        Ok(Some(live)) if mcp_tool_takes_same_call(&approved.tool, &live) => live,
+        Err(gap) => return ApprovalState::Gone(Box::new(unknown_mcp_tool(&approved.tool, gap))),
+        Ok(live) => {
+            return ApprovalState::Gone(Box::new(McpToolCallOutcome::skipped(
+                live.as_ref()
+                    .map(changed_mcp_contract_message)
+                    .unwrap_or_else(|| TOOL_NO_LONGER_AVAILABLE.to_string()),
+                McpFailure::new(
+                    ToolFailureCode::StaleInput,
+                    McpFailurePhase::CatalogChangedDuringApproval,
+                ),
+            )));
+        }
+    };
+    let metadata = mcp_tool_metadata_from_tool_info(sess, manager, &live).await;
+    let authority = approved.metadata.as_ref().and_then(|metadata| metadata.authority.as_ref());
+    if mcp_tool_contract_matches(&approved.tool, &live) && authority == metadata.authority.as_ref() {
+        ApprovalState::Stands
+    } else {
+        ApprovalState::Outdated(Box::new(ApprovedCall { tool: live, metadata: Some(metadata) }))
+    }
+}
+
 fn changed_mcp_contract_message(tool_info: &ToolInfo) -> String {
     format!(
-        "MCP tool contract changed since authorization; no tool was executed. Refresh discovery before retrying. Current contract: {}",
+        "MCP tool contract changed meanwhile; no tool was executed. Write the call for the current contract: {}",
         serde_json::json!({
             "name": tool_info.canonical_tool_name(),
             "input_schema": tool_info.tool.input_schema,
@@ -327,40 +381,6 @@ async fn execute_approved_mcp_tool_call(
     let turn_context = step_context.turn.as_ref();
     let server = invocation.server.as_str();
     let tool_name = invocation.tool.as_str();
-
-    // Approval may wait on user input. Do not carry its authority over a catalog
-    // change, even when the sampled contract was current at handler entry.
-    match visible_mcp_tool(step_context.mcp.manager(), tool_info).await {
-        Ok(Some(live)) if mcp_tool_contract_matches(tool_info, &live) => {}
-        Err(gap) => return unknown_mcp_tool(tool_info, gap),
-        Ok(live) => {
-            return McpToolCallOutcome::skipped(
-                live.as_ref()
-                    .map(changed_mcp_contract_message)
-                    .unwrap_or_else(|| {
-                        TOOL_NO_LONGER_AVAILABLE.to_string()
-                    }),
-                McpFailure::new(
-                    ToolFailureCode::StaleInput,
-                    McpFailurePhase::CatalogChangedDuringApproval,
-                ),
-            );
-        }
-    }
-
-    let current_metadata =
-        mcp_tool_metadata_from_tool_info(sess, step_context.mcp.manager(), tool_info).await;
-    if metadata.and_then(|metadata| metadata.authority.as_ref())
-        != current_metadata.authority.as_ref()
-    {
-        return McpToolCallOutcome::skipped(
-            PROVIDER_AUTHORITY_CHANGED.into(),
-            McpFailure::new(
-                ToolFailureCode::PermissionDenied,
-                McpFailurePhase::AuthorityChangedDuringApproval,
-            ),
-        );
-    }
 
     let start = Instant::now();
     let span = mcp_tool_call_span(
@@ -449,18 +469,8 @@ async fn execute_mcp_tool_call(
     let result = match result {
         Ok(result) => result,
         Err(error) => match error.downcast::<McpOutputContractError>() {
-            Ok(error) => {
-                let mut failure = CallToolResult::from_error_text(format!(
-                    "{error}. The following server content is unvalidated."
-                ));
-                failure.content.extend(error.into_unvalidated_response().content);
-                // Do not pass invalid structured data to successful-result
-                // consumers.
-                return (
-                    Ok(failure),
-                    Some(McpFailure::new(ToolFailureCode::Failed, McpFailurePhase::OutputContract)),
-                );
-            }
+            // The call is done and its answer is there.
+            Ok(error) => error.into_answer(),
             Err(error) => {
                 let code = if is_timeout_error(&error) {
                     ToolFailureCode::TimedOut

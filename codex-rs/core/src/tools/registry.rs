@@ -10,7 +10,7 @@ use catalog::unsupported_tool_call_message;
 mod feedback;
 mod output_projection;
 mod preflight;
-pub(crate) use preflight::{rejection_message, schema_compile_error};
+pub(crate) use preflight::rejection_message;
 mod result;
 pub(super) mod runtime;
 mod schema_diagnostics;
@@ -71,7 +71,6 @@ pub(crate) use runtime::ToolSemanticCapabilities;
 pub(crate) use runtime::ToolTelemetryTags;
 pub(crate) use runtime::rewritten_arguments_not_serialized;
 pub(crate) use schema_diagnostics::argument_schema_diagnostic;
-pub(crate) use schema_diagnostics::bounded_preflight_diagnostic;
 
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;

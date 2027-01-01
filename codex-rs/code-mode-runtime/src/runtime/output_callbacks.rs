@@ -37,6 +37,11 @@ pub(super) fn text_callback(
     if let Some(state) = scope.get_slot::<RuntimeState>() {
         state.emit_output(text_content_item(text, attribution));
     }
+    for image in super::value::resource_images(scope, value) {
+        if let Some(state) = scope.get_slot::<RuntimeState>() {
+            state.emit_output(image);
+        }
+    }
     retval.set(v8::undefined(scope).into());
 }
 

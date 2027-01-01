@@ -9,7 +9,6 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::registry::catalog::RegisteredTool;
-use crate::tools::registry::schema_diagnostics::is_validator_indeterminate;
 
 const FREEFORM_CALL_FORM: &str =
     "raw text in a custom/freeform tool call, not JSON function arguments";
@@ -19,6 +18,13 @@ const FUNCTION_CALL_FORM: &str =
     "JSON arguments in a function tool call, not raw custom/freeform text";
 const ADVERTISED_CALL_FORM: &str = "the call format declared in its advertised tool schema";
 const RETRY_DECLARED_FORMAT: &str = "The tool was not run; retry with the declared format.";
+
+fn decoded_arguments(registered: &RegisteredTool, payload: &ToolPayload) -> Option<Result<(), ToolFailure>> {
+    match payload {
+        ToolPayload::Function { arguments } => registered.runtime().check_arguments(arguments),
+        _ => None,
+    }
+}
 
 /// Checked before the tool starts, so a refusal always means no effects.
 pub(super) fn check_payload(
@@ -60,6 +66,7 @@ pub(super) fn check_payload(
             &invocation.payload,
             parsed_function_arguments,
             !external_tool,
+            decoded_arguments(registered, &invocation.payload),
         )
     {
         // A sub-agent's misaddressed progress report gets the ancestor
@@ -103,11 +110,8 @@ pub(super) fn explain_handler_rejection(
             && !failure.is_handler_refusal())
         && let Err(failure) = registered.code_mode_argument_preflight.validate(
             registered.tool_name(), registered.effective_input_schema(), payload,
-            parsed_function_arguments, true,
+            parsed_function_arguments, true, decoded_arguments(registered, payload),
         )
-        // The handler's rejection is proved; an
-        // unevaluable pattern cannot explain it.
-        && !is_validator_indeterminate(&failure)
     {
         return FunctionCallError::structured(failure);
     }

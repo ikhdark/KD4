@@ -151,7 +151,6 @@ impl Codex {
         &self,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-        mcp_elicitations_auto_deny: bool,
     ) -> ConstraintResult<()> {
         self.session
             .update_settings(SessionSettingsUpdate {
@@ -159,13 +158,7 @@ impl Codex {
                 app_server_client_version,
                 ..Default::default()
             })
-            .await?;
-        self.session
-            .services
-            .latest_mcp_runtime()
-            .manager()
-            .set_elicitations_auto_deny(mcp_elicitations_auto_deny);
-        Ok(())
+            .await
     }
 
     pub(crate) async fn agent_status(&self) -> AgentStatus {

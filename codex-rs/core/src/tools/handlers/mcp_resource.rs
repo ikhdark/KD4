@@ -13,34 +13,27 @@ use crate::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolPayload;
 
-// Argument, selector and access refusals below are decided before any request
-// reaches an MCP server, so they settle with no effects. A failure after a
-// request may have been sent keeps unknown effects: the server's are unknown.
-use crate::tools::handlers::refusals::settled_recovery_failure;
-
 mod arguments;
 mod call_lifecycle;
 mod inventory;
 mod preview;
-mod server_page;
 
 use crate::tools::context::encoded_size_at_most;
 use preview::project_mcp_resource_result;
 use arguments::ListResourcesArgs;
 use arguments::ReadResourceArgs;
+use arguments::known_server;
 use arguments::normalize_required_string;
 use arguments::parse_args;
 use arguments::parse_args_with_default;
 use arguments::parse_arguments;
 use arguments::take_selector;
-use arguments::validate_optional_selector;
 use call_lifecycle::execute_resource_call;
 use inventory::RESOURCES;
 use inventory::TEMPLATES;
 use inventory::canonical_read_resource;
 use inventory::resource_serialization_error;
-use server_page::list_mcp_server_page;
-use server_page::take_server_result;
+use inventory::take_server_result;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();

@@ -53,13 +53,8 @@ pub(super) async fn set_app_server_client_info(
     app_server_client_name: Option<String>,
     app_server_client_version: Option<String>,
 ) -> Result<(), JSONRPCErrorError> {
-    const MCP_ELICITATIONS_AUTO_DENY: bool = false;
     thread
-        .set_app_server_client_info(
-            app_server_client_name,
-            app_server_client_version,
-            MCP_ELICITATIONS_AUTO_DENY,
-        )
+        .set_app_server_client_info(app_server_client_name, app_server_client_version)
         .await
         .map_err(|err| internal_error(format!("failed to set app server client info: {err}")))
 }

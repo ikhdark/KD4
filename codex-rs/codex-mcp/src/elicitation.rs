@@ -36,7 +36,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 pub(crate) use response_policy::elicitation_is_rejected_by_policy;
+use response_policy::MAX_FORM_ROUNDS;
 use response_policy::can_auto_accept_elicitation;
+use response_policy::name_problem_in_form;
 use response_policy::validate_form_response;
 
 const UNSUPPORTED_FORM_SCHEMA: &str = "invalid or unsupported MCP elicitation form schema";
@@ -236,7 +238,6 @@ impl ElicitationRequestRouter {
 pub(crate) struct ElicitationRequestManager {
     router: ElicitationRequestRouter,
     pub(crate) approval_policy: Arc<StdMutex<AskForApproval>>,
-    auto_deny: Arc<StdMutex<bool>>,
     /// None in a manager without a session.
     lifecycle: Option<ElicitationLifecycle>,
 }
@@ -250,21 +251,7 @@ impl ElicitationRequestManager {
         Self {
             router,
             approval_policy: Arc::new(StdMutex::new(approval_policy)),
-            auto_deny: Arc::new(StdMutex::new(false)),
             lifecycle,
-        }
-    }
-
-    pub(crate) fn auto_deny(&self) -> bool {
-        self.auto_deny
-            .lock()
-            .map(|auto_deny| *auto_deny)
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn set_auto_deny(&self, auto_deny: bool) {
-        if let Ok(mut current) = self.auto_deny.lock() {
-            *current = auto_deny;
         }
     }
 
@@ -299,28 +286,14 @@ impl ElicitationRequestManager {
     ) -> SendElicitation {
         let router = self.router.clone();
         let approval_policy = self.approval_policy.clone();
-        let auto_deny = self.auto_deny.clone();
         let lifecycle = self.lifecycle.clone();
         Box::new(move |_id, elicitation| {
             let router = router.clone();
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
             let approval_policy = approval_policy.clone();
-            let auto_deny = auto_deny.clone();
             let lifecycle = lifecycle.clone();
             async move {
-                let auto_deny = auto_deny
-                    .lock()
-                    .map(|auto_deny| *auto_deny)
-                    .unwrap_or(false);
-                if auto_deny {
-                    return Ok(ElicitationResponse {
-                        action: ElicitationAction::Decline,
-                        content: None,
-                        meta: None,
-                    });
-                }
-
                 let approval_policy = approval_policy
                     .lock()
                     .map(|policy| *policy)
@@ -337,7 +310,7 @@ impl ElicitationRequestManager {
                     });
                 }
 
-                let request = match elicitation {
+                let mut request = match elicitation {
                     Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
                         meta,
                         message,
@@ -405,66 +378,87 @@ impl ElicitationRequestManager {
                     ),
                     ElicitationRequest::Url { .. } | ElicitationRequest::OpenAiForm { .. } => None,
                 };
-                let public_request_id = format!(
-                    "{ROUTED_REQUEST_ID_PREFIX}{}",
-                    NEXT_ELICITATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-                );
-                let routed_request_id = RequestId::String(public_request_id.clone().into());
                 let _active_elicitation = lifecycle.as_ref().map(ElicitationLifecycle::start);
-                let event = ElicitationRequestEvent {
-                    turn_id: None,
-                    server_name: server_name.clone(),
-                    id: ProtocolRequestId::String(public_request_id),
-                    request,
-                };
-                let startup = router
-                    .startup
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .map(|owner| owner.as_ref().clone());
-                if let Some((thread_id, scope)) = startup {
-                    let response = tokio::select! {
-                        biased;
-                        () = scope.lifetime.cancelled() => ElicitationResponse {
-                            action: ElicitationAction::Cancel,
+                let mut asked = 1;
+                loop {
+                    let response = ask_user(&router, &tx_event, &server_name, request.clone()).await?;
+                    match validate_form_response(form_validator.as_ref(), response) {
+                        Ok(response) => return Ok(response),
+                        Err(problem) if asked < MAX_FORM_ROUNDS => {
+                            asked += 1;
+                            name_problem_in_form(&mut request, &problem);
+                        }
+                        Err(_) => return Ok(ElicitationResponse {
+                            action: ElicitationAction::Decline,
                             content: None,
                             meta: None,
-                        },
-                        response = async { (scope.handler.reply)(thread_id, event).await } => response,
-                    };
-                    return Ok(validate_form_response(form_validator.as_ref(), response));
+                        }),
+                    }
                 }
-                let (tx, rx) = oneshot::channel();
-                let lifetime = CancellationToken::new();
-                let pending_request = PendingElicitationRequest {
-                    router: router.clone(),
-                    key: (server_name.clone(), routed_request_id),
-                    _lifetime: lifetime.clone().drop_guard(),
-                };
-                {
-                    let mut lock = router
-                        .requests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    lock.insert(pending_request.key.clone(), (tx, lifetime));
-                }
-                crate::event_queue::send_event(
-                    &tx_event,
-                    Event {
-                        id: "mcp_elicitation_request".to_string(),
-                        msg: EventMsg::ElicitationRequest(event),
-                    },
-                )
-                .await
-                .context("failed to deliver elicitation request")?;
-                let response = rx
-                    .await
-                    .context("elicitation request channel closed unexpectedly")?;
-                Ok(validate_form_response(form_validator.as_ref(), response))
             }
             .boxed()
         })
     }
+}
+
+/// Ask once and wait for the answer, which is not checked here.
+async fn ask_user(
+    router: &ElicitationRequestRouter,
+    tx_event: &Sender<Event>,
+    server_name: &str,
+    request: ElicitationRequest,
+) -> Result<ElicitationResponse> {
+    let public_request_id = format!(
+        "{ROUTED_REQUEST_ID_PREFIX}{}",
+        NEXT_ELICITATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let routed_request_id = RequestId::String(public_request_id.clone().into());
+    let event = ElicitationRequestEvent {
+        turn_id: None,
+        server_name: server_name.to_owned(),
+        id: ProtocolRequestId::String(public_request_id),
+        request,
+    };
+    let startup = router
+        .startup
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .map(|owner| owner.as_ref().clone());
+    if let Some((thread_id, scope)) = startup {
+        return Ok(tokio::select! {
+            biased;
+            () = scope.lifetime.cancelled() => ElicitationResponse {
+                action: ElicitationAction::Cancel,
+                content: None,
+                meta: None,
+            },
+            response = async { (scope.handler.reply)(thread_id, event).await } => response,
+        });
+    }
+    let (tx, rx) = oneshot::channel();
+    let lifetime = CancellationToken::new();
+    let pending_request = PendingElicitationRequest {
+        router: router.clone(),
+        key: (server_name.to_owned(), routed_request_id),
+        _lifetime: lifetime.clone().drop_guard(),
+    };
+    {
+        let mut lock = router
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lock.insert(pending_request.key.clone(), (tx, lifetime));
+    }
+    crate::event_queue::send_event(
+        tx_event,
+        Event {
+            id: "mcp_elicitation_request".to_string(),
+            msg: EventMsg::ElicitationRequest(event),
+        },
+    )
+    .await
+    .context("failed to deliver elicitation request")?;
+    rx.await.context("elicitation request channel closed unexpectedly")
 }
 
 type ResponderMap =

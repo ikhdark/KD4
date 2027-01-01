@@ -35,6 +35,17 @@ impl SourceDependencyV1 {
                 .map(|uri| uri.to_string()),
         }
     }
+
+    /// The path to read, if it has a URI form.
+    pub fn locator(&self) -> Option<PathBuf> {
+        let uri = self.locator_uri.as_deref()?.parse::<codex_utils_path_uri::PathUri>().ok()?;
+        uri.to_abs_path().ok().map(|path| path.to_path_buf())
+    }
+
+    pub fn is_affected_by(&self, changed_paths: &BTreeSet<PathBuf>) -> bool {
+        let changed = changed_paths.iter().map(|path| source_path_key(path)).collect();
+        affected_paths_overlap_dependency(&changed, self)
+    }
 }
 
 impl WorkspaceEvidenceObservation {
@@ -65,6 +76,26 @@ impl WorkspaceEvidenceObservation {
 }
 
 impl ToolHistoryState {
+    /// The files and directories behind every output that still counts as current.
+    pub fn current_source_dependencies(&self) -> BTreeSet<SourceDependencyV1> {
+        let candidates = self
+            .candidates
+            .values()
+            .filter(|candidate| candidate.source_dependencies_current)
+            .map(|candidate| &candidate.source_dependencies);
+        let observations = self
+            .workspace_evidence
+            .values()
+            .chain(
+                self.code_mode_nested_evidence
+                    .values()
+                    .flat_map(|results| results.values().map(|result| &result.observation)),
+            )
+            .filter(|observation| observation.source_dependencies_current)
+            .map(|observation| &observation.source_dependencies);
+        candidates.chain(observations).flatten().cloned().collect()
+    }
+
     pub fn invalidate_source_dependencies_excluding_call_ids(
         &mut self,
         affected_paths: Option<&BTreeSet<PathBuf>>,

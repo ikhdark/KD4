@@ -24,7 +24,6 @@ use super::snapshot::read_bounded_file_sync;
 use super::snapshot::read_file_range_sync;
 use super::walk::pin_walk_root;
 use super::walk::read_directory_for_walk;
-use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
 use crate::ExecutorFileSystem;
 use codex_file_system::ExecutorFileSystemFuture;
@@ -410,8 +409,7 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         source_path: &'a PathUri,
         destination_path: &'a PathUri,
-        options: CopyOptions,
     ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(mutations::copy(source_path, destination_path, options))
+        Box::pin(mutations::copy(source_path, destination_path))
     }
 }

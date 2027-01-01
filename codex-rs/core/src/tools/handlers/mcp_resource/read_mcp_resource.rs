@@ -14,6 +14,7 @@ use super::ReadResourceArgs;
 use super::McpResourcePreviewPlan;
 use super::canonical_read_resource;
 use super::execute_resource_call;
+use super::known_server;
 use super::normalize_required_string;
 use super::parse_args;
 use super::parse_arguments;
@@ -60,7 +61,7 @@ impl ReadMcpResourceHandler {
         let arguments = parse_arguments(&payload, Self::TOOL_NAME)?;
         let args: ReadResourceArgs = parse_args(arguments.clone())?;
         let ReadResourceArgs { server, uri } = args;
-        let server = normalize_required_string("server", server)?;
+        let server = known_server(manager, &normalize_required_string("server", server)?)?;
         let uri = normalize_required_string("uri", uri)?;
 
         let invocation = McpInvocation {

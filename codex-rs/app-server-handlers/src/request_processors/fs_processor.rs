@@ -32,7 +32,6 @@ use codex_app_server_protocol_types::FsWatchResponse;
 use codex_app_server_protocol_types::FsWriteFileParams;
 use codex_app_server_protocol_types::FsWriteFileResponse;
 use codex_app_server_protocol_types::JSONRPCErrorError;
-use codex_exec_server::CopyOptions;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecutorFileSystem;
@@ -340,13 +339,7 @@ impl FsRequestProcessor {
         let source_path = PathUri::from_abs_path(&params.source_path);
         let destination_path = PathUri::from_abs_path(&params.destination_path);
         self.file_system()
-            .copy(
-                &source_path,
-                &destination_path,
-                CopyOptions {
-                    recursive: params.recursive.unwrap_or(true),
-                },
-            )
+            .copy(&source_path, &destination_path)
             .await
             .map_err(map_fs_error)?;
         Ok(FsCopyResponse {})

@@ -1,10 +1,8 @@
 //! Owns how exec_command arguments are decoded, repaired or refused.
 
 use codex_command_analysis::command_shape::CommandInvocation;
-use codex_protocol::tool_failure::ToolFailure;
 use serde::Deserialize;
 
-use crate::tools::handlers::parse_arguments;
 use super::observation_window::default_exec_yield_time_ms;
 
 const LOGIN_NEEDS_SCRIPT: &str =
@@ -72,6 +70,9 @@ struct RawExecCommandArgs {
     runtime_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default)]
     workdir: Option<String>,
+    /// Only the helpers that collect a command print it. Here it has nothing to silence.
+    #[serde(default, rename = "quiet_on_success")]
+    _quiet_on_success: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,12 +189,6 @@ impl ExecCommandArgs {
     pub(crate) fn replace_command_invocation(&mut self, invocation: &CommandInvocation) {
         self.command = invocation.clone();
     }
-}
-
-pub(crate) fn validate_exec_command_arguments(arguments: &str) -> Result<(), ToolFailure> {
-    parse_arguments::<ExecCommandArgs>(arguments)
-        .map(|_| ())
-        .map_err(|error| error.failure())
 }
 
 #[derive(Debug, Deserialize)]

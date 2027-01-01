@@ -11,7 +11,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use super::emit_hook_stop_reason;
 use super::events::HookEvents;
-use super::thread_spawn_subagent_hook_context;
 
 pub(crate) async fn run_pre_compact_hook_gate(
     sess: &Arc<Session>,
@@ -21,7 +20,6 @@ pub(crate) async fn run_pre_compact_hook_gate(
     let request = codex_hooks::PreCompactRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
         cwd: turn_context.cwd().clone(),
         transcript_path: sess.hook_transcript_path().await,
         model: turn_context.model_info.slug.clone(),
@@ -46,7 +44,6 @@ pub(crate) async fn run_post_compact_hook_gate(
     let request = codex_hooks::PostCompactRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
         cwd: turn_context.cwd().clone(),
         transcript_path: sess.hook_transcript_path().await,
         model: turn_context.model_info.slug.clone(),

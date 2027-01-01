@@ -123,6 +123,13 @@ impl Session {
         record
     }
 
+    /// The files and directories behind every delivered output that still counts as current.
+    pub(crate) async fn current_source_dependencies(
+        &self,
+    ) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1> {
+        self.state.lock().await.tool_history_state_ref().current_source_dependencies()
+    }
+
     pub(crate) async fn invalidate_tool_history_sources(
         &self,
         affected_paths: Option<std::collections::BTreeSet<PathBuf>>,

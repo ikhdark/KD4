@@ -47,6 +47,8 @@ pub struct Query {
     filter: Option<Predicate>,
     group_by: Option<Vec<String>>,
     top_k: Option<Top>,
+    /// `max_rows` is the name that the structured selector of a read uses.
+    #[serde(alias = "max_rows")]
     limit: Option<usize>,
     malformed_rows: Option<MalformedRows>,
     #[serde(skip_serializing)]

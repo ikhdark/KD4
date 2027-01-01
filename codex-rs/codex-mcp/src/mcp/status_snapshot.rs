@@ -31,7 +31,7 @@ impl McpSnapshotDetail {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct McpServerStatusSnapshot {
     pub server_infos: HashMap<String, McpServerInfo>,
     pub server_capabilities: HashMap<String, serde_json::Value>,
@@ -51,24 +51,53 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
     runtime_context: McpRuntimeContext,
     detail: McpSnapshotDetail,
     selected_server_names: &[String],
+    thread_manager: Option<&McpConnectionManager>,
 ) -> McpServerStatusSnapshot {
-    let mcp_servers = selected_mcp_servers(config, selected_server_names.iter().map(String::as_str));
-    if mcp_servers.is_empty() {
-        return McpServerStatusSnapshot {
-            server_infos: HashMap::new(),
-            server_capabilities: HashMap::new(),
-            tools_by_server: HashMap::new(),
-            resources: HashMap::new(),
-            resource_templates: HashMap::new(),
-            tool_errors: Vec::new(),
-            resource_errors: Vec::new(),
-            server_names: Vec::new(),
-        };
+    let mut mcp_servers = selected_mcp_servers(config, selected_server_names.iter().map(String::as_str));
+    // A server that runs for the thread, from this very configuration, needs no second process.
+    let mut running = Vec::new();
+    if let Some(manager) = thread_manager {
+        for (name, server) in &mcp_servers {
+            if manager.can_answer_for(name, server, &runtime_context).await {
+                running.push(name.clone());
+            }
+        }
+        mcp_servers.retain(|name, _| !running.contains(name));
     }
+    let of_thread = async {
+        match thread_manager {
+            Some(manager) if !running.is_empty() => collect_status(manager, running, detail).await,
+            _ => McpServerStatusSnapshot::default(),
+        }
+    };
+    let (mut snapshot, started) = tokio::join!(
+        of_thread,
+        status_of_started_servers(config, workspace_access, submit_id, runtime_context, detail, mcp_servers),
+    );
+    snapshot.server_infos.extend(started.server_infos);
+    snapshot.server_capabilities.extend(started.server_capabilities);
+    snapshot.tools_by_server.extend(started.tools_by_server);
+    snapshot.resources.extend(started.resources);
+    snapshot.resource_templates.extend(started.resource_templates);
+    snapshot.tool_errors.extend(started.tool_errors);
+    snapshot.resource_errors.extend(started.resource_errors);
+    snapshot.server_names.extend(started.server_names);
+    snapshot.server_names.sort_unstable();
+    snapshot
+}
 
-    let mut server_names: Vec<_> = mcp_servers.keys().cloned().collect();
-    server_names.sort_unstable();
-
+/// Starts the servers only to ask them, and ends them again.
+async fn status_of_started_servers(
+    config: &McpConfig,
+    workspace_access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>,
+    submit_id: String,
+    runtime_context: McpRuntimeContext,
+    detail: McpSnapshotDetail,
+    mcp_servers: HashMap<String, codex_config::McpServerConfig>,
+) -> McpServerStatusSnapshot {
+    if mcp_servers.is_empty() {
+        return McpServerStatusSnapshot::default();
+    }
     let (tx_event, rx_event) = unbounded();
     drop(rx_event);
 
@@ -91,9 +120,19 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
         /*defer_optional_servers*/ false,
     )
     .await;
-    let server_observations = futures::future::join_all(mcp_servers.keys().map(|name| {
-        let manager = &mcp_connection_manager;
-        async move { manager.wait_for_status_tool_catalog(name).await.err() }
+    let snapshot = collect_status(&mcp_connection_manager, mcp_servers.into_keys().collect(), detail).await;
+    cancel_token.cancel();
+    snapshot
+}
+
+async fn collect_status(
+    manager: &McpConnectionManager,
+    mut server_names: Vec<String>,
+    detail: McpSnapshotDetail,
+) -> McpServerStatusSnapshot {
+    server_names.sort_unstable();
+    let server_observations = futures::future::join_all(server_names.iter().map(|name| async move {
+        manager.wait_for_status_tool_catalog(name).await.err()
     }));
     // Resource operations start independently and already wait per server.
     // Keep the tool view after its own readiness observations.
@@ -101,30 +140,27 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
         server_observations,
         async {
             if detail.include_resources() {
-                mcp_connection_manager.list_all_resources(|_| true).await
+                manager.list_resources_of(&server_names).await
             } else {
                 crate::McpServerCollection::default()
             }
         },
         async {
             if detail.include_resources() {
-                mcp_connection_manager.list_all_resource_templates(|_| true).await
+                manager.list_resource_templates_of(&server_names).await
             } else {
                 crate::McpServerCollection::default()
             }
         },
     );
-    let snapshot = collect_mcp_server_status_snapshot_from_manager(
-        &mcp_connection_manager,
+    collect_mcp_server_status_snapshot_from_manager(
+        manager,
         server_names,
         resources,
         resource_templates,
         tool_errors.into_iter().flatten().collect(),
     )
-    .await;
-
-    cancel_token.cancel();
-    snapshot
+    .await
 }
 
 fn protocol_tool_from_rmcp_tool(

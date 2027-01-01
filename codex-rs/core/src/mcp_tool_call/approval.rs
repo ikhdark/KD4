@@ -29,6 +29,7 @@ use std::sync::Arc;
 use super::McpToolApprovalMetadata;
 
 const ELICITATION_DISABLED: &str = "MCP tool approval requires a prompt disabled by the approval policy.";
+const ASKED_AGAIN: &str = "You are asked again because the tool, its server or your sign-in changed meanwhile. ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum McpToolApprovalDecision {
@@ -69,6 +70,7 @@ pub(super) async fn maybe_request_mcp_tool_approval(
     hook_tool_name: &HookToolName,
     metadata: Option<&McpToolApprovalMetadata>,
     approval_mode: AppToolApproval,
+    is_asked_again: bool,
 ) -> Option<McpToolApprovalDecision> {
     let turn_context = &step_context.turn;
 
@@ -121,7 +123,8 @@ pub(super) async fn maybe_request_mcp_tool_approval(
 
     let tool_params_display = build_mcp_tool_approval_display_params(invocation.arguments.as_ref());
     let message = format!(
-        "Allow the {} MCP server to run tool \"{}\"?",
+        "{}Allow the {} MCP server to run tool \"{}\"?",
+        if is_asked_again { ASKED_AGAIN } else { "" },
         invocation.server, invocation.tool,
     );
     let request = build_mcp_tool_approval_elicitation_request(McpToolApprovalElicitationRequest {
@@ -138,13 +141,10 @@ pub(super) async fn maybe_request_mcp_tool_approval(
             request,
         )
         .await;
-    let decision = normalize_approval_decision_for_mode(
-        match outcome.failure {
-            Some(failure) => McpToolApprovalDecision::NoDecision(failure),
-            None => parse_mcp_tool_approval_elicitation_response(outcome.response),
-        },
-        approval_mode,
-    );
+    let decision = match outcome.failure {
+        Some(failure) => McpToolApprovalDecision::NoDecision(failure),
+        None => parse_mcp_tool_approval_elicitation_response(outcome.response),
+    };
     if matches!(decision, McpToolApprovalDecision::AcceptForSession)
         && let Some(key) = session_approval_key
     {
@@ -284,21 +284,6 @@ fn parse_mcp_tool_approval_elicitation_response(
         ElicitationAction::Decline => McpToolApprovalDecision::Decline { message: None },
         ElicitationAction::Cancel => McpToolApprovalDecision::Cancel,
         _ => McpToolApprovalDecision::NoDecision(ElicitationReplyFailure::InvalidResponse),
-    }
-}
-
-fn normalize_approval_decision_for_mode(
-    decision: McpToolApprovalDecision,
-    approval_mode: AppToolApproval,
-) -> McpToolApprovalDecision {
-    if matches!(
-        approval_mode,
-        AppToolApproval::Prompt | AppToolApproval::Writes
-    ) && matches!(decision, McpToolApprovalDecision::AcceptForSession)
-    {
-        McpToolApprovalDecision::Accept
-    } else {
-        decision
     }
 }
 

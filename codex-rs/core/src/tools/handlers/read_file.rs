@@ -68,7 +68,6 @@ mod unsupported;
 use arguments::ReadFileArgs;
 use arguments::parse_read_file_arguments;
 pub(crate) use arguments::canonical_read_file_arguments;
-pub(crate) use arguments::validate_read_file_arguments;
 use crate::tools::handlers::read_file::external_html::html_outside_workspace;
 use crate::tools::handlers::function_arguments_required;
 pub(crate) use crate::tools::handlers::read_file::source_fingerprint::current_file_fingerprint;
@@ -214,6 +213,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
 }
 
 impl CoreToolRuntime for ReadFileHandler {
+    fn check_arguments(&self, arguments: &str) -> Option<Result<(), codex_protocol::tool_failure::ToolFailure>> {
+        Some(arguments::validate_read_file_arguments(arguments))
+    }
+
     fn prepares_during_workspace_baseline(&self) -> bool {
         true
     }

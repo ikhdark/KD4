@@ -152,10 +152,8 @@ fn is_known_mutating_argv(command: &[String]) -> bool {
             unwrapped,
             [first, second, ..]
                 if command_basename(first) == "just"
-                    && (matches!(
-                        second.as_str(),
-                        "write-config-schema" | "write-hooks-schema"
-                    ) || (second == "fmt-full" && !unwrapped.iter().any(|token| token == "--check")))
+                    && (second == "write-config-schema"
+                        || (second == "fmt-full" && !unwrapped.iter().any(|token| token == "--check")))
         )
     {
         return true;

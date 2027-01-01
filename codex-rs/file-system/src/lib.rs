@@ -101,7 +101,6 @@ pub use directory_listing::ReadDirectoryOutcome;
 pub use directory_listing::ReadDirectoryPage;
 pub use directory_listing::ReadDirectoryPageOptions;
 pub use directory_listing::invalid_directory_page_cursor;
-pub use executor::CopyOptions;
 pub use executor::CreateDirectoryOptions;
 pub use executor::FileMetadata;
 pub use executor::RemoveOptions;

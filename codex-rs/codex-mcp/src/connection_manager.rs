@@ -44,6 +44,7 @@ use tracing::warn;
 
 mod deferred_catalog;
 mod resources;
+mod restart;
 mod startup;
 mod tool_calls;
 
@@ -51,6 +52,7 @@ pub(crate) use deferred_catalog::BorrowedDeferredCatalog;
 pub(crate) use deferred_catalog::DeferredCatalogKey;
 pub(crate) use deferred_catalog::DeferredCatalogState;
 pub(crate) use deferred_catalog::LiveDeferredCatalog;
+pub use resources::ALL_SERVERS_PATIENCE;
 pub use resources::McpServerCollection;
 pub use resources::McpServerCollectionError;
 use startup::ClientReuseContext;
@@ -62,6 +64,7 @@ pub use startup::redacted_mcp_diagnostic;
 pub use tool_calls::McpInputContractError;
 pub use tool_calls::McpOutputContractError;
 pub use tool_calls::mcp_tool_contract_matches;
+pub use tool_calls::mcp_tool_takes_same_call;
 
 const PLUGIN_SERVER_DISABLED: &str = "workspace policy disabled this plugin server";
 const GRACEFUL_SHUTDOWN_FAILED: &str = "MCP client graceful shutdown failed";
@@ -71,6 +74,8 @@ const CATALOG_REFRESHING: &str = "MCP negotiated catalog is refreshing";
 pub enum McpServerAccessError {
     #[error("unknown MCP server '{0}'")]
     Unknown(String),
+    #[error("unknown MCP server '{name}'. Servers: {servers}")]
+    NoSuchServer { name: String, servers: String },
     #[error("MCP server '{0}' is disabled by configuration")]
     ConfigDisabled(String),
     #[error("workspace policy disabled plugin MCP server '{0}'")]
@@ -92,6 +97,7 @@ pub struct McpConnectionManager {
     tool_catalog_cache: StdMutex<Option<Arc<McpToolCatalogSnapshot>>>,
     elicitation_requests: ElicitationRequestManager,
     client_reuse_context: ClientReuseContext,
+    restarts: restart::RestartPacing,
     shutdown_started: AtomicBool,
     shutdown_complete: tokio::sync::watch::Sender<bool>,
     startup_diagnostics_complete: tokio::sync::watch::Sender<bool>,
@@ -309,14 +315,6 @@ impl McpConnectionManager {
                 .map_or(true, |policy| elicitation_is_rejected_by_policy(*policy))
     }
 
-    pub fn elicitations_auto_deny(&self) -> bool {
-        self.elicitation_requests.auto_deny()
-    }
-
-    pub fn set_elicitations_auto_deny(&self, auto_deny: bool) {
-        self.elicitation_requests.set_auto_deny(auto_deny);
-    }
-
     pub fn elicitation_router(&self) -> ElicitationRequestRouter {
         self.elicitation_requests.router()
     }
@@ -330,6 +328,21 @@ impl McpConnectionManager {
         self.elicitation_requests
             .resolve(server_name, id, response)
             .await
+    }
+
+    /// Whether this server runs here, from this configuration, and has nothing else to do.
+    pub(crate) async fn can_answer_for(
+        &self,
+        name: &str,
+        server: &McpServerConfig,
+        context: &crate::runtime::McpRuntimeContext,
+    ) -> bool {
+        let Some(client) = self.clients.get(name) else { return false };
+        !self.shutdown_started()
+            && self.server_definitions.get(name) == Some(server)
+            && self.client_reuse_context.serves(context, server)
+            && client.is_idle()
+            && !client.is_lost().await
     }
 
     pub(crate) async fn wait_for_status_tool_catalog(
@@ -412,6 +425,7 @@ impl McpConnectionManager {
         let mut resource_servers = Vec::new();
         let mut pending_servers = Vec::new();
         let mut failed_servers = Vec::new();
+        let mut incompletely_listed = Vec::new();
         let mut available_server_count = 0;
         let mut task_failed = false;
         let mut listings = JoinSet::new();
@@ -451,8 +465,11 @@ impl McpConnectionManager {
                     failed_servers.push(name.clone());
                     false
                 }
-                ManagedCatalogListing::Ready { tools: server_tools, supports_resources } => {
+                ManagedCatalogListing::Ready { tools: server_tools, is_partial, supports_resources } => {
                     available_server_count += 1;
+                    if is_partial {
+                        incompletely_listed.push(name.clone());
+                    }
                     tools.extend(server_tools.into_iter().map(|tool| self.with_server_metadata(tool)));
                     supports_resources
                 }
@@ -463,8 +480,8 @@ impl McpConnectionManager {
         }
         let (tools, partial_servers) = normalize_tools_for_model(tools);
         let unavailable_server_count = pending_servers.len() + failed_servers.len();
-        let incomplete_server_count = partial_servers.len();
-        failed_servers.extend(partial_servers);
+        let incomplete_server_count = partial_servers.len() + incompletely_listed.len();
+        failed_servers.extend(partial_servers.into_iter().chain(incompletely_listed));
         resource_servers.sort_unstable();
         pending_servers.sort_unstable();
         failed_servers.sort_unstable();

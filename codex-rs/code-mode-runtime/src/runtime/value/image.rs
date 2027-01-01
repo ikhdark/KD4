@@ -50,62 +50,64 @@ fn copy_image_url(
     Ok(copy_string(scope, value))
 }
 
+/// Most pictures that one printed resource read shows.
+const MAX_RESOURCE_IMAGES: usize = 16;
+
+/// The pictures among the rows of a printed `read_mcp_resource` result. A row that is no
+/// usable picture stays what its preview says about it.
+pub(in crate::runtime) fn resource_images(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Vec<FunctionCallOutputContentItem> {
+    let Some(rows) = resource_rows(scope, value) else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for index in 0..rows.length() {
+        if images.len() == MAX_RESOURCE_IMAGES {
+            break;
+        }
+        let Some(row) = rows.get_index(scope, index).filter(|row| says_image(scope, *row)) else {
+            continue;
+        };
+        match output_image(scope, row, None) {
+            Ok(image) => images.push(image),
+            Err(ImageOutputError::Discarded) => break,
+            Err(ImageOutputError::Invalid(_)) => {}
+        }
+    }
+    images
+}
+
+fn says_image(scope: &mut v8::PinScope<'_, '_>, row: v8::Local<'_, v8::Value>) -> bool {
+    v8::Local::<v8::Object>::try_from(row).is_ok_and(|row| {
+        image_property(scope, row, "mimeType")
+            .ok()
+            .and_then(|mime| v8::Local::<v8::String>::try_from(mime).ok())
+            .and_then(|mime| bounded_string(scope, mime, 128).ok())
+            .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+    })
+}
+
+fn resource_rows<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<v8::Local<'s, v8::Array>> {
+    if !value.is_object() || value.is_array() || value.is_proxy() {
+        return None;
+    }
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    let preview = image_property(scope, object, "mcp_resource_preview").ok()?;
+    let rows = image_property(scope, object, "contents").ok()?;
+    preview.is_object().then(|| v8::Local::<v8::Array>::try_from(rows).ok()).flatten()
+}
+
 pub(in crate::runtime) fn normalize_output_image(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     detail_override: Option<String>,
 ) -> Result<FunctionCallOutputContentItem, ()> {
-    let result = (|| -> Result<FunctionCallOutputContentItem, ImageOutputError> {
-        let (image_url, detail) = if let Ok(image_url) = v8::Local::<v8::String>::try_from(value) {
-            (copy_image_url(scope, image_url, 0)?, None)
-        } else if value.is_object() && !value.is_array() {
-            let object = v8::Local::<v8::Object>::try_from(value)
-                .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
-            if let Some(image) = parse_non_mcp_output_image(scope, object)? {
-                image
-            } else {
-                parse_mcp_output_image(scope, value)?
-            }
-        } else {
-            return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string().into());
-        };
-
-        if image_url.is_empty() {
-            return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string().into());
-        }
-        let Some((scheme, _)) = image_url.split_once(':') else {
-            return Err(INVALID_IMAGE_URL_ERROR.to_string().into());
-        };
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            return Err(REMOTE_IMAGE_URL_ERROR.to_string().into());
-        }
-        if !scheme.eq_ignore_ascii_case("data") || !valid_image_data_uri(&image_url) {
-            return Err(INVALID_IMAGE_URL_ERROR.to_string().into());
-        }
-
-        let detail = detail_override.or(detail);
-        let detail = match detail {
-            Some(detail) => {
-                let normalized = detail.to_ascii_lowercase();
-                Some(match normalized.as_str() {
-                    "auto" => ImageDetail::Auto,
-                    "low" => ImageDetail::Low,
-                    "high" => ImageDetail::High,
-                    "original" => ImageDetail::Original,
-                    _ => {
-                        return Err("image detail must be one of: auto, low, high, original"
-                            .to_string()
-                            .into());
-                    }
-                })
-            }
-            None => Some(DEFAULT_IMAGE_DETAIL),
-        };
-
-        Ok(FunctionCallOutputContentItem::InputImage { image_url, detail })
-    })();
-
-    match result {
+    match output_image(scope, value, detail_override) {
         Ok(item) => Ok(item),
         Err(ImageOutputError::Discarded) => Err(()),
         Err(ImageOutputError::Invalid(error_text)) => {
@@ -113,6 +115,60 @@ pub(in crate::runtime) fn normalize_output_image(
             Err(())
         }
     }
+}
+
+fn output_image(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    detail_override: Option<String>,
+) -> Result<FunctionCallOutputContentItem, ImageOutputError> {
+    let (image_url, detail) = if let Ok(image_url) = v8::Local::<v8::String>::try_from(value) {
+        (copy_image_url(scope, image_url, 0)?, None)
+    } else if value.is_object() && !value.is_array() {
+        let object = v8::Local::<v8::Object>::try_from(value)
+            .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
+        if let Some(image) = parse_non_mcp_output_image(scope, object)? {
+            image
+        } else {
+            parse_mcp_output_image(scope, value)?
+        }
+    } else {
+        return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string().into());
+    };
+
+    if image_url.is_empty() {
+        return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string().into());
+    }
+    let Some((scheme, _)) = image_url.split_once(':') else {
+        return Err(INVALID_IMAGE_URL_ERROR.to_string().into());
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Err(REMOTE_IMAGE_URL_ERROR.to_string().into());
+    }
+    if !scheme.eq_ignore_ascii_case("data") || !valid_image_data_uri(&image_url) {
+        return Err(INVALID_IMAGE_URL_ERROR.to_string().into());
+    }
+
+    let detail = detail_override.or(detail);
+    let detail = match detail {
+        Some(detail) => {
+            let normalized = detail.to_ascii_lowercase();
+            Some(match normalized.as_str() {
+                "auto" => ImageDetail::Auto,
+                "low" => ImageDetail::Low,
+                "high" => ImageDetail::High,
+                "original" => ImageDetail::Original,
+                _ => {
+                    return Err("image detail must be one of: auto, low, high, original"
+                        .to_string()
+                        .into());
+                }
+            })
+        }
+        None => Some(DEFAULT_IMAGE_DETAIL),
+    };
+
+    Ok(FunctionCallOutputContentItem::InputImage { image_url, detail })
 }
 
 fn parse_non_mcp_output_image(
@@ -154,14 +210,20 @@ fn parse_mcp_output_image(
 ) -> Result<(String, Option<String>), ImageOutputError> {
     let object = v8::Local::<v8::Object>::try_from(value)
         .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
-    let kind = image_property(scope, object, "type")?;
-    let kind = v8::Local::<v8::String>::try_from(kind)
-        .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
-    let kind = bounded_string(scope, kind, 32)?;
-    if kind != "image" {
-        return Err(format!("image only accepts MCP image blocks, got \"{kind}\"").into());
-    }
-    let data = image_property(scope, object, "data")?;
+    // A row of a resource read has `blob` and no `type`.
+    let blob = image_property(scope, object, "blob")?;
+    let data = if blob.is_string() {
+        blob
+    } else {
+        let kind = image_property(scope, object, "type")?;
+        let kind = v8::Local::<v8::String>::try_from(kind)
+            .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
+        let kind = bounded_string(scope, kind, 32)?;
+        if kind != "image" {
+            return Err(format!("image only accepts MCP image blocks, got \"{kind}\"").into());
+        }
+        image_property(scope, object, "data")?
+    };
     const EXPECTED_DATA: &str = "image expected MCP image data";
     let data = v8::Local::<v8::String>::try_from(data)
         .map_err(|_| EXPECTED_DATA.to_string())?;

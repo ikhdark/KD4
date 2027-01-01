@@ -171,7 +171,3 @@ write-app-server-schema:
 # An outdated schema must not hold up a build, so a failure only warns.
 _refresh-app-server-schema:
     @$last = git -C $env:KD4_JUST_ROOT log -1 --format=%H -- codex-rs/app-server-protocol/schema; git -C $env:KD4_JUST_ROOT diff --quiet $last -- codex-rs/app-server-protocol-types codex-rs/app-server-protocol-schema; if ($LASTEXITCODE -ne 0) { just write-app-server-schema; if ($LASTEXITCODE -ne 0) { Write-Warning "The app-server schema could not be regenerated." } }; exit 0
-
-# Regenerate hook schema artifacts through the Rust workspace from any cwd.
-write-hooks-schema:
-    just cargo-lane auto cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-hooks --bin write_hooks_schema_fixtures; exit $LASTEXITCODE

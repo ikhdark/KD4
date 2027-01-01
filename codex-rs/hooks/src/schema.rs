@@ -1,21 +1,12 @@
-//! The output wire contract accepted from hooks, with the event-name and enum schema helpers shared by both directions.
+//! The output wire contract accepted from hooks, with the event names of both directions.
 
 mod command_input;
-mod publication;
-
-pub use publication::write_schema_fixtures;
 
 use codex_protocol::protocol::HookEventName;
-use schemars::JsonSchema;
-use schemars::r#gen::SchemaGenerator;
-use schemars::schema::InstanceType;
-use schemars::schema::Schema;
-use schemars::schema::SchemaObject;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::events::session_start::SessionStartSource;
 pub(crate) use command_input::InterruptCommandInput;
 pub(crate) use command_input::NullableString;
 pub(crate) use command_input::PermissionRequestCommandInput;
@@ -25,7 +16,6 @@ pub(crate) use command_input::PreCompactCommandInput;
 pub(crate) use command_input::PreToolUseCommandInput;
 pub(crate) use command_input::SessionStartCommandInput;
 pub(crate) use command_input::StopCommandInput;
-pub(crate) use command_input::SubagentCommandInputFields;
 pub(crate) use command_input::SubagentStartCommandInput;
 pub(crate) use command_input::SubagentStopCommandInput;
 pub(crate) use command_input::UserPromptSubmitCommandInput;
@@ -39,7 +29,7 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HookUniversalOutputWire {
@@ -53,7 +43,7 @@ pub(crate) struct HookUniversalOutputWire {
     pub system_message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum HookEventNameWire {
     #[serde(rename = "PreToolUse")]
     PreToolUse,
@@ -97,10 +87,9 @@ impl From<HookEventName> for HookEventNameWire {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "pre-tool-use.command.output")]
 pub(crate) struct PreToolUseCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -112,10 +101,9 @@ pub(crate) struct PreToolUseCommandOutputWire {
     pub hook_specific_output: Option<PreToolUseHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "post-tool-use.command.output")]
 pub(crate) struct PostToolUseCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -127,10 +115,9 @@ pub(crate) struct PostToolUseCommandOutputWire {
     pub hook_specific_output: Option<PostToolUseHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "permission-request.command.output")]
 pub(crate) struct PermissionRequestCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -138,35 +125,32 @@ pub(crate) struct PermissionRequestCommandOutputWire {
     pub hook_specific_output: Option<PermissionRequestHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "pre-compact.command.output")]
 pub(crate) struct PreCompactCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "post-compact.command.output")]
 pub(crate) struct PostCompactCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequestHookSpecificOutputWire {
-    #[schemars(schema_with = "permission_request_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<PermissionRequestDecisionWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequestDecisionWire {
@@ -190,7 +174,7 @@ pub(crate) struct PermissionRequestDecisionWire {
     pub interrupt: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum PermissionRequestBehaviorWire {
     #[serde(rename = "allow")]
     Allow,
@@ -198,11 +182,10 @@ pub(crate) enum PermissionRequestBehaviorWire {
     Deny,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostToolUseHookSpecificOutputWire {
-    #[schemars(schema_with = "post_tool_use_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
@@ -212,11 +195,10 @@ pub(crate) struct PostToolUseHookSpecificOutputWire {
     pub updated_mcp_tool_output: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreToolUseHookSpecificOutputWire {
-    #[schemars(schema_with = "pre_tool_use_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_decision: Option<PreToolUsePermissionDecisionWire>,
@@ -228,7 +210,7 @@ pub(crate) struct PreToolUseHookSpecificOutputWire {
     pub additional_context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum PreToolUsePermissionDecisionWire {
     #[serde(rename = "allow")]
     Allow,
@@ -238,7 +220,7 @@ pub(crate) enum PreToolUsePermissionDecisionWire {
     Ask,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum PreToolUseDecisionWire {
     #[serde(rename = "approve")]
     Approve,
@@ -246,10 +228,9 @@ pub(crate) enum PreToolUseDecisionWire {
     Block,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "session-start.command.output")]
 pub(crate) struct SessionStartCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -257,20 +238,18 @@ pub(crate) struct SessionStartCommandOutputWire {
     pub hook_specific_output: Option<SessionStartHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionStartHookSpecificOutputWire {
-    #[schemars(schema_with = "session_start_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "subagent-start.command.output")]
 pub(crate) struct SubagentStartCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -278,20 +257,18 @@ pub(crate) struct SubagentStartCommandOutputWire {
     pub hook_specific_output: Option<SubagentStartHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SubagentStartHookSpecificOutputWire {
-    #[schemars(schema_with = "subagent_start_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "user-prompt-submit.command.output")]
 pub(crate) struct UserPromptSubmitCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -303,20 +280,18 @@ pub(crate) struct UserPromptSubmitCommandOutputWire {
     pub hook_specific_output: Option<UserPromptSubmitHookSpecificOutputWire>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserPromptSubmitHookSpecificOutputWire {
-    #[schemars(schema_with = "user_prompt_submit_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "stop.command.output")]
 pub(crate) struct StopCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -327,10 +302,9 @@ pub(crate) struct StopCommandOutputWire {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "subagent-stop.command.output")]
 pub(crate) struct SubagentStopCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
@@ -341,110 +315,18 @@ pub(crate) struct SubagentStopCommandOutputWire {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "interrupt.command.output")]
 pub(crate) struct InterruptCommandOutputWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum BlockDecisionWire {
     #[serde(rename = "block")]
     Block,
-}
-
-fn session_start_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::SessionStart)
-}
-
-fn post_tool_use_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::PostToolUse)
-}
-
-fn pre_compact_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::PreCompact)
-}
-
-fn post_compact_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::PostCompact)
-}
-
-fn pre_tool_use_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::PreToolUse)
-}
-
-fn permission_request_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::PermissionRequest)
-}
-
-fn user_prompt_submit_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::UserPromptSubmit)
-}
-
-fn subagent_start_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::SubagentStart)
-}
-
-fn subagent_stop_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::SubagentStop)
-}
-
-fn stop_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::Stop)
-}
-
-fn interrupt_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    hook_event_name_schema(HookEventName::Interrupt)
-}
-
-fn permission_mode_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_enum_schema(&[
-        "default",
-        "acceptEdits",
-        "plan",
-        "dontAsk",
-        "bypassPermissions",
-    ])
-}
-
-fn session_start_source_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_enum_schema(&[
-        SessionStartSource::Startup.as_str(),
-        SessionStartSource::Resume.as_str(),
-        SessionStartSource::Clear.as_str(),
-        SessionStartSource::Compact.as_str(),
-    ])
-}
-
-fn compaction_trigger_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_enum_schema(&["manual", "auto"])
-}
-
-fn hook_event_name_schema(event: HookEventName) -> Schema {
-    let value = event.as_pascal_case_label();
-    let mut schema = SchemaObject {
-        instance_type: Some(InstanceType::String.into()),
-        ..Default::default()
-    };
-    schema.const_value = Some(Value::String(value.to_string()));
-    Schema::Object(schema)
-}
-
-fn string_enum_schema(values: &[&str]) -> Schema {
-    let mut schema = SchemaObject {
-        instance_type: Some(InstanceType::String.into()),
-        ..Default::default()
-    };
-    schema.enum_values = Some(
-        values
-            .iter()
-            .map(|value| Value::String((*value).to_string()))
-            .collect(),
-    );
-    Schema::Object(schema)
 }
 
 fn default_continue() -> bool {

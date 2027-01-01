@@ -36,11 +36,13 @@ use serde_json::Value;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
 pub(super) use admission::projection_admission_required;
 pub(super) use admission::projection_is_provider_visible;
+pub(super) use crate::tools::registry::output_projection::source_dependencies::call_sources;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::with_precomputed_projection_source_dependencies;
 pub(super) use admission::prepare_model_projection;
 use crate::tools::registry::output_projection::cell_paging::cell_recovery_pages;
 use crate::tools::registry::output_projection::response_text::projected_response_item;
 use rendering::refresh_omitted_sections;
+use rendering::serialize_projection_fragments;
 use canonical_storage::persist_canonical;
 use recovery_notice::ProducerPacket;
 use recovery_notice::overflow_notice;
@@ -59,7 +61,6 @@ pub(super) struct ModelProjectionInput {
     outcome: ToolOutputOutcome,
     essential_inline: Value,
     origin_call_id: String,
-    selection_facts: ProjectionSelectionFacts,
     applied_token_limit: usize,
     cell_token_limit: Option<usize>,
     direct_history_bytes: usize,
@@ -97,14 +98,6 @@ enum ProjectionMaterialization {
     InlineCarrier,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ProjectionSelectionMode {
-    TypedFragments,
-    InlineContinuationCarrier,
-    GenericFallback,
-}
-
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProjectionRecoveryScope {
@@ -115,14 +108,10 @@ enum ProjectionRecoveryScope {
     OmittedSections,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The fragments that a projection shows, and which of them it cuts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ProjectionSelectionFacts {
-    mode: ProjectionSelectionMode,
-    available_fragments: usize,
-    selected_fragments: usize,
-    exact_duplicates_removed: usize,
     selected_ids: Vec<String>,
-    omitted_inline_ids: Vec<String>,
     partial_ids: Vec<String>,
 }
 
@@ -132,7 +121,6 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         outcome,
         essential_inline,
         origin_call_id,
-        selection_facts,
         mut applied_token_limit,
         cell_token_limit,
         direct_history_bytes,
@@ -206,10 +194,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         applied_token_limit = applied_token_limit.saturating_sub(non_text_tokens).max(1);
     }
     let outcome = outcome.projection_label();
-    // Inline and artifact-backed projections expose the same selection facts.
     let draft = EnvelopeDraft {
-        selection_facts: &selection_facts,
-        origin_call_id: &origin_call_id,
         preserved_content: &preserved_content,
         tool_name: &tool_name,
         outcome,
@@ -223,7 +208,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     };
     let inline_carrier = materialization == ProjectionMaterialization::InlineCarrier;
     if inline_carrier {
-        let artifact_id = persisted_artifact.as_ref().map(|(_, id, _)| id.clone());
+        let artifact_id = persisted_artifact.as_ref().map(|(id, _)| id.clone());
         if let InlineCarrier::Fits(bounded) = fit_inline_carrier(
             &draft,
             &essential_inline,
@@ -249,8 +234,8 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 canonical_tokens: canonical.approximate_tokens,
                 canonical_sha256,
                 model_bytes,
-                artifact_created: persisted_artifact.as_ref().is_some_and(|(_, _, created)| *created),
-                artifact_reused: persisted_artifact.as_ref().is_some_and(|(_, _, created)| !*created),
+                artifact_created: persisted_artifact.as_ref().is_some_and(|(_, created)| *created),
+                artifact_reused: persisted_artifact.as_ref().is_some_and(|(_, created)| !*created),
                 projection_truncated: visible_output_truncated,
                 omitted_sections: 0,
                 deterministic_continuation_receipt: None,
@@ -264,7 +249,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         }
     }
     let packet = ProducerPacket::new(&original_output_text, &essential_inline, cell_token_limit);
-    let Some((artifact, artifact_id, artifact_created)) = persisted_artifact else {
+    let Some((artifact_id, artifact_created)) = persisted_artifact else {
         if materialization == ProjectionMaterialization::CanonicalArtifact
             && !(essential_inline.get("raw_output_artifact_id").and_then(Value::as_str).is_some()
                 && approx_token_count(&original_output_text).saturating_add(non_text_tokens)
@@ -389,17 +374,14 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         });
     }
     let preserved_content_start = preserved_content.len();
-    let mut envelope = draft.new_envelope(&essential_inline, "", Some(artifact_id.clone()));
-    envelope.result["artifact"] = serde_json::json!({
-        "retained_bytes": artifact.retained_bytes,
-        "complete": artifact.complete,
-        "unavailable_ranges": artifact.unavailable_ranges,
-        "error": artifact.error,
-    });
-    envelope.sections = canonical.sections.clone();
-    refresh_omitted_sections(&mut envelope);
+    let fresh_envelope = || {
+        let mut envelope = draft.new_envelope(&essential_inline, "", Some(artifact_id.clone()));
+        envelope.sections = canonical.sections.clone();
+        refresh_omitted_sections(&mut envelope);
+        envelope
+    };
     let (bounded, drained_content, deterministic_continuation_receipt) = fit_typed_projection(
-        envelope,
+        fresh_envelope(),
         TypedSelection {
             projected_text: &projected_text,
             fragments: &fragments,
@@ -418,7 +400,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     .await?;
     // Mandatory controls can exceed a soft request. A hard history cut
     // would corrupt their JSON and could falsely acknowledge a merged read.
-    // Keep only a complete recovery identity when the carrier cannot fit.
+    // Fit it again, and keep only a recovery identity when nothing fits.
     let (projection_truncated, bounded, drained_content, deterministic_continuation_receipt) =
         overflow_notice(
             direct_history_bytes,
@@ -427,6 +409,9 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             bounded,
             drained_content,
             deterministic_continuation_receipt,
+            |token_limit| {
+                serialize_projection_fragments(fresh_envelope(), &projected_text, &fragments, token_limit, &[])
+            },
         )?;
     let final_envelope = bounded.envelope()?;
     let omitted_section_count = final_envelope.omitted_sections.len() as u64;
