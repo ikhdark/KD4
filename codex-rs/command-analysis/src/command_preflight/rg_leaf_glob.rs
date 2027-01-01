@@ -12,9 +12,8 @@ use super::lints;
 use super::read_only_repair_notice;
 use super::rg_glob_repair_is_safe;
 
-const NO_MATCHING_LEAF: &str =
-    "\nNo matching leaf in the inspected directory. Do not drop that root silently.";
-const KEEP_OTHER_ROOTS: &str = "Keep other roots and flags intact. No command was run.";
+const NO_MATCHING_PATH: &str = "\nNothing matches the wildcard.";
+const LEFT_OUT: &str = "\nNothing matches these paths, so they were left out:";
 
 pub(super) fn repair_powershell_rg_leaf_glob(
     invocation: &CommandInvocation,
@@ -113,15 +112,14 @@ pub(super) fn resolve_rg_leaf_glob(
     let globs = indices
         .iter()
         .copied()
-        .filter(|&index| argv[index].contains('*'))
+        .filter(|&index| argv[index].contains(['*', '?']))
         .collect::<Vec<_>>();
-    let [operand_index] = globs.as_slice() else {
+    if globs.is_empty() {
         return None;
-    };
-    let operand = &argv[*operand_index];
+    }
     let root = local_search_path(cwd)?;
     for &index in &indices {
-        if index == *operand_index {
+        if globs.contains(&index) {
             continue;
         }
         // Preserve uncertainty rather than guessing another missing operand.
@@ -130,6 +128,65 @@ pub(super) fn resolve_rg_leaf_glob(
             return None;
         }
     }
+    let mut expanded = Vec::with_capacity(globs.len());
+    for &index in &globs {
+        expanded.push((index, leaf_matches(&argv[index], cwd, &root)?));
+    }
+    let empty = expanded.iter().filter(|(_, paths)| paths.is_empty()).map(|(index, _)| argv[*index].as_str())
+        .collect::<Vec<_>>();
+    // Without any path rg would search the whole working directory.
+    if empty.len() == indices.len() {
+        return Some(LeafResolution::Advice(NO_MATCHING_PATH.into()));
+    }
+    // Explicit roots are useful even when configuration prevents automatic
+    // repair. Never launch an injected --no-config or turn advice into an
+    // approved retry.
+    if !rg_glob_repair_is_safe(&argv, rg_configured) {
+        let paths = expanded.iter().flat_map(|(_, paths)| paths).collect::<Vec<_>>();
+        let paths = serde_json::to_string(&paths).ok()?;
+        if paths.len() > 2048 { return None; }
+        return Some(LeafResolution::Advice(format!("\nPaths that match the wildcard: {paths}.")));
+    }
+    let separated = argv.iter().any(|arg| arg == "--");
+    let mut repaired_argv = Vec::with_capacity(argv.len());
+    for (index, arg) in argv.iter().enumerate() {
+        match expanded.iter().find(|(operand, _)| *operand == index) {
+            Some((_, paths)) => {
+                // A matched name can start with a dash and must not become an option.
+                let last = indices.last() == Some(&index) && index == argv.len() - 1;
+                if last && globs.len() == 1 && !separated && !paths.is_empty() {
+                    repaired_argv.push("--".to_string());
+                } else if !separated && paths.iter().any(|path| path.starts_with('-')) {
+                    return None;
+                }
+                repaired_argv.extend(paths.iter().cloned());
+            }
+            None => repaired_argv.push(arg.clone()),
+        }
+    }
+    if !rg_glob_repair_is_safe(&repaired_argv, rg_configured) {
+        return None;
+    }
+    // Do not chain a typo fix with this expansion.
+    preflight_command_issue(&repaired_argv).ok()?;
+    let repaired = CommandInvocation::Argv {
+        program: repaired_argv[0].clone(),
+        args: repaired_argv[1..].to_vec(),
+    };
+    let mut notice = read_only_repair_notice(CommandPreflightIssueCode::RgLiteralGlobPath, invocation, &repaired);
+    if !empty.is_empty() {
+        notice.push_str(&format!("{LEFT_OUT} {}", empty.join(", ")));
+    }
+    Some(LeafResolution::Repair(CommandPreflightOutcome {
+        repair_notice: Some(notice),
+        invocation: repaired,
+        advisory: None,
+    }))
+}
+
+/// The entries of one directory that a wildcard in the last component of `operand` names.
+/// `None` if they cannot be listed with certainty.
+fn leaf_matches(operand: &str, cwd: &Path, root: &Path) -> Option<Vec<String>> {
     let path = Path::new(operand);
     let parent = path
         .parent()
@@ -142,14 +199,14 @@ pub(super) fn resolve_rg_leaf_glob(
     if operand.rsplit(['/', '\\']).next() != Some(leaf)
         || codex_utils_absolute_path::has_path_wildcards(parent_text)
         || parent_text.contains(['[', ']'])
-        || leaf.contains(['?', '[', ']', '{', '}'])
+        || leaf.contains(['[', ']', '{', '}'])
         || leaf.contains("**")
     {
         return None;
     }
     let pattern = glob::Pattern::new(leaf).ok()?;
     let directory = local_search_path(&cwd.join(parent))?;
-    if !directory.starts_with(&root) {
+    if !directory.starts_with(root) {
         return None;
     }
     let mut matches = Vec::new();
@@ -173,45 +230,6 @@ pub(super) fn resolve_rg_leaf_glob(
         }
         matches.push(parent.join(name).to_str()?.to_string());
     }
-    if matches.is_empty() {
-        return Some(LeafResolution::Advice(
-            NO_MATCHING_LEAF.into(),
-        ));
-    }
     matches.sort();
-    // Explicit roots are useful even when configuration prevents automatic
-    // repair. Never launch an injected --no-config or turn advice into an
-    // approved retry.
-    if !rg_glob_repair_is_safe(&argv, rg_configured) {
-        let paths = serde_json::to_string(&matches).ok()?;
-        if paths.len() > 2048 { return None; }
-        return Some(LeafResolution::Advice(format!(
-            "\nObserved paths for the wildcard: {paths}. {KEEP_OTHER_ROOTS}"
-        )));
-    }
-    let mut repaired_argv = argv[..*operand_index].to_vec();
-    // Prevent a matched '-name' from becoming an option, including a helper.
-    if *operand_index == argv.len() - 1 && !repaired_argv.iter().any(|arg| arg == "--") {
-        repaired_argv.push("--".to_string());
-    }
-    repaired_argv.extend(matches);
-    repaired_argv.extend_from_slice(&argv[*operand_index + 1..]);
-    if !rg_glob_repair_is_safe(&repaired_argv, rg_configured) {
-        return None;
-    }
-    // Do not chain a typo fix with this expansion.
-    preflight_command_issue(&repaired_argv).ok()?;
-    let repaired = CommandInvocation::Argv {
-        program: repaired_argv[0].clone(),
-        args: repaired_argv[1..].to_vec(),
-    };
-    Some(LeafResolution::Repair(CommandPreflightOutcome {
-        repair_notice: Some(read_only_repair_notice(
-            CommandPreflightIssueCode::RgLiteralGlobPath,
-            invocation,
-            &repaired,
-        )),
-        invocation: repaired,
-        advisory: None,
-    }))
+    Some(matches)
 }

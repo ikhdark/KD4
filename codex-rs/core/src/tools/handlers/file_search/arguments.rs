@@ -51,6 +51,12 @@ pub(super) struct Arguments {
 }
 
 impl Arguments {
+    /// The same search, counting lines by file. `None` for a list of files.
+    pub(super) fn count_argv(&self) -> Option<Vec<String>> {
+        let argv = self.argv().ok().filter(|_| !self.inventory)?;
+        Some(argv.into_iter().map(|arg| if arg == "--json" { "--count".to_owned() } else { arg }).collect())
+    }
+
     pub(super) fn argv(&self) -> Result<Vec<String>, FunctionCallError> {
         let valid = |values: &[String]| {
             values

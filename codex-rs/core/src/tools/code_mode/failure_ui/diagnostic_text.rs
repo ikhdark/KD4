@@ -10,9 +10,9 @@ use super::super::runtime_response::bounded_failed_cell_error;
 
 const FORMAT_DIFFERENCES: &str = "Formatting differences found; see the command diff";
 const WILDCARD_SEARCH_PATH: &str =
-    "rg received a literal wildcard path. Resolve matching files or directories in the search's working directory and pass those roots explicitly. Keep existing filters and results from other stages.";
+    "rg took a wildcard path literally.";
 const UNATTRIBUTED_SHELL_EXIT: &str =
-    "This is a shell exit, not an attributed search result. Run searches separately to distinguish no matches from a failed pipeline.";
+    "The exit code is the whole script's; which command gave it is not recorded.";
 const DIAGNOSTIC_IN_COMMAND_LOG: &str =
     "No diagnostic in this observation; see the retained command log";
 const NO_DIAGNOSTIC_MESSAGE: &str = "The tool reported failure without a diagnostic message.";

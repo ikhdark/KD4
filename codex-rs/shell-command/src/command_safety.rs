@@ -9,6 +9,7 @@ pub use powershell_parser::PowershellAnalysisScope;
 pub(crate) use powershell_parser::PowershellResolutionState;
 pub(crate) use powershell_parser::is_trusted_powershell_host;
 pub(crate) use powershell_parser::trusted_powershell_host_path;
+pub use powershell_parser::powershell_brace_lists;
 pub use powershell_parser::powershell_command_syntax_error;
 pub(crate) use powershell_parser::powershell_script_commands;
 pub use powershell_parser::prewarm_powershell_parser;

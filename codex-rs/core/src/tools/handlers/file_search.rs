@@ -48,15 +48,10 @@ const FILE_SEARCH_DESCRIPTION: &str = concat!(
 const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture";
 const FILE_SEARCH_INVALID_UTF8: &str =
     "file search captured both streams, but did not produce valid UTF-8 text; search coverage is unverified";
-const INSPECT_RETAINED_SEARCH_BYTES: &str = concat!(
-    "For needed retained bytes, pass details.captures[].recovery.arguments to read_tool_output when present. ",
-    "For further bytes, use the same capture's artifact_id and bytes selectors within captured_bytes. Retained bytes alone do not establish complete search coverage. ",
-    "For further authorized acquisition, partition the original scope into bounded path/glob searches preserving matching and path eligibility. ",
-    "One file that is too dense by itself: page result:'lines' for one pattern at a time, which captures only previews, or use query_structured for JSON Lines. ",
-    "Keep the original output requirements and track uncovered scope. ",
-    "If only file names are required, use files; if only totals are required, count one pattern in one path per call: that needs no capture of lines.",
-);
-const DO_NOT_REPLAY_SEARCH: &str = "Do not automatically replay this search.";
+const INSPECT_RETAINED_SEARCH_BYTES: &str =
+    "details.captures[].recovery.arguments passed to read_tool_output gives the part that was kept; it does not cover the whole search.";
+const SEARCH_BY_FOLDER: &str =
+    "details.matching_lines counts the whole search by folder: search the folders that matter, or a narrower pattern. The same search would overflow again.";
 const FILE_SEARCH_PATTERN_REPAIR: &str =
     "Pattern rejected before matching. Correct Rust regex syntax without changing the matching rules or search scope. For rules that require unsupported lookaround or backreferences, use an authorized read-only search workflow that evaluates those same rules over the original scope.";
 
@@ -91,9 +86,33 @@ fn settled_search_failure(code: ToolFailureCode, reason: impl Into<String>) -> T
 
 fn capture_recovery(failure: &mut ToolFailure) {
     failure.safe_next_actions.push(INSPECT_RETAINED_SEARCH_BYTES.into());
-    if !failure.retry_safe {
-        failure.safe_next_actions.push(DO_NOT_REPLAY_SEARCH.into());
+}
+
+const COUNT_LIMIT: Duration = Duration::from_secs(10);
+const MAX_COUNTED_FOLDERS: usize = 32;
+
+/// How many lines the whole search matches, for the folders with the most of them.
+async fn matching_lines_by_folder(args: &Arguments, cwd: &std::path::Path) -> Option<serde_json::Value> {
+    let argv = args.count_argv()?;
+    let count = super::unified_exec::search_follow_up::search(&argv, cwd, 8 * 1024 * 1024);
+    let (_, output) = tokio::time::timeout(COUNT_LIMIT, count).await.ok()??;
+    let output = String::from_utf8_lossy(&output);
+    let (mut folders, mut files, mut lines) = (std::collections::HashMap::<&str, u64>::new(), 0_u64, 0_u64);
+    for row in output.lines() {
+        let Some((path, count)) = row.split_once('\0') else { continue };
+        let count = count.parse::<u64>().ok()?;
+        // Two levels tell the parts of a workspace apart. A file there stands for itself.
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let folder = path.match_indices('/').nth(1).map_or(path, |(end, _)| &path[..end]);
+        *folders.entry(folder).or_default() += count;
+        files += 1;
+        lines += count;
     }
+    let mut folders = folders.into_iter().collect::<Vec<_>>();
+    folders.sort_by_key(|(folder, count)| (std::cmp::Reverse(*count), *folder));
+    let omitted = folders.len().saturating_sub(MAX_COUNTED_FOLDERS);
+    folders.truncate(MAX_COUNTED_FOLDERS);
+    Some(json!({"files": files, "lines": lines, "folders": folders, "omitted_folders": omitted}))
 }
 
 impl FileSearchHandler {
@@ -311,7 +330,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 .map_err(|error| format!("file search cleanup worker failed: {error}"))
                 .and_then(|result| result.map_err(|error| error.to_string()))
                 .err();
-            let roots = args.paths.into_iter().map(|requested| {
+            let roots = args.paths.iter().cloned().map(|requested| {
                 let (resolved, error) = match environment.cwd().join(&requested) {
                     Ok(path) => (Some(path.inferred_native_path_string()), None),
                     Err(error) => (None, Some(error.to_string())),
@@ -353,6 +372,11 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 };
                 let exact_capture = native_exit.is_some() && !capture_overflowed;
                 let captures = retain_search_streams(&invocation, (output_key, stdout), stderr, exact_capture).await;
+                let matching_lines = if capture_overflowed {
+                    matching_lines_by_folder(&args, cwd.as_path()).await
+                } else {
+                    None
+                };
                 let message = file_search_prefix_recovery(&reason);
                 let mut failure = if cleanup_error.is_none() {
                     settled_search_failure(code, message)
@@ -362,6 +386,9 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     if capture_overflowed { failure.with_completed_execution() } else { failure }
                 };
                 capture_recovery(&mut failure);
+                if matching_lines.is_some() {
+                    failure.safe_next_actions.insert(0, SEARCH_BY_FOLDER.into());
+                }
                 let observed_exit = native_exit.is_some() || cleanup_error.is_none();
                 failure.details = Some(json!({
                     "search_backend":SEARCH_BACKEND,
@@ -379,6 +406,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "delivery":{"complete":false,"truncated":!exact_capture,
                         "exact_capture_complete":exact_capture && !args.project_matches},
                     "captures":captures,
+                    "matching_lines":matching_lines,
                 }));
                 return Err(FunctionCallError::structured(failure));
             }

@@ -234,7 +234,7 @@ fn resolve(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig)
         .chain((build != target).then_some(("build", &build)))
     {
         if let Some(managed) = managed_target(path)? {
-            return Err(Occupied::certain(kind, path, managed, cwd).into());
+            return Err(Occupied::certain(kind, path, managed, cwd, command.get(1..).unwrap_or_default()).into());
         }
     }
     Ok(())
