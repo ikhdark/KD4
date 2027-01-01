@@ -110,7 +110,7 @@ pub(super) fn prepare_resume_response_history(
                 prepared_initial_turns_page,
             ))
         }
-        history @ (InitialHistory::New) => {
+        history @ InitialHistory::New => {
             let response_history = history.clone();
             Ok((
                 history,

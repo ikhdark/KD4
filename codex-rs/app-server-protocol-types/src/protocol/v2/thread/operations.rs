@@ -21,7 +21,6 @@ pub use injected_items::ThreadInjectItemsResponse;
 pub use metadata::ThreadMetadataGitInfoUpdateParams;
 pub use metadata::ThreadMetadataUpdateParams;
 pub use metadata::ThreadMetadataUpdateResponse;
-pub(crate) use injected_items::InjectedResponseItem;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

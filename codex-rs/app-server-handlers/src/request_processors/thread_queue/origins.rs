@@ -263,7 +263,7 @@ impl ThreadQueueRequestProcessor {
     /// unresolved stays manual, and a queue that stood behind a turn that did not
     /// finish is paused, as if that turn had been stopped while KD4 ran.
     pub(in crate::request_processors) fn adopt_orphans(&self, id: ThreadId, origin: QueueOrigin) {
-        if self.state_db.is_none()
+        if self.db().is_err()
             || !origin.client_name.as_deref().is_some_and(codex_app_server_protocol_types::is_desktop_client)
         {
             return;

@@ -235,9 +235,8 @@ impl Session {
 
     /// Records that a consumer asked for `RawResponseItem` events on this thread.
     ///
-    /// The flag is monotonic: once any subscriber opts in, the producer keeps emitting raw
-    /// events for the rest of the thread's life, matching the app-server's per-thread
-    /// `experimental_raw_events` contract.
+    /// The flag is monotonic: once any consumer asks, the producer keeps emitting raw
+    /// events for the rest of the thread's life. The app server never asks.
     pub(crate) fn request_raw_response_items(&self) {
         self.raw_response_items_requested
             .store(true, std::sync::atomic::Ordering::Release);

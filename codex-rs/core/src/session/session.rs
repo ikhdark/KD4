@@ -118,9 +118,8 @@ pub(crate) struct Session {
     /// Whether any attached consumer asked for `RawResponseItem` events.
     ///
     /// Raw events mirror every recorded history item, so producing them clones each tool
-    /// output and spends a bounded event-channel slot. Consumers opt in per thread and the
-    /// flag is monotonic for the thread's lifetime, matching the app-server's own
-    /// `experimental_raw_events` semantics.
+    /// output and spends a bounded event-channel slot. The offline `debug run-turn` is the
+    /// only consumer. The flag is monotonic for the thread's lifetime.
     pub(crate) raw_response_items_requested: std::sync::atomic::AtomicBool,
     /// Internal history consumers need accepted-input provenance, not every
     /// potentially large tool result. This opt-in is also lifetime-monotonic.

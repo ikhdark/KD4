@@ -270,6 +270,8 @@ pub(crate) async fn apply_bespoke_event_handling(
         EventMsg::HookCompleted(event) => {
             publish_hook_completed(event, event_turn_id, conversation_id, &outgoing).await;
         }
+        // The listener keeps raw items for its history index.
+        EventMsg::RawResponseItem(_) => {}
         EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event) => {
             if let Some(notification) =
                 command_output.push(conversation_id, event_turn_id, exec_command_output_delta_event)
