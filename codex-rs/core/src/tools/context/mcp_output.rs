@@ -1,5 +1,4 @@
 use crate::context_manager::truncate_function_output_payload;
-use crate::session::session::Session;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -22,14 +21,6 @@ use codex_tools::ToolPayload;
 use super::semantic_evidence_sampling_signal;
 use super::semantic_failure_sampling_signal;
 
-const RETENTION_NOT_REGISTERED: &str =
-    "Original MCP result retention unavailable: recovery ownership could not be registered; do not repeat an effectful call.";
-const RETENTION_UNAVAILABLE: &str =
-    "Original MCP result retention unavailable; do not repeat an effectful call merely to recover its response.";
-const RETENTION_NOT_SERIALIZED: &str =
-    "Original MCP result retention unavailable: canonical serialization failed.";
-const RECOVERY_EXCEEDS_BUDGET: &str =
-    "MCP recovery unavailable within this delivery budget; do not rerun an effectful call.";
 const IMAGE_INPUT_UNSUPPORTED: &str =
     "<image content omitted because you do not support image input>";
 
@@ -43,14 +34,12 @@ pub struct McpToolOutput {
     original_image_detail_supported: bool,
     truncation_policy: TruncationPolicy,
     projections: Arc<McpToolOutputProjections>,
-    retained_payload: Option<FunctionCallOutputPayload>,
 }
 
 #[derive(Debug, Default)]
 struct McpToolOutputProjections {
     raw_json: OnceLock<Result<JsonValue, String>>,
     provider_payload: OnceLock<FunctionCallOutputPayload>,
-    provider_reduced: OnceLock<bool>,
 }
 
 impl ToolOutput for McpToolOutput {
@@ -127,116 +116,6 @@ impl ToolOutput for McpToolOutput {
 }
 
 impl McpToolOutput {
-    /// Storage admission is independent of MCP's typed presentation exemption.
-    /// Only reduced direct results need an additional recoverable occurrence.
-    pub(crate) async fn retain_reduced_result(
-        mut self,
-        home: std::path::PathBuf,
-        thread_id: String,
-        origin: Option<(Arc<Session>, String)>,
-    ) -> Self {
-        self.provider_payload();
-        let reduced = self.projections.provider_reduced.get() == Some(&true);
-        if !reduced {
-            return self;
-        }
-        let mut payload = self.provider_payload().clone();
-        // This trace counts only the owned text cloned at this boundary; it is
-        // disabled by default and collected by the dedicated MCP workload.
-        if let (Some((_, call_id)), FunctionCallOutputBody::Text(text)) = (&origin, &payload.body) {
-            tracing::trace!(
-                target: "codex_mcp_payload_copy",
-                call_id = %call_id,
-                reduced,
-                copied_text_bytes = text.len(),
-                "MCP provider payload cloned"
-            );
-        }
-        let notice = match self
-            .raw_json_projection()
-            .ok()
-            .cloned()
-            .map(CanonicalToolResult::json)
-        {
-            Some(canonical) => {
-                let artifact =
-                    crate::tools::command_output_artifact::create_canonical_output_artifact(
-                        &home, &thread_id, &canonical,
-                    )
-                    .await;
-                match artifact.artifact_id().filter(|_| artifact.complete) {
-                    Some(id) => {
-                        let registered = if let Some((session, call_id)) = origin {
-                            session.try_register_tool_artifact_origin(
-                                id.clone(), call_id, canonical.exact_bytes, canonical.sha256.clone(),
-                            ).await.is_ok()
-                        } else { true };
-                        if registered { serde_json::json!({
-                        "completeness":"preview", "retention_status":"retained", "artifact_id":id,
-                        "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes,
-                        "recovery":crate::tools::command_output_artifact::pointer_recovery_recipe(id, "")
-                        }).to_string() } else {
-                            RETENTION_NOT_REGISTERED.into()
-                        }
-                    },
-                    None => RETENTION_UNAVAILABLE.into(),
-                }
-            }
-            None => {
-                RETENTION_NOT_SERIALIZED.into()
-            }
-        };
-        // The old provider allowance was 1.2x history's cap, so an appended
-        // receipt could itself be cut. Reserve it before reducing the body.
-        let budget = self.truncation_policy.byte_budget();
-        let notice = if notice.len() <= budget {
-            notice
-        } else {
-            RECOVERY_EXCEEDS_BUDGET
-                .to_string()
-        };
-        let notice = &notice[..notice.floor_char_boundary(budget)];
-        let notice_cost = if matches!(self.truncation_policy, TruncationPolicy::Tokens(_)) {
-            notice.len().div_ceil(4).saturating_mul(4)
-        } else {
-            notice.len()
-        };
-        let remaining = budget.saturating_sub(notice_cost.saturating_add(1));
-        payload = truncate_function_output_payload(&payload, TruncationPolicy::Bytes(remaining));
-        match &mut payload.body {
-            FunctionCallOutputBody::Text(text) => {
-                // The byte truncator adds a marker outside its source budget.
-                // Remove only that display overflow, never canonical bytes.
-                text.truncate(text.floor_char_boundary(remaining));
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(notice);
-            }
-            FunctionCallOutputBody::ContentItems(items) => {
-                let mut left = remaining;
-                for item in items.iter_mut() {
-                    if let FunctionCallOutputContentItem::InputText { text } = item {
-                        text.truncate(text.floor_char_boundary(left));
-                        let cost = if matches!(self.truncation_policy, TruncationPolicy::Tokens(_))
-                        {
-                            text.len().div_ceil(4).saturating_mul(4)
-                        } else {
-                            text.len()
-                        };
-                        left = left.saturating_sub(cost);
-                    }
-                }
-                items.retain(|item| !matches!(item, FunctionCallOutputContentItem::InputText { text } if text.is_empty()));
-                items.push(FunctionCallOutputContentItem::InputText {
-                    text: notice.to_string(),
-                });
-            }
-        }
-        self.retained_payload = Some(payload);
-        self
-    }
-
     pub(crate) fn new(
         result: CallToolResult,
         tool_input: JsonValue,
@@ -254,7 +133,6 @@ impl McpToolOutput {
             truncation_policy,
             failure: None,
             projections: Arc::new(McpToolOutputProjections::default()),
-            retained_payload: None,
         }
     }
 
@@ -275,9 +153,6 @@ impl McpToolOutput {
     }
 
     fn provider_payload(&self) -> &FunctionCallOutputPayload {
-        if let Some(payload) = &self.retained_payload {
-            return payload;
-        }
         self.projections
             .provider_payload
             .get_or_init(|| self.build_provider_payload())
@@ -285,7 +160,6 @@ impl McpToolOutput {
 
     fn build_provider_payload(&self) -> FunctionCallOutputPayload {
         let mut payload = self.result.as_function_call_output_payload();
-        let mut omitted = false;
         if let Some(items) = payload.content_items_mut() {
             // Images and opaque blocks are indivisible and are not counted by
             // the text truncator. Bound their count and encoded transport
@@ -300,7 +174,6 @@ impl McpToolOutput {
                     FunctionCallOutputContentItem::InputText { .. } => return true,
                     FunctionCallOutputContentItem::InputImage { image_url, .. } => {
                         if !self.supports_image_input {
-                            omitted = true;
                             if told_about_image_support {
                                 return false;
                             }
@@ -318,7 +191,6 @@ impl McpToolOutput {
                     }
                 };
                 if items_left == 0 || bytes > bytes_left {
-                    omitted = true;
                     return false;
                 }
                 items_left -= 1;
@@ -350,15 +222,6 @@ impl McpToolOutput {
         //
         // The text is serialized again inside the Responses payload, so allow
         // a small buffer for JSON escaping and wrapper overhead.
-        let bounded = truncate_function_output_payload(&payload, self.truncation_policy * 1.2);
-        // The provider's escaping allowance is larger than history's policy.
-        // Retention is also required in that gap, even if this first projection
-        // happened to fit. The second check sees only the already bounded body.
-        let reduced = omitted || self.result.has_omitted_binary_content()
-            || bounded != payload
-            || truncate_function_output_payload(&bounded, self.truncation_policy) != bounded;
-        let _ = self.projections.provider_reduced.set(reduced);
-        bounded
+        truncate_function_output_payload(&payload, self.truncation_policy * 1.2)
     }
-
 }

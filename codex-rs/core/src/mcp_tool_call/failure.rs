@@ -59,7 +59,6 @@ pub(super) enum McpFailurePhase {
     CatalogChangedDuringApproval,
     AuthorityChangedDuringApproval,
     RequestMetadata,
-    OutputContract,
     Transport,
     CallWithoutValidResponse,
     CallNotAdmitted,
@@ -72,7 +71,7 @@ impl McpFailurePhase {
             Self::CancelledAfterDispatchAttempt | Self::Transport | Self::CallWithoutValidResponse => {
                 McpFailureState::DispatchAttempted
             }
-            Self::OutputContract | Self::ResponseFailure => McpFailureState::ResponseReceived,
+            Self::ResponseFailure => McpFailureState::ResponseReceived,
             Self::CatalogContractChanged
             | Self::CatalogRefreshing
             | Self::CatalogRefreshFailed

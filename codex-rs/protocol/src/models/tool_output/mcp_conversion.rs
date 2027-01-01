@@ -47,11 +47,6 @@ impl CallToolResult {
         self.is_error != Some(true)
     }
 
-    /// Whether provider projection leaves original binary content in the raw result.
-    pub fn has_omitted_binary_content(&self) -> bool {
-        self.content.iter().any(|item| omitted_mcp_binary(item).is_some())
-    }
-
     pub fn as_function_call_output_payload(&self) -> FunctionCallOutputPayload {
         mcp_items_to_function_call_output_payload(
             convert_mcp_content_to_items(&self.content),
