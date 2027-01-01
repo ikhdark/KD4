@@ -17,7 +17,6 @@ use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::turn_timing::ContinuationCause;
 
-use super::generation_budget::LogicalGenerationAdmission;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
@@ -105,7 +104,6 @@ pub(super) async fn reconcile_held_delivery(
     request_hooks: &Arc<codex_hooks::Hooks>,
     generation_request: &GenerationRequestDisposition,
     allows_ordinary_final_reconciliation: impl Fn() -> bool,
-    admission: LogicalGenerationAdmission,
     ordinary_root: bool,
     gate_plan_final: bool,
     has_pending_input: bool,
@@ -114,8 +112,7 @@ pub(super) async fn reconcile_held_delivery(
     tool_result_continuation: bool,
     sampled_assistant_output: bool,
 ) -> ReconciledDelivery {
-    let unsteered_request = admission != LogicalGenerationAdmission::WorkerHandoff
-        && !has_pending_input
+    let unsteered_request = !has_pending_input
         && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
         && !server_end_turn_false
         && !turn_execution.has_running_checks();

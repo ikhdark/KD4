@@ -199,9 +199,13 @@ impl Session {
         // waiting for this coordinator. Optional post-dispatch work stays outside.
         let cleared_active_turn = self.detach_terminal_turn(finalization).await;
         let restart_allowed = cleared_active_turn
-            && finalization
+            && (finalization
                 .outcome
-                .allows_pending_input_restart(finalization.published_terminal_event.as_ref());
+                .allows_pending_input_restart(finalization.published_terminal_event.as_ref())
+                // Input that came during a compaction is not what failed.
+                || (finalization.task.kind == crate::state::TaskKind::Compact
+                    && finalization.abort_reason.is_none()
+                    && finalization.published_terminal_event.is_some()));
         let restart_requested =
             restart_for_terminal_outcome || finalization.restart_for_pending_input;
         let wake = async {

@@ -132,6 +132,9 @@ pub(super) fn retry_after_from_json_headers(
     codex_http_client::RetryAfter::from_headers_at(&headers, received_at)
 }
 
+/// How the provider words an undecodable image under its generic code.
+pub(crate) const INVALID_IMAGE_MESSAGE: &str = "The image data you provided does not represent a valid image";
+
 fn classify_provider_error_with_retry_after(
     value: &Value,
     envelope_advice: Option<codex_http_client::RetryAfter>,
@@ -177,25 +180,27 @@ fn classify_provider_error_with_retry_after(
                     delay: retry_after,
                 },
                 "invalid_request_error" if !allow_generic => return None,
+                "invalid_request_error" if message.contains(INVALID_IMAGE_MESSAGE) => ApiError::InvalidImage,
                 "invalid_request_error"
                 | "invalid_prompt"
                 | "bio_policy"
                 | "content_policy_violation"
-                | "invalid_image"
+                | "image_content_policy_violation" => ApiError::InvalidRequest {
+                    message: message.to_owned(),
+                },
+                "invalid_image"
                 | "invalid_image_format"
                 | "invalid_base64_image"
                 | "invalid_image_url"
                 | "image_too_large"
                 | "image_too_small"
                 | "image_parse_error"
-                | "image_content_policy_violation"
                 | "invalid_image_mode"
                 | "image_file_too_large"
                 | "unsupported_image_media_type"
                 | "empty_image_file"
-                | "image_file_not_found" => ApiError::InvalidRequest {
-                    message: message.to_owned(),
-                },
+                | "image_file_not_found" => ApiError::InvalidImage,
+
                 _ => return None,
             })
         })

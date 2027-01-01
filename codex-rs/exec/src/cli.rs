@@ -38,10 +38,6 @@ pub struct Cli {
     /// Path to a JSON Schema file describing the model's final response shape.
     #[arg(long = "output-schema", value_name = "FILE", global = true)]
     pub output_schema: Option<PathBuf>,
-    /// Allow an exactly empty completed final answer for this request only.
-    /// Does not waive required work or completion hooks; ignored when a schema is selected.
-    #[arg(long = "allow-no-prose", global = true, default_value_t = false)]
-    pub allow_no_prose: bool,
 
     /// Attach one literal image path per occurrence, without comma splitting.
     #[arg(long = "image-path", value_name = "FILE", num_args = 1)]

@@ -20,7 +20,6 @@ mod ordered_tool_delivery;
 mod pending_plan;
 pub(crate) mod quiet_turn;
 mod required_tool_stop;
-mod policy_audit;
 mod prepared_prompt;
 mod request_context;
 mod request_policy;
@@ -39,16 +38,13 @@ mod turn_diff;
 use completion::completion_stop_hook_event;
 use continuation::ordinary_continuation_cause;
 use continuation::record_convergence_decision;
-use input::RecordedInputOutcome;
 use input::drain_and_record_pending_inputs;
 use input::record_inspected_inputs;
 use crate::session::turn::resolved_config_analytics::track_turn_resolved_config_analytics;
 use request_context::record_developer_steering;
 pub(crate) use crate::session::turn::request_policy::policy_base_instructions;
 
-pub(super) use answer_delivery::NoProseAuthorization;
 pub(crate) use generation_budget::LogicalGenerationBudget;
-use generation_budget::report_logical_generation_budget_exhausted;
 pub(crate) use sampling_retry::StreamInterruptionRecovery;
 
 pub(super) use request_scaffold::RequestScaffoldCache;
@@ -73,6 +69,8 @@ use std::sync::Arc;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -94,6 +92,9 @@ pub(crate) use sampling_request::prepare_sampling_prompt_for_client;
 pub(super) use opened_project::OpenedRemoteProject;
 use pending_plan::planning_failure_with_timing;
 use prepared_prompt::AdmissionRefusedProjection;
+pub(crate) use prepared_prompt::ImageUse;
+pub(crate) use prepared_prompt::leave_out_images;
+use prepared_prompt::refuse_images;
 use sampling_attempt::SamplingRequestResult;
 use answer_delivery::CompletionAcceptance;
 use answer_delivery::accept_completion;
@@ -139,6 +140,8 @@ use request_settlement::SampledOutput;
 use request_settlement::observe_sampled_output;
 use request_settlement::settle_request_evidence;
 use sampling_request::dispatch_logical_request;
+
+const IMAGES_LEFT_OUT: &str = "The provider rejected an image as invalid but did not say which one. KD4 asks again without these images, which stay in the conversation:";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -298,7 +301,6 @@ pub(crate) fn run_turn<'a>(
             first_step_context,
             first_router,
             pending_soft_limit_waiver,
-            /*subagent_context_budget_reached*/ !logical_generation_budget.has_regular_generation_capacity(),
         );
         let compaction = turn_context.extension_data
             .get::<crate::compact::inline::InlineCompaction>();
@@ -314,16 +316,6 @@ pub(crate) fn run_turn<'a>(
             // Note that pending_input would be something like a message the user
             // submitted through the UI while the model was running. Though the UI
             // may support this, the model might not.
-            if logical_generation_budget.is_exhausted() {
-                state.defer_pending_input = true;
-                report_logical_generation_budget_exhausted(
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    &mut state.generation_budget_error_reported,
-                )
-                .await;
-                break 'sampling_loop;
-            }
             // Dispatch explicit maintenance before draining steering or preparing
             // another request. The prior response and all its tool outputs have
             // settled; no generation, new user input or turn restart is required.
@@ -346,11 +338,9 @@ pub(crate) fn run_turn<'a>(
             }
             // A final-looking item is not terminal authority. Every admitted
             // regular continuation (including provider-false and Stop repairs)
-            // reopens delivery before the input snapshot. Exhausted/forced-final
-            // turns leave next-turn mail alone and manufacture no drain request.
+            // reopens delivery before the input snapshot.
             let has_started_generation = logical_generation_budget.has_started_generation();
-            if has_started_generation && logical_generation_budget.has_regular_generation_capacity()
-            {
+            if has_started_generation {
                 sess.input_queue
                     .accept_mailbox_delivery_for_current_turn(
                         &sess.active_turn,
@@ -363,15 +353,12 @@ pub(crate) fn run_turn<'a>(
             // sampling attempt just to have the steering fence discard it.
             // Every retry after pressure relief is also a safe point, even
             // when the very first projection was refused before dispatch.
-            let recorded_input = if logical_generation_budget.has_regular_generation_capacity() {
-                let initial_mailbox_only = !has_started_generation
-                    && !input.is_empty()
-                    && !sess.input_queue.has_pending_user_intent();
+            let initial_mailbox_only = !has_started_generation
+                && !input.is_empty()
+                && !sess.input_queue.has_pending_user_intent();
+            let recorded_input =
                 drain_and_record_pending_inputs(&sess, &turn_context, initial_mailbox_only, &input)
-                    .await?
-            } else {
-                RecordedInputOutcome::default()
-            };
+                    .await?;
 
             apply_accepted_input(
                 &mut state,
@@ -434,7 +421,6 @@ pub(crate) fn run_turn<'a>(
             let (
                 generation_request,
                 generation_budget_admission,
-                request_before_forced_terminal,
             ) = match admit_generation(
                 &mut state,
                 &sess,
@@ -447,11 +433,9 @@ pub(crate) fn run_turn<'a>(
                 GenerationAdmission::Admitted {
                     generation_request,
                     generation_budget_admission,
-                    request_before_forced_terminal,
                 } => (
                     generation_request,
                     generation_budget_admission,
-                    request_before_forced_terminal,
                 ),
                 GenerationAdmission::Exhausted => break 'sampling_loop,
             };
@@ -495,8 +479,6 @@ pub(crate) fn run_turn<'a>(
                 &recorded_input,
                 generation_id,
                 &generation_request,
-                generation_budget_admission,
-                logical_generation_budget,
                 window_id,
                 &mut turn_execution,
                 &turn_diff_tracker,
@@ -559,7 +541,6 @@ pub(crate) fn run_turn<'a>(
                         allows_ordinary_final_reconciliation,
                         gate_plan_final,
                         &turn_execution,
-                        logical_generation_budget,
                         &settled_state,
                         &cancellation_token,
                     ))
@@ -628,7 +609,6 @@ pub(crate) fn run_turn<'a>(
                         &request_hooks,
                         &generation_request,
                         allows_ordinary_final_reconciliation,
-                        generation_budget_admission,
                         ordinary_root,
                         gate_plan_final,
                         has_pending_input,
@@ -669,7 +649,6 @@ pub(crate) fn run_turn<'a>(
                         &mut client_session,
                         &mut turn_execution,
                         &turn_diff_tracker,
-                        logical_generation_budget,
                         &provider_read_offers,
                         &request_signals,
                         authored_receipt_sealed,
@@ -702,12 +681,11 @@ pub(crate) fn run_turn<'a>(
                             &mut state,
                             &sess,
                             &turn_context,
-                            ordinary_root,
                             allows_ordinary_final_reconciliation,
                             &mut turn_execution,
                             &turn_diff_tracker,
-                            logical_generation_budget,
                             &settled_state,
+                            &cancellation_token,
                         ))
                         .await?
                         {
@@ -791,7 +769,6 @@ pub(crate) fn run_turn<'a>(
                             gate_plan_final,
                             hold_final_at_dispatch,
                             &turn_execution,
-                            logical_generation_budget,
                             &cancellation_token,
                         ))
                         .await?
@@ -838,7 +815,6 @@ pub(crate) fn run_turn<'a>(
                         &turn_context,
                         &admission_refusal,
                         &generation_request,
-                        logical_generation_budget,
                     ) =>
                 {
                     match Box::pin(relieve_refused_request(
@@ -853,7 +829,6 @@ pub(crate) fn run_turn<'a>(
                         &mut ahead,
                         &admission_refusal,
                         generation_budget_admission,
-                        request_before_forced_terminal,
                         generation_request,
                         repair_revision,
                         prior_delivery,
@@ -890,9 +865,20 @@ pub(crate) fn run_turn<'a>(
                     }
                 }
                 Err(codex_error @ CodexErr::InvalidImageRequest()) => {
-                    // This provider error has no item/index attribution. Do not
-                    // destroy valid siblings or make a retry/resume see different
-                    // canonical evidence by guessing which image was rejected.
+                    // This provider error has no item/index attribution. Ask again without
+                    // the images that it can mean, and never for the same ones twice.
+                    // History keeps them all. The refused request did no work.
+                    let left_out = refuse_images(&sess).await;
+                    if !left_out.is_empty() {
+                        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                            message: format!("{IMAGES_LEFT_OUT} {}", left_out.join(", ")),
+                        })).await;
+                        logical_generation_budget.release_undispatched(generation_budget_admission);
+                        state.pending_generation_request = Some(generation_request);
+                        state.missing_answer_terminal_repair_revision = repair_revision;
+                        state.blocked_delivery = prior_delivery;
+                        continue 'sampling_loop;
+                    }
                     sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
                     sess.publish_turn_error(
                         &turn_context,
@@ -914,16 +900,13 @@ pub(crate) fn run_turn<'a>(
             }
         }
 
-        if (state.accepted_final_message.is_some() || state.surfaced_result.is_some() || state.accepted_no_prose)
-            && !state.subagent_context_budget_reached
+        if (state.accepted_final_message.is_some() || state.surfaced_result.is_some())
             && !state.defer_pending_input
             && turn_context.post_tool_stop_reason.get().is_none()
         {
             *final_response_client_session = Some(client_session);
         }
         Ok(TurnTaskResult {
-            stop_cause: state.subagent_context_budget_reached
-                .then_some(codex_protocol::protocol::TurnExecutionStopCause::SubagentContextBudget),
             last_agent_message: state.last_agent_message,
             accepted_final_message: state.accepted_final_message,
             surfaced_result: state.surfaced_result,

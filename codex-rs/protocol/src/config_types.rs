@@ -41,21 +41,6 @@ pub struct OtelTlsConfig {
     pub client_private_key: Option<AbsolutePathBuf>,
 }
 
-/// Selects which part of the active context is charged against the model's
-/// auto-compaction limit.
-#[derive(
-    Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum AutoCompactTokenLimitScope {
-    /// Count the full active context against the limit.
-    #[default]
-    Total,
-    /// Count sampled output and later growth after the carried window prefix.
-    BodyAfterPrefix,
-}
-
 /// A summary of the reasoning performed by the model. This can be useful for
 /// debugging and understanding the model's reasoning process.
 /// See https://platform.openai.com/docs/guides/reasoning?api-mode=responses#reasoning-summaries

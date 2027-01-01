@@ -4,6 +4,42 @@ use crate::session::tool_artifacts::ExactSourceError;
 use codex_protocol::models::LOCAL_PATH_CONTEXT_EXCEEDED;
 use codex_protocol::user_input::{MAX_USER_ATTACHMENT_BYTES, MAX_USER_INPUT_TEXT_CHARS};
 
+/// Kept at each end of a text that does not fit, where a paste says what it is about.
+const TEXT_EDGE_BYTES: usize = 8_000;
+const TEXT_PAGE_BYTES: usize = 32_000;
+const TEXT_LEFT_OUT: &str = "of the user's message are left out here, because it is too long for the context window. They belong to the message. This call reads them, in parts:";
+
+/// Indexes of the longest texts, until the others leave room for the rest of the prompt.
+fn texts_that_do_not_fit(turn: &TurnContext, input: &[UserInput]) -> Vec<usize> {
+    let limits = [turn.model_info.auto_compact_token_limit(), turn.model_context_window()];
+    let Some(tokens) = limits.into_iter().flatten().min() else {
+        return Vec::new();
+    };
+    let limit = codex_utils_string::approx_bytes_for_tokens(usize::try_from(tokens / 4 * 3).unwrap_or(0));
+    let mut texts = input.iter().enumerate().filter_map(|(index, item)| match item {
+        UserInput::Text { text, .. } => Some((text.len(), index)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    texts.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    let mut total = texts.iter().map(|(bytes, _)| bytes).sum::<usize>();
+    texts.into_iter().take_while(|(bytes, _)| {
+        let too_long = total > limit && *bytes > 2 * TEXT_EDGE_BYTES;
+        total -= bytes;
+        too_long
+    }).map(|(_, index)| index).collect()
+}
+
+/// The ends of `text` around the call that reads the rest from `artifact_id`.
+fn shortened_text(text: &str, artifact_id: &str) -> String {
+    let start = text.floor_char_boundary(TEXT_EDGE_BYTES);
+    let end = text.ceil_char_boundary(text.len() - TEXT_EDGE_BYTES);
+    let mut recipe = codex_tool_artifacts::recovery_recipe(
+        artifact_id, [serde_json::json!({"kind": "bytes", "start": start, "end": end})],
+    );
+    recipe["arguments"]["max_bytes"] = serde_json::json!(TEXT_PAGE_BYTES);
+    format!("{}\n[{} bytes {TEXT_LEFT_OUT} {recipe}]\n{}", &text[..start], end - start, &text[end..])
+}
+
 impl Session {
     pub(super) fn validate_attachments(input: &[UserInput]) -> CodexResult<bool> {
         let bytes = input.iter().fold(0usize, |n, item| match item {
@@ -84,6 +120,44 @@ impl Session {
         Self::add_attachment_previews(&mut input, previews);
         self.flush_tool_history_persistence().await?;
         Ok(input)
+    }
+
+    /// What the model gets for input with a text that cannot fit its window. `None` leaves the
+    /// input as it is. The transcript of the client always keeps the whole text.
+    pub(super) async fn shorten_oversized_text(
+        &self,
+        turn: &TurnContext,
+        input: &[UserInput],
+    ) -> CodexResult<Option<Vec<UserInput>>> {
+        let oversized = texts_that_do_not_fit(turn, input);
+        if oversized.is_empty() {
+            return Ok(None);
+        }
+        let mut input = input.to_vec();
+        for index in oversized {
+            let UserInput::Text { text, text_elements } = &mut input[index] else { unreachable!() };
+            let original = text.clone();
+            let canonical = tokio::task::spawn_blocking(move || codex_tools::CanonicalToolResult::text(original))
+                .await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
+            match self.retain_exact_source("context:user_input", &canonical).await {
+                Ok(id) => {
+                    *text = shortened_text(text, &id);
+                    text_elements.clear();
+                }
+                // The whole text stays, and the size check of the turn decides.
+                Err(_) => return Ok(None),
+            }
+        }
+        self.flush_tool_history_persistence().await?;
+        Ok(Some(input))
+    }
+
+    pub(super) fn estimate_shortened_text(turn: &TurnContext, input: &mut [UserInput]) {
+        for index in texts_that_do_not_fit(turn, input) {
+            if let UserInput::Text { text, .. } = &mut input[index] {
+                *text = shortened_text(text, &uuid::Uuid::nil().to_string());
+            }
+        }
     }
 
     pub(super) fn estimate_attachment_projection(input: &mut [UserInput]) {

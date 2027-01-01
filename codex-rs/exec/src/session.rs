@@ -170,7 +170,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
     let InitialOperation {
         items,
         mut output_schema,
-        allow_no_prose,
     } = initial_operation;
     if let Some(schema) = &mut output_schema {
         strict_output_schema::lower_disjoint_output_records(schema);
@@ -215,7 +214,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
                                 summary: None,
                                 personality: None,
                                 output_schema,
-                                allow_no_prose: allow_no_prose.then_some(true),
                             },
                         },
                     ),

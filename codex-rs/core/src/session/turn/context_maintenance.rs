@@ -1,4 +1,4 @@
-//! run_auto_compact with its relief types: retire if that is worth it, else hand back, else compact.
+//! run_auto_compact with its relief types: retire if that is worth it, else compact.
 
 use std::sync::Arc;
 
@@ -118,16 +118,14 @@ pub(super) enum ContextPressureRelief {
     NotNeeded,
     /// Retired consumed results to exact recovery pins at the usual kept
     /// generations: the operation proactive retirement performs before the
-    /// limit, which a spawned agent's compaction budget does not count.
+    /// limit.
     RoutineRetirement,
-    /// The worker must hand back without opening a further context window.
-    BudgetExhausted,
     /// Summarized or replaced history.
     Compaction,
 }
 
 impl ContextPressureRelief {
-    pub(super) fn counts_as_context_pressure_event(self) -> bool {
+    pub(super) fn is_summary(self) -> bool {
         self == Self::Compaction
     }
 }
@@ -145,7 +143,6 @@ pub(super) fn run_auto_compact<'a>(
     prefetched_world_state: Option<Arc<WorldState>>,
     reason: CompactionReason,
     phase: CompactionPhase,
-    allow_remote: bool,
     retire_consumed_outputs: ConsumedOutputRetirement,
     early: EarlyCheckpoint<'a>,
     cancellation_token: &'a CancellationToken,
@@ -172,7 +169,6 @@ pub(super) fn run_auto_compact<'a>(
                 "turn_id": turn_context.sub_id,
                 "relief": relief,
                 "branch": branch,
-                "soft_basis": turn_context.config.model_auto_compact_token_limit_scope,
                 "reason": reason,
                 "phase": phase,
                 "elapsed_ms": u64::try_from(relief_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -213,12 +209,8 @@ pub(super) fn run_auto_compact<'a>(
         // under its limit or would cost more in the requests that follow.
         let mut fallback_trim = None;
         if let ConsumedOutputRetirement::Eligible { projected_pressure } = retire_consumed_outputs {
-            let prospect = if allow_remote {
-                SummaryProspect::Possible {
-                    started: matches!(&source, CheckpointSource::Ahead(ahead) if ahead.is_running()),
-                }
-            } else {
-                SummaryProspect::Impossible
+            let prospect = SummaryProspect::Possible {
+                started: matches!(&source, CheckpointSource::Ahead(ahead) if ahead.is_running()),
             };
             match retire_consumed_tool_outputs_for_context_pressure(
                 sess,
@@ -248,9 +240,6 @@ pub(super) fn run_auto_compact<'a>(
         }
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
-        }
-        if !allow_remote {
-            return Ok(ContextPressureRelief::BudgetExhausted);
         }
         tracing::debug!(
             target: "codex_core::session::turn",
@@ -356,7 +345,6 @@ async fn compact_window(
             branch = installed.branch(),
             fit_after_save = !token_status.token_limit_reached,
             physical_limit_reached = token_status.full_context_window_limit_reached,
-            soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
             "checked context fit after checkpoint"
         );
         if token_status.token_limit_reached {

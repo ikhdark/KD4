@@ -45,7 +45,6 @@ pub(in crate::session) async fn user_input_or_turn_inner(
     let Op::UserInput {
         items,
         final_output_json_schema,
-        allow_no_prose,
         responsesapi_client_metadata,
         additional_context,
         thread_settings,
@@ -251,11 +250,6 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         .await;
     if open_project {
         current_context.extension_data.insert(crate::session::turn::OpenedRemoteProject);
-    }
-    if allow_no_prose && current_context.final_output_json_schema.is_none() {
-        current_context
-            .extension_data
-            .insert(crate::session::turn::NoProseAuthorization);
     }
     if let Some(responsesapi_client_metadata) = responsesapi_client_metadata {
         current_context

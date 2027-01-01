@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use std::path::PathBuf;
 
 use codex_analytics::TrackEventsContext;
@@ -211,6 +212,7 @@ async fn build_pure_pending_turn_plan(
     let warnings = first_router.planning_warnings().to_vec();
     let initial_context = !history.has_reference_context_item();
     let mut pending_token_estimate = estimate_pending_tokens(
+        turn_context,
         input,
         &injection_items,
         prepared_context_update.context_items(),
@@ -274,6 +276,9 @@ fn stabilize_pending_turn_plan<'a>(
             // retries caused by compaction and stale generations.
             advance_pending_turn_plan_iteration(planning_iterations, last_retry_reason)
                 .map_err(|message| planning_failure_with_timing(turn_context, message))?;
+            if *planning_iterations > MAX_PENDING_TURN_PLAN_ITERATIONS {
+                wait_for_quiet_planning(sess, cancellation_token).await?;
+            }
 
             // Model-transition compaction is independent of pending input. Context-pressure
             // compaction waits for the absolute next-prompt projection built below.
@@ -404,15 +409,32 @@ fn stabilize_pending_turn_plan<'a>(
 }
 
 const MAX_PENDING_TURN_PLAN_ITERATIONS: usize = 8;
+/// A slow series of tool servers can use the iterations up. These further ones start
+/// only when nothing has changed for a moment.
+const MAX_QUIET_PLAN_ITERATIONS: usize = 4;
+const PLANNING_QUIET: Duration = Duration::from_secs(2);
+const PLANNING_QUIET_LIMIT: Duration = Duration::from_secs(60);
+
+async fn wait_for_quiet_planning(sess: &Session, cancellation_token: &CancellationToken) -> CodexResult<()> {
+    let deadline = tokio::time::Instant::now() + PLANNING_QUIET_LIMIT;
+    loop {
+        let generation = sess.services.planning_generation();
+        tokio::time::sleep(PLANNING_QUIET).or_cancel(cancellation_token).await?;
+        if sess.services.planning_generation() == generation || tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+    }
+}
 
 fn advance_pending_turn_plan_iteration(
     iterations: &mut usize,
     last_retry_reason: &str,
 ) -> Result<(), String> {
     *iterations = iterations.saturating_add(1);
-    if *iterations > MAX_PENDING_TURN_PLAN_ITERATIONS {
+    if *iterations > MAX_PENDING_TURN_PLAN_ITERATIONS + MAX_QUIET_PLAN_ITERATIONS {
         return Err(format!(
-            "pending-turn planning did not stabilize after {MAX_PENDING_TURN_PLAN_ITERATIONS} iterations; last retry: {last_retry_reason}"
+            "pending-turn planning did not stabilize after {} iterations; last retry: {last_retry_reason}",
+            MAX_PENDING_TURN_PLAN_ITERATIONS + MAX_QUIET_PLAN_ITERATIONS,
         ));
     }
     Ok(())

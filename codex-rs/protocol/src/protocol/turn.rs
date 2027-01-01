@@ -23,6 +23,7 @@ pub use final_answer::TurnFinalTail;
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
+/// Only in records of older builds: no turn is stopped for this any more.
 pub enum TurnExecutionStopCause {
     SubagentContextBudget,
 }

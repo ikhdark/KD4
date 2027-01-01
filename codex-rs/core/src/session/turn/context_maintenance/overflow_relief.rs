@@ -16,11 +16,9 @@ use crate::context::world_state::WorldState;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::LOG_TARGET;
-use crate::session::turn::generation_budget;
 use crate::session::turn::generation_budget::LogicalGenerationAdmission;
 use crate::session::turn::generation_budget::LogicalGenerationBudget;
 use crate::session::turn::generation_budget::admit_follow_up;
-use crate::session::turn::generation_budget::observe_context_pressure_event;
 use crate::session::turn::held_delivery::BlockedNativeDelivery;
 use crate::session::turn::loop_state::TurnLoopState;
 use crate::session::turn::prepared_prompt::AdmissionRefusedProjection;
@@ -38,19 +36,16 @@ pub(in crate::session::turn) fn refused_request_can_be_relieved(
     turn_context: &Arc<TurnContext>,
     admission_refusal: &Option<Arc<AdmissionRefusedProjection>>,
     generation_request: &GenerationRequestDisposition,
-    logical_generation_budget: &LogicalGenerationBudget,
 ) -> bool {
     turn_context.post_tool_stop_reason.get().is_none()
         && !state.unsampled_overflow_relief
-            .is_some_and(ContextPressureRelief::counts_as_context_pressure_event)
+            .is_some_and(ContextPressureRelief::is_summary)
         // A dispatched terminal request has spent its one
         // allowance. Recovery must not turn a schema or answer
-        // repair into a fresh tool-capable generation. Exhausted
-        // turns still report their budget boundary below.
+        // repair into a fresh tool-capable generation.
         && (admission_refusal.is_some()
             || (!state.provider_overflow_recovery_attempted
-                && (!generation_request.terminal_completion_only
-                    || logical_generation_budget.is_exhausted())))
+                && !generation_request.terminal_completion_only))
 }
 
 pub(in crate::session::turn) enum RefusedRequestRelief {
@@ -71,7 +66,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     ahead: &mut AheadCompaction,
     admission_refusal: &Option<Arc<AdmissionRefusedProjection>>,
     generation_budget_admission: LogicalGenerationAdmission,
-    request_before_forced_terminal: Option<GenerationRequestDisposition>,
     generation_request: GenerationRequestDisposition,
     repair_revision: Option<String>,
     prior_delivery: Option<BlockedNativeDelivery>,
@@ -133,20 +127,12 @@ pub(in crate::session::turn) async fn relieve_refused_request(
         Some(Arc::clone(world_state)),
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
-        !state.subagent_context_budget_reached,
         retire_consumed_outputs,
         early,
         cancellation_token,
     )
     .await
     {
-        Ok(ContextPressureRelief::BudgetExhausted) => {
-            state.defer_pending_input = true;
-            state.last_agent_message = Some(
-                generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
-            );
-            return Ok(RefusedRequestRelief::EndTurn);
-        }
         Ok(relief) => relief,
         Err(err) => {
             if matches!(err, CodexErr::TurnAborted) {
@@ -160,10 +146,8 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     state.unsampled_overflow_relief = Some(relief);
     if admission_refusal.is_some() {
         // No request reached the provider. Preserve the intended
-        // purpose and tool fence; let admission reapply any forced
-        // terminal boundary whose allowance we just refunded.
-        state.pending_generation_request =
-            Some(request_before_forced_terminal.unwrap_or(generation_request));
+        // purpose and tool fence.
+        state.pending_generation_request = Some(generation_request);
         state.missing_answer_terminal_repair_revision = repair_revision;
         if relief == ContextPressureRelief::RoutineRetirement {
             // The refused projection did not use the proof's
@@ -177,12 +161,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     // Only an applied summary creates a compaction continuation.
     if relief == ContextPressureRelief::Compaction {
         state.pending_continuation_cause = Some(ContinuationCause::Compaction);
-    }
-    if relief.counts_as_context_pressure_event() {
-        state.subagent_context_budget_reached |= observe_context_pressure_event(
-            turn_context,
-            logical_generation_budget,
-        );
     }
     Ok(RefusedRequestRelief::Retry)
 }
@@ -219,7 +197,6 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
         Some(Arc::clone(world_state)),
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
-        /*allow_remote*/ true,
         ConsumedOutputRetirement::Unavailable,
         EarlyCheckpoint::None,
         cancellation_token,

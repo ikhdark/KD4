@@ -9,8 +9,6 @@ use ts_rs::TS;
 mod embedded_policy;
 
 pub const BASE_INSTRUCTIONS_DEFAULT: &str = crate::compiled_base_policy!();
-/// The compiled policy with the checkpoint reference of each part.
-pub const BASE_POLICY_REFERENCES: &str = crate::compiled_base_policy!(@render references);
 
 /// The compiled default instructions, one allocation for the whole process.
 pub fn default_base_instructions_shared() -> Arc<str> {

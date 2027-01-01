@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
@@ -75,28 +74,24 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
             thread_id = %sess.thread_id,
             maintenance_event = "pending_low_yield_compaction_deferred",
             branch = "deferred",
-            soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
             projected_tokens = projected_prompt_pressure.total_tokens,
             tail_tokens,
             "{MAINTENANCE_OBSERVATION}"
         );
         return Ok(PendingInputMaintenance::DeferSoftLimit);
     }
-    // This total floor contains only incoming items. For BodyAfterPrefix,
-    // retirement may reduce active history below the existing prefill baseline
+    // This total floor contains only incoming items. Only growth after the window's
+    // prefix counts against the limit: retirement may reduce active history below the existing prefill baseline
     // without resetting that baseline. Preserve that possible credit rather
     // than claiming the raw input is an unconditional scoped floor.
-    let pending_scope_floor_tokens = match turn_context.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => pending_body_floor_tokens,
-        AutoCompactTokenLimitScope::BodyAfterPrefix => pending_body_floor_tokens
-            .saturating_sub(
-                token_status
-                    .auto_compact_window_prefill_tokens
-                    .unwrap_or(token_status.active_context_tokens)
-                    .max(0),
-            )
-            .max(0),
-    };
+    let pending_scope_floor_tokens = pending_body_floor_tokens
+        .saturating_sub(
+            token_status
+                .auto_compact_window_prefill_tokens
+                .unwrap_or(token_status.active_context_tokens)
+                .max(0),
+        )
+        .max(0);
     // The reduced budget belongs to the old prefix. A fresh checkpoint
     // may free that space; only the unadjusted limit proves input alone fails.
     let input_limit = turn_context.model_info.auto_compact_token_limit();
@@ -112,7 +107,6 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
             maintenance_event = "incoming_floor_refused",
             incoming_tokens = pending_body_floor_tokens,
             scoped_floor_tokens = pending_scope_floor_tokens,
-            scope = ?turn_context.config.model_auto_compact_token_limit_scope,
             soft_limit = ?input_limit,
             full_limit = ?token_status.full_context_window_limit,
             "{MAINTENANCE_OBSERVATION}"
@@ -160,7 +154,6 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
         /*prefetched_world_state*/ None,
         CompactionReason::ContextLimit,
         CompactionPhase::PreTurn,
-        /*allow_remote*/ true,
         // This trigger is the local projection of the next prompt, not a
         // provider rejection, so free retirement of consumed results is tried
         // first against that same projection.

@@ -55,6 +55,9 @@ pub enum ApiError {
     RateLimit(String),
     #[error("invalid request: {message}")]
     InvalidRequest { message: String },
+    /// One of the images of the request cannot be used. The provider does not say which.
+    #[error("invalid image")]
+    InvalidImage,
     #[error("cyber policy: {message}")]
     CyberPolicy { message: String },
     #[error("server overloaded")]

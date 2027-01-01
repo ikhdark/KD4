@@ -8,7 +8,6 @@ use super::input::map_additional_context;
 use super::input::validate_user_input_image_urls;
 use super::super::AnalyticsJsonRpcError;
 use super::super::ClientResponsePayload;
-use super::super::CodexErrorInfo;
 use super::super::CodexThread;
 use super::super::ConnectionRequestId;
 use super::super::CoreInputItem;
@@ -16,7 +15,6 @@ use super::super::InputError;
 use super::super::JSONRPCErrorError;
 use super::super::Result;
 use super::super::SteerInputError;
-use super::super::TurnError;
 use super::super::TurnSteerParams;
 use super::super::TurnSteerRequestError;
 use super::super::TurnSteerResponse;
@@ -48,35 +46,6 @@ pub(super) fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Opt
                 TurnSteerRequestError::ExpectedTurnMismatch,
             )),
         ),
-        SteerInputError::ActiveTurnNotSteerable { turn_kind } => {
-            let turn_steer_error = match turn_kind {
-                codex_protocol::protocol::NonSteerableTurnKind::Compact => {
-                    TurnSteerRequestError::NonSteerableCompact
-                }
-            };
-            let error = TurnError {
-                message: message.clone(),
-                replay_disposition: None,
-                codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
-                    turn_kind: turn_kind.into(),
-                }),
-                additional_details: None,
-            };
-            let data = match serde_json::to_value(error) {
-                Ok(data) => Some(data),
-                Err(error) => {
-                    tracing::error!(
-                        target: super::LOG_TARGET, ?error,
-                        "failed to serialize active-turn-not-steerable turn error"
-                    );
-                    None
-                }
-            };
-            (
-                data,
-                Some(AnalyticsJsonRpcError::TurnSteer(turn_steer_error)),
-            )
-        }
         SteerInputError::EmptyInput => (
             Some(serde_json::json!({"reason": "emptyInput"})),
             Some(AnalyticsJsonRpcError::Input(InputError::Empty)),

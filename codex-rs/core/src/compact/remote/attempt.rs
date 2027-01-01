@@ -19,8 +19,10 @@ use crate::responses_retry::ResponsesRecoveryWait;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::CONTEXT_PRESSURE_KEPT_GENERATIONS;
+use crate::session::turn::ImageUse;
 use crate::session::turn::build_projected_prompt;
 use crate::session::turn::built_tools;
+use crate::session::turn::leave_out_images;
 use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::policy_base_instructions;
 use crate::tools::ToolRouter;
@@ -108,7 +110,10 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
             request_effort.as_ref(),
         );
         append_compaction_trigger(&mut prompt, effort_update);
-        prompt
+        match leave_out_images(sess, turn_context, &prompt, ImageUse::Summary) {
+            Some(usable) => usable.prompt,
+            None => prompt,
+        }
     };
     let (mut prompt, estimated_deleted_tokens) = {
         // A private compaction attempt, including a refusal or cancellation,

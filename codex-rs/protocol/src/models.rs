@@ -389,7 +389,6 @@ impl ResponseItem {
 
 pub use crate::default_instructions::BASE_INSTRUCTIONS_DEFAULT;
 pub use crate::default_instructions::default_base_instructions_shared;
-pub use crate::default_instructions::BASE_POLICY_REFERENCES;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]

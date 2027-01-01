@@ -376,6 +376,11 @@ pub(super) fn run_sampling_request<'a>(
                         None
                     }
                 }
+                // After acceptance the work can be billed, so the turn must not take this
+                // for a refusal and ask again without the image.
+                Err(error @ CodexErr::InvalidImageRequest()) if attempt_progress.response_started => {
+                    return Err(CodexErr::InvalidRequest(error.to_string()));
+                }
                 Err(err) => Some(err),
             };
 

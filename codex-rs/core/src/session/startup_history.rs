@@ -461,17 +461,14 @@ impl Session {
         ReliefLedger::of(self).history_replaced();
         // Price the installed sampling view, including restored retirement pins
         // and reasoning boundaries, just like subsequent local usage updates.
-        if window_first_input.is_none() && matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
-            AutoCompactTokenLimitScope::BodyAfterPrefix
-        ) && let Some(prefix_tokens) = self.clone_history().await
+        if window_first_input.is_none() && let Some(prefix_tokens) = self.clone_history().await
             .estimate_prepared_token_count_with_base_instructions(
                 &turn_context.model_info.input_modalities,
                 &turn_context.base_instructions,
             )
         {
-            self.set_auto_compact_window_estimated_prefill_for_scope(turn_context, prefix_tokens)
-                .await;
+            self.set_auto_compact_window_estimated_prefill(prefix_tokens).await;
+
         }
         (
             previous_turn_settings,

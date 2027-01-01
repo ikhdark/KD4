@@ -19,7 +19,6 @@ use crate::turn_timing::ContinuationCause;
 
 use super::super::Session;
 use super::super::turn_context::TurnContext;
-use super::generation_budget::LogicalGenerationBudget;
 use super::loop_state::TurnLoopState;
 
 const OBLIGATIONS_STAY_OPEN: &str = "The plan's open obligations stay open.";
@@ -41,7 +40,6 @@ pub(super) async fn stop_on_required_tool(
     allows_ordinary_final_reconciliation: impl Fn() -> bool,
     gate_plan_final: bool,
     turn_execution: &TurnExecutionControl,
-    logical_generation_budget: &LogicalGenerationBudget,
     settled_state: &SamplingRequestSettledState,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RequiredToolStop> {
@@ -56,7 +54,6 @@ pub(super) async fn stop_on_required_tool(
         && allows_ordinary_final_reconciliation()
         && turn_context.post_tool_stop_reason.get().is_none()
         && turn_execution.unresolved_plan().is_some()
-        && logical_generation_budget.has_regular_generation_capacity()
     {
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
@@ -87,7 +84,6 @@ pub(super) async fn stop_on_required_tool(
         ).await;
     }
     Ok(RequiredToolStop::Finish(TurnTaskResult {
-        stop_cause: None,
         last_agent_message: if obligation_assessment.is_some() { None } else { state.last_agent_message.take() },
         accepted_final_message: None,
         surfaced_result: if obligation_assessment.is_some() { None } else { state.surfaced_result.take() },

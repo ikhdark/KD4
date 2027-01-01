@@ -126,12 +126,6 @@ pub struct TurnStartParams {
     #[schemars(with = "Option<HashMap<String, JsonValue>>")]
     #[ts(as = "Option<HashMap<String, JsonValue>>", optional = nullable)]
     pub output_schema: Option<JsonValue>,
-    /// Allow an exactly empty completed final answer for this request only.
-    /// Defaults to false. Does not waive required work or completion hooks,
-    /// and is ignored when an output schema applies. Later accepted input revokes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub allow_no_prose: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

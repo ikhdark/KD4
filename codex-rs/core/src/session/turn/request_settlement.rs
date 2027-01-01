@@ -25,7 +25,6 @@ use crate::tools::context::SharedTurnDiffTracker;
 use super::LOG_TARGET;
 use super::background_completions::BackgroundCommandCompletion;
 use super::loop_state::TurnLoopState;
-use super::request_policy::no_prose_authorized;
 
 async fn collect_post_sampling_state<A, B>(
     pending_input: impl Future<Output = A> + Send,
@@ -106,7 +105,6 @@ pub(super) async fn observe_sampled_output(
         final_message_candidate,
         output_revision,
         !tool_result_continuation,
-        no_prose_authorized(turn_context),
     );
     if let Some(evidence) = request_signals.completion_evidence_key() {
         state.completion_evidence = Some(evidence);

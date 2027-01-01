@@ -57,7 +57,6 @@ const LOG_TARGET: &str = module_path!();
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TurnTaskResult {
-    pub(crate) stop_cause: Option<codex_protocol::protocol::TurnExecutionStopCause>,
     pub(crate) last_agent_message: Option<String>,
     pub(crate) accepted_final_message: Option<codex_protocol::protocol::AcceptedFinalMessage>,
     pub(crate) surfaced_result: Option<codex_protocol::protocol::SurfacedToolResult>,

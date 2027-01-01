@@ -38,6 +38,19 @@ pub(crate) fn turn_boundary_history_marker(developer_guidance: &str) -> Response
 }
 
 impl Session {
+    /// What was open when the provider's reply was lost, and which request that was.
+    pub(crate) async fn lost_reply_guidance(&self, turn: &TurnContext, goes_on: bool, request: &str) -> String {
+        let history = self.clone_history().await;
+        let plan = self.services.plan_store.snapshot().await;
+        let mut pending = history.tool_history_state_ref().pending_operation_calls();
+        pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
+        let running = self.services.unified_exec_manager.running_handles().await;
+        let guidance = crate::context::TurnAborted::reply_lost_guidance(
+            goes_on, history.raw_items(), plan.as_ref(), &turn.sub_id, &pending, &running,
+        );
+        format!("{guidance}\n{request}")
+    }
+
     pub(super) async fn record_interruption_marker(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
@@ -45,32 +58,31 @@ impl Session {
         abort_reason: &Option<TurnAbortReason>,
         stopped_agents: &[String],
     ) {
-        let history_marker = if matches!(
-            *abort_reason,
-            Some(TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)
-        ) {
-            let history = self.clone_history().await;
-            let plan = self.services.plan_store.snapshot().await;
-            let mut pending = history.tool_history_state_ref().pending_operation_calls();
-            pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
-            let guidance = if *abort_reason == Some(TurnAbortReason::SessionShutdown) {
-                crate::context::TurnAborted::shutdown_guidance(
-                    history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending,
-                )
-            } else {
-                let running = self.services.unified_exec_manager.running_handles().await;
-                crate::context::TurnAborted::interrupted_guidance(
-                    history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
-                    &crate::session::turn_execution::bounded_path_list(stopped_agents),
-                )
-            };
-            Some(turn_boundary_history_marker(&guidance))
-        } else if abort_reason.is_none() {
-            turn_context.provider_interruption_guidance()
-                .map(|guidance| turn_boundary_history_marker(&guidance))
-        } else {
-            None
+        let guidance = match abort_reason {
+            None => match turn_context.provider_interruption_facts() {
+                Some(facts) => Some(self.lost_reply_guidance(turn_context, /*goes_on*/ false, &facts).await),
+                None => None,
+            },
+            Some(reason @ (TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)) => {
+                let history = self.clone_history().await;
+                let plan = self.services.plan_store.snapshot().await;
+                let mut pending = history.tool_history_state_ref().pending_operation_calls();
+                pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
+                Some(if *reason == TurnAbortReason::SessionShutdown {
+                    crate::context::TurnAborted::shutdown_guidance(
+                        history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending,
+                    )
+                } else {
+                    let running = self.services.unified_exec_manager.running_handles().await;
+                    crate::context::TurnAborted::interrupted_guidance(
+                        history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
+                        &crate::session::turn_execution::bounded_path_list(stopped_agents),
+                    )
+                })
+            }
+            Some(_) => None,
         };
+        let history_marker = guidance.map(|guidance| turn_boundary_history_marker(&guidance));
         if let Some(marker) = history_marker
             && let Err(err) = self
                 .record_conversation_items_durable(turn_context, std::slice::from_ref(&marker))

@@ -2,6 +2,7 @@
 
 mod account_change;
 mod failure_class;
+mod provider_wait;
 
 pub(crate) use account_change::AccountChangeWait;
 pub(crate) use account_change::wait_for_account_change;
@@ -27,22 +28,28 @@ pub(crate) use failure_class::response_stream_failure;
 pub(crate) use failure_class::retry_trigger;
 use failure_class::is_server_busy;
 use failure_class::is_websocket_upgrade_failure;
-use failure_class::network_recovery_eligible;
 use failure_class::retry_stream_failure;
-use failure_class::should_wait_for_connection_recovery;
+use failure_class::waits_out_outages;
+pub(crate) use provider_wait::provider_wait;
+use provider_wait::ProviderWait;
 
 const MAX_RESPONSE_STREAM_RETRY_DELAY: Duration = Duration::from_secs(5);
 // Capacity needs time to recover, not the subsecond cadence used for a broken
 // stream. Keep the provider's retry count and server-supplied deadlines intact.
 const INITIAL_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(5);
-// All waits of STREAM_MAX_RETRIES together stay inside RETRY_WAIT_BUDGET.
+// All waits of STREAM_MAX_RETRIES together stay inside SHORT_WAIT_BUDGET.
 const MAX_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(15);
-/// Bounds automatic recovery after the first failure, including account waits,
-/// for every session source. This is not a timeout on an accepted, potentially
-/// long-running generation.
-const RETRY_WAIT_BUDGET: Duration = Duration::from_secs(120);
+/// Bounds automatic recovery after the first failure, including account waits, where
+/// nobody can see the wait and stop it. This is not a timeout on an accepted,
+/// potentially long-running generation.
+const SHORT_WAIT_BUDGET: Duration = Duration::from_secs(120);
+/// The same bound where a person can stop the turn: for an outage, a busy provider or a
+/// whole usage window. What is sent again in it was refused or never sent.
+const LONG_WAIT_BUDGET: Duration = Duration::from_secs(6 * 60 * 60);
+/// Later attempts are announced ever more rarely, because each line stays in the rollout.
+const ALWAYS_ANNOUNCED_ATTEMPTS: u64 = 5;
 const RETRY_BUDGET_ERROR_CODE: &str = "retry_budget_exhausted";
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
@@ -50,22 +57,56 @@ pub(crate) enum ResponsesStreamRequest {
     RemoteCompactionV2,
 }
 
-/// The recovery wait fence belongs to the operation, not an individual
-/// stream loop. Compaction can change models or formats within one operation.
-#[derive(Debug, Default)]
-pub(crate) struct ResponsesRecoveryWait(Option<tokio::time::Instant>);
+/// How long one operation may go on recovering, counted from its first failure.
+#[derive(Clone, Copy, Debug)]
+struct WaitFence {
+    started: tokio::time::Instant,
+    budget: Duration,
+}
 
-impl ResponsesRecoveryWait {
-    /// Every session source shares this bound. Non-interactive callers stop
-    /// at provider advice beyond it instead of waiting it out; account and
-    /// network waits remain interactive-only.
-    fn start_or_reuse_deadline(&mut self) -> tokio::time::Instant {
-        *self.0.get_or_insert_with(|| {
-            tokio::time::Instant::now() + RETRY_WAIT_BUDGET
-        })
+impl WaitFence {
+    fn deadline(self) -> tokio::time::Instant {
+        self.started + self.budget
+    }
+
+    fn check(self, provider_deadline: Option<tokio::time::Instant>) -> Result<(), CodexErr> {
+        let now = tokio::time::Instant::now();
+        if now >= self.deadline() {
+            return Err(self.exhausted("Automatic retry waiting budget exhausted."));
+        }
+        if let Some(retry_at) = provider_deadline && retry_at > self.deadline() {
+            let wait = provider_wait::length(retry_at.saturating_duration_since(now));
+            return Err(self.exhausted(&format!(
+                "The provider requires waiting at least {wait} before retrying this model. Automatic retry stopped instead of retrying before that deadline."
+            )));
+        }
+        Ok(())
+    }
+
+    fn exhausted(self, reason: &str) -> CodexErr {
+        CodexErr::ProviderFailure {
+            code: Some(RETRY_BUDGET_ERROR_CODE.to_string()),
+            message: format!(
+                "{reason} Automatic recovery is limited to {} per model request. The selected model has not changed. Retry this model later, or select a different model manually.",
+                provider_wait::length(self.budget),
+            ),
+        }
     }
 }
 
+/// The recovery wait fence belongs to the operation, not an individual
+/// stream loop. Compaction can change models or formats within one operation.
+#[derive(Debug, Default)]
+pub(crate) struct ResponsesRecoveryWait(Option<WaitFence>);
+
+impl ResponsesRecoveryWait {
+    fn start_or_reuse(&mut self, waits_out_outages: bool) -> WaitFence {
+        *self.0.get_or_insert_with(|| WaitFence {
+            started: tokio::time::Instant::now(),
+            budget: if waits_out_outages { LONG_WAIT_BUDGET } else { SHORT_WAIT_BUDGET },
+        })
+    }
+}
 /// What is known about a request whose outcome stayed unknown.
 pub(crate) struct UnknownOutcome {
     /// None when the send failed before a stream could name its attempt.
@@ -89,6 +130,9 @@ pub(crate) struct ResponsesStreamRetryState<'a> {
     connection_retry_delay: Duration,
     recovery_wait: &'a mut ResponsesRecoveryWait,
     account_wait_started: bool,
+    /// Since when the announced reset of the usage limit is due.
+    limit_reset_due_since: Option<tokio::time::Instant>,
+    long_wait_announced: bool,
     repaired_explicit_rejection: bool,
     failed_sampling_source: Option<ResponseAttemptIdentity>,
 }
@@ -103,6 +147,8 @@ impl<'a> ResponsesStreamRetryState<'a> {
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
             recovery_wait,
             account_wait_started: false,
+            limit_reset_due_since: None,
+            long_wait_announced: false,
             repaired_explicit_rejection: false,
             failed_sampling_source: None,
         }
@@ -110,6 +156,7 @@ impl<'a> ResponsesStreamRetryState<'a> {
 
     pub(crate) fn begin_attempt(&mut self, turn: &TurnContext, request: ResponsesStreamRequest) {
         self.failed_sampling_source = None;
+        ProviderWait::clear(turn);
         self.attempts_started = self.attempts_started.saturating_add(1);
         self.emit_budget(turn, request);
     }
@@ -122,6 +169,8 @@ impl<'a> ResponsesStreamRetryState<'a> {
         self.connection_retries = 0;
         self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
         self.account_wait_started = false;
+        self.limit_reset_due_since = None;
+        self.long_wait_announced = false;
         self.repaired_explicit_rejection = false;
     }
 
@@ -141,16 +190,16 @@ impl<'a> ResponsesStreamRetryState<'a> {
         })
     }
 
-    fn budget(&self, turn: &TurnContext) -> serde_json::Value {
-        let source = &turn.session_source;
+    fn budget(&self) -> serde_json::Value {
+        let fence = self.recovery_wait.0;
         let retry_limit = self.configured_retries.map_or_else(
             || serde_json::json!({"kind": "unknown"}),
             |limit| serde_json::json!({"kind": "finite", "value": limit}),
         );
-        let deadline = serde_json::json!({"kind": "finite", "limit_ms": RETRY_WAIT_BUDGET.as_millis(),
-            "state": if self.recovery_wait.0.is_some() { "running" } else { "not_started" },
-            "remaining_ms": self.recovery_wait.0.map(|deadline|
-                deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis())});
+        let deadline = serde_json::json!({"kind": "finite", "limit_ms": fence.map(|fence| fence.budget.as_millis()),
+            "state": if fence.is_some() { "running" } else { "not_started" },
+            "remaining_ms": fence.map(|fence|
+                fence.deadline().saturating_duration_since(tokio::time::Instant::now()).as_millis())});
         serde_json::json!({
             "version": 1, "owner": "responses_stream", "agent_attempts": "unknown",
             // Repairs/account recovery do not all spend the replay counter.
@@ -163,9 +212,7 @@ impl<'a> ResponsesStreamRetryState<'a> {
             "bounded_connection_recovery": {"retry_limit": retry_limit,
                 "retries_reserved": self.connection_retries,
                 "retries_remaining": self.configured_retries.map(|limit| limit.saturating_sub(self.connection_retries))},
-            "network_recovery": {"retry_limit": if network_recovery_eligible(source) {
-                "unlimited"
-            } else { "not_applicable" }, "shares_connection_counter": true},
+            "waits_out_outages": fence.map(|fence| fence.budget == LONG_WAIT_BUDGET),
             "websocket_repair_used": self.repaired_explicit_rejection,
             "deadline": deadline,
             "transport_attempts": "owned_separately_by_transport_retry_loop",
@@ -173,13 +220,20 @@ impl<'a> ResponsesStreamRetryState<'a> {
     }
 
     fn emit_budget(&self, turn: &TurnContext, request: ResponsesStreamRequest) {
-        let budget = self.budget(turn);
+        let budget = self.budget();
         tracing::info!(event.name = "codex.retry_budget", turn_id = %turn.sub_id,
             ?request, retry_budget_json = %budget, "Responses retry owner budget");
     }
 
-    fn visible_budget(&self, turn: &TurnContext) -> String {
-        format!(" Retry owner budget: {}", self.budget(turn))
+    /// Tells the user once that this is no short hiccup any more.
+    async fn note_long_wait(&mut self, sess: &Session, turn: &TurnContext, subject: &'static str, fence: WaitFence) {
+        ProviderWait::set(turn, subject);
+        let now = tokio::time::Instant::now();
+        let waited = now.saturating_duration_since(fence.started);
+        if waited >= SHORT_WAIT_BUDGET && !std::mem::replace(&mut self.long_wait_announced, true) {
+            let left = fence.deadline().saturating_duration_since(now);
+            provider_wait::announce_long_wait(sess, turn, subject, waited, left).await;
+        }
     }
 
     /// Check before another attempt, without starting a timer for the initial request.
@@ -190,8 +244,8 @@ impl<'a> ResponsesStreamRetryState<'a> {
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        if let Some(deadline) = self.recovery_wait.0 {
-            check_retry_wait_budget(deadline, None)?;
+        if let Some(fence) = self.recovery_wait.0 {
+            fence.check(None)?;
         }
         Ok(())
     }
@@ -259,10 +313,11 @@ pub(crate) async fn handle_retryable_response_stream_error(
         client_session.replace_websocket_for_recovery();
     }
 
-    let wait_deadline = retry_state.recovery_wait.start_or_reuse_deadline();
+    let waits_out_outages = waits_out_outages(sess, &turn_context.session_source).await;
+    let fence = retry_state.recovery_wait.start_or_reuse(waits_out_outages);
     retry_state.configured_retries = Some(max_retries);
     retry_state.emit_budget(turn_context, request);
-    check_retry_wait_budget(wait_deadline, retry_after.map(RetryAfter::deadline))?;
+    fence.check(retry_after.map(RetryAfter::deadline))?;
 
     if let CodexErr::WebsocketRejected { reason, .. } = &err {
         if retry_state.repaired_explicit_rejection {
@@ -282,7 +337,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         if let Some(advice) = retry_after {
             wait_for_response_retry_deadline(
                 advice.deadline(),
-                wait_deadline,
+                fence,
                 true,
                 sess,
                 turn_context,
@@ -293,8 +348,6 @@ pub(crate) async fn handle_retryable_response_stream_error(
         return retry_state.check_retry_budget(cancellation_token);
     }
 
-    let wait_for_connection_recovery =
-        should_wait_for_connection_recovery(&err, &turn_context.session_source);
     let pre_dispatch_connection_failure = matches!(err, CodexErr::ConnectionFailed(_))
         || is_websocket_upgrade_failure(&err);
     // A matching failed speculative dial already spent a connection attempt.
@@ -302,7 +355,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
     }
 
-    if wait_for_connection_recovery {
+    if waits_out_outages && matches!(err, CodexErr::ConnectionFailed(_)) {
         let nominal_retry_delay = retry_state.connection_retry_delay;
         let retry_delay =
             codex_http_client::capped_backoff(nominal_retry_delay, 1, MAX_CONNECTION_RETRY_DELAY);
@@ -318,25 +371,26 @@ pub(crate) async fn handle_retryable_response_stream_error(
             "stream connection failed; waiting for the network to recover"
         );
         // A lost connection does not burn the provider attempt count, but the shared
-        // interactive deadline prevents an outage from keeping this request alive forever.
+        // deadline prevents an outage from keeping this request alive forever.
         let retry_at = tokio::time::Instant::now() + retry_delay;
-        send_retry_notice_until(
-            sess.notify_stream_error(
-                turn_context,
-                format!(
-                    "Reconnecting... waiting for network (attempt {}, next retry in {retry_delay:.1?}){}",
-                    retry_state.connection_retries,
-                    retry_state.visible_budget(turn_context),
+        retry_state.note_long_wait(sess, turn_context, provider_wait::FOR_NETWORK, fence).await;
+        // The desktop app reads the attempt from this exact form of the line.
+        let attempt = retry_state.connection_retries;
+        if is_announced(attempt) {
+            send_retry_notice_until(
+                sess.notify_stream_error(
+                    turn_context,
+                    format!("Reconnecting... waiting for network (attempt {attempt}, next retry in {retry_delay:.1?})"),
+                    err,
                 ),
-                err,
-            ),
-            retry_at.min(wait_deadline),
-            cancellation_token,
-        )
-        .await?;
+                retry_at.min(fence.deadline()),
+                cancellation_token,
+            )
+            .await?;
+        }
         wait_for_response_retry_deadline(
             retry_at,
-            wait_deadline,
+            fence,
             false,
             sess,
             turn_context,
@@ -354,12 +408,15 @@ pub(crate) async fn handle_retryable_response_stream_error(
     } else {
         &mut retry_state.retries
     };
-    if *retries < max_retries {
+    // A refusal for capacity and a connection that never came about did no work. Where the
+    // user can stop the wait, only the elapsed time ends it.
+    let waits_out_refusal = waits_out_outages && (server_busy || pre_dispatch_connection_failure);
+    if *retries < max_retries || waits_out_refusal {
         *retries += 1;
         let retry_count = *retries;
         retry_state.emit_budget(turn_context, request);
-        let local_delay = response_stream_retry_delay(server_busy, retry_count);
-        let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
+        let local_delay = response_stream_retry_delay(server_busy || retry_count > max_retries, retry_count);
+        let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, fence.deadline());
         let action = if pre_dispatch_connection_failure {
             RetryAction::Reconnect
         } else {
@@ -374,20 +431,26 @@ pub(crate) async fn handle_retryable_response_stream_error(
         } else {
             "Reconnecting"
         };
-        send_retry_notice_until(
-            sess.notify_stream_error(
-                turn_context,
-                format!("{status}... {retry_count}/{max_retries} (next retry in {delay:.1?}){}",
-                    retry_state.visible_budget(turn_context)),
-                err,
-            ),
-            retry_at,
-            cancellation_token,
-        )
-        .await?;
+        if waits_out_refusal {
+            let subject = if server_busy { provider_wait::FOR_CAPACITY } else { provider_wait::FOR_NETWORK };
+            retry_state.note_long_wait(sess, turn_context, subject, fence).await;
+        }
+        if retry_count <= max_retries || is_announced(retry_count) {
+            let progress = if retry_count <= max_retries {
+                format!("{retry_count}/{max_retries} (next retry in {delay:.1?})")
+            } else {
+                format!("(attempt {retry_count}, next retry in {delay:.1?})")
+            };
+            send_retry_notice_until(
+                sess.notify_stream_error(turn_context, format!("{status}... {progress}"), err),
+                retry_at,
+                cancellation_token,
+            )
+            .await?;
+        }
         wait_for_response_retry_deadline(
             retry_at,
-            wait_deadline,
+            fence,
             retry_after.is_some(),
             sess,
             turn_context,
@@ -407,36 +470,12 @@ fn next_connection_retry_delay(delay: Duration) -> Duration {
 
 pub(crate) use codex_model_client::account_identity::AccountChangeIdentity;
 
-fn retry_wait_budget_error(reason: &str) -> CodexErr {
-    CodexErr::ProviderFailure {
-        code: Some(RETRY_BUDGET_ERROR_CODE.to_string()),
-        message: format!(
-            "{reason} Automatic recovery is limited to {} seconds per model request. The selected model has not changed. Retry this model later, or select a different model manually.",
-            RETRY_WAIT_BUDGET.as_secs(),
-        ),
-    }
+fn is_announced(attempt: u64) -> bool {
+    attempt <= ALWAYS_ANNOUNCED_ATTEMPTS || attempt.is_power_of_two()
 }
-
-fn check_retry_wait_budget(
-    wait_deadline: tokio::time::Instant,
-    provider_deadline: Option<tokio::time::Instant>,
-) -> Result<(), CodexErr> {
-    let now = tokio::time::Instant::now();
-    if now >= wait_deadline {
-        return Err(retry_wait_budget_error("Automatic retry waiting budget exhausted."));
-    }
-    if let Some(retry_at) = provider_deadline && retry_at > wait_deadline {
-        let seconds = retry_at.saturating_duration_since(now).as_millis().div_ceil(1000);
-        return Err(retry_wait_budget_error(&format!(
-            "The provider requires waiting at least {seconds} seconds before retrying this model. Automatic retry stopped instead of retrying before that deadline."
-        )));
-    }
-    Ok(())
-}
-
 async fn wait_for_response_retry_deadline(
     retry_at: tokio::time::Instant,
-    wait_deadline: tokio::time::Instant,
+    fence: WaitFence,
     provider_directed: bool,
     sess: &Session,
     turn_context: &TurnContext,
@@ -445,17 +484,17 @@ async fn wait_for_response_retry_deadline(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    check_retry_wait_budget(wait_deadline, provider_directed.then_some(retry_at))?;
+    fence.check(provider_directed.then_some(retry_at))?;
     let delay = retry_at.saturating_duration_since(tokio::time::Instant::now());
-    let deadline = retry_at.min(wait_deadline);
+    let deadline = retry_at.min(fence.deadline());
     if provider_directed && delay > MAX_CONNECTION_RETRY_DELAY {
-        let seconds = delay.as_millis().div_ceil(1000);
+        let wait = provider_wait::length(delay);
         send_retry_notice_until(
             sess.send_event(
                 turn_context,
                 EventMsg::Warning(WarningEvent {
                     message: format!(
-                        "Provider-directed retry wait: {seconds} seconds before retrying the current model. Cancel the turn to stop waiting; to use another model, cancel and select it manually. The harness will not switch models automatically."
+                        "Provider-directed retry wait: {wait} before retrying the current model. Cancel the turn to stop waiting; to use another model, cancel and select it manually. The harness will not switch models automatically."
                     ),
                 }),
             ),
@@ -469,7 +508,7 @@ async fn wait_for_response_retry_deadline(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    check_retry_wait_budget(wait_deadline, None)
+    fence.check(None)
 }
 
 /// Retry notices use the normal event path until recovery must move on.

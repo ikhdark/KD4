@@ -202,7 +202,8 @@ async fn record_inspected_batch(
             TurnInput::UserInput { content, identity, .. } => {
                 if item.is_cancelled_start() { return Err(CodexErr::TurnAborted); }
                 let projected = sess.preserve_input_attachments(content.clone()).await?;
-                let response = match sess.response_item_from_user_input(projected.clone()).await {
+                let for_model = sess.shorten_oversized_text(turn, &projected).await?.unwrap_or_else(|| projected.clone());
+                let response = match sess.response_item_from_user_input(for_model).await {
                     Ok(response) => response,
                     Err(error) if matches!(error.kind(),
                         std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound) =>

@@ -32,9 +32,6 @@ use codex_app_server_protocol_types::TurnActivityReadResponse;
 use codex_protocol::ThreadId;
 use settings::ThreadSettingsBuildParams;
 
-// Child modules log under this module's path, so existing log filters keep matching.
-const LOG_TARGET: &str = module_path!();
-
 const DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR: &str =
     "direct app-server input is not allowed for spawned workers";
 pub(super) fn task_wall_time_ms() -> u64 {

@@ -3,12 +3,11 @@ use super::BaseInstructions;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::turn_timing::BudgetDecision;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 
 #[derive(Debug)]
 pub(crate) struct ContextWindowTokenStatus {
     pub(crate) active_context_tokens: i64,
-    // Usage counted against `model_auto_compact_token_limit` for the current scope.
+    // Usage after the carried window prefix, counted against `model_auto_compact_token_limit`.
     pub(crate) auto_compact_scope_tokens: i64,
     pub(crate) auto_compact_scope_limit: Option<i64>,
     pub(crate) full_context_window_limit: Option<i64>,
@@ -23,11 +22,8 @@ enum WindowBoundary {
     Prepared,
 }
 
-struct BodyAfterPrefixWindowStatus {
-    auto_compact_window_prefill_tokens: Option<i64>,
-}
-
 pub(crate) async fn context_window_token_status(
+
     sess: &Session,
     turn_context: &TurnContext,
 ) -> ContextWindowTokenStatus {
@@ -96,10 +92,6 @@ fn context_window_limits_reached(
     };
     let model = &turn.model_info;
     let raw_window = model.resolved_context_window();
-    let scope_id = match turn.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => "auto_compact_total",
-        AutoCompactTokenLimitScope::BodyAfterPrefix => "auto_compact_body_after_prefix",
-    };
     turn.turn_timing_state.record_budget_decisions(
         &model.slug,
         full_context_window_limit,
@@ -123,7 +115,7 @@ fn context_window_limits_reached(
             BudgetDecision {
                 owner: "session.context_window",
                 unit: "tokens",
-                budget_id: scope_id,
+                budget_id: "auto_compact_body_after_prefix",
                 kind: "soft",
                 boundary,
                 default_limit: model.default_auto_compact_token_limit(),
@@ -146,35 +138,16 @@ async fn context_window_token_status_for_pressure(
     pressure_context_tokens: i64,
     projected_auto_compact_scope_tokens: Option<i64>,
 ) -> ContextWindowTokenStatus {
-    let (auto_compact_scope_tokens, auto_compact_scope_limit, body_window) =
-        match turn_context.config.model_auto_compact_token_limit_scope {
-            AutoCompactTokenLimitScope::Total => (
-                projected_auto_compact_scope_tokens.unwrap_or(pressure_context_tokens),
-                turn_context.model_info.auto_compact_token_limit(),
-                None,
-            ),
-            AutoCompactTokenLimitScope::BodyAfterPrefix => {
-                let window = sess.auto_compact_window_snapshot().await;
-                let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
-
-                let scope_limit = turn_context.model_info.auto_compact_body_limit(window.prefill_input_tokens);
-
-                (
-                    projected_auto_compact_scope_tokens
-                        .unwrap_or_else(|| pressure_context_tokens.saturating_sub(baseline).max(0)),
-                    scope_limit,
-                    Some(BodyAfterPrefixWindowStatus {
-                        auto_compact_window_prefill_tokens: window.prefill_input_tokens,
-                    }),
-                )
-            }
-        };
+    // Only what came after the carried prefix of the window counts against the limit.
+    let auto_compact_window_prefill_tokens = sess.auto_compact_window_snapshot().await.prefill_input_tokens;
+    let baseline = auto_compact_window_prefill_tokens.unwrap_or(active_context_tokens);
+    let auto_compact_scope_tokens = projected_auto_compact_scope_tokens
+        .unwrap_or_else(|| pressure_context_tokens.saturating_sub(baseline).max(0));
+    let auto_compact_scope_limit = turn_context.model_info
+        .auto_compact_body_limit(auto_compact_window_prefill_tokens);
     // The usable model window is a capability bound, not a scope-relative
     // compaction threshold.
     let full_context_window_limit = turn_context.model_context_window();
-    let auto_compact_window_prefill_tokens = body_window
-        .as_ref()
-        .and_then(|window| window.auto_compact_window_prefill_tokens);
     let (full_context_window_limit_reached, token_limit_reached) = context_window_limits_reached(
         turn_context,
         if projected_auto_compact_scope_tokens.is_some() {
@@ -223,10 +196,9 @@ impl Session {
 
     pub(crate) async fn projected_prompt_state(
         &self,
-        body_after_prefix: bool,
     ) -> (
         crate::context_manager::ContextManager,
-        Option<AutoCompactWindowSnapshot>,
+        AutoCompactWindowSnapshot,
         crate::state::PromptTokenCalibration,
     ) {
         // Bind all projection inputs to one session revision. Comparing
@@ -234,7 +206,7 @@ impl Session {
         let state = self.state.lock().await;
         (
             state.history.clone(),
-            body_after_prefix.then(|| state.auto_compact_window_snapshot()),
+            state.auto_compact_window_snapshot(),
             state.prompt_token_calibration.clone(),
         )
     }
@@ -263,17 +235,7 @@ impl Session {
         history.estimate_token_count(&turn_context.model_info.input_modalities, turn_context.base_instructions.as_ref())
     }
 
-    pub(super) async fn set_auto_compact_window_estimated_prefill_for_scope(
-        &self,
-        turn_context: &TurnContext,
-        tokens: i64,
-    ) {
-        if !matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
-            AutoCompactTokenLimitScope::BodyAfterPrefix
-        ) {
-            return;
-        }
+    pub(super) async fn set_auto_compact_window_estimated_prefill(&self, tokens: i64) {
 
         let mut state = self.state.lock().await;
         state.set_auto_compact_window_estimated_prefill(tokens);

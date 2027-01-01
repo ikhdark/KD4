@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseInputItem;
@@ -22,6 +23,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
+use tracing::info;
 
 use super::Prompt;
 use super::Session;
@@ -31,16 +33,11 @@ use super::prepared_prompt::provider_read_index;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 use crate::compact::UNREAD_TOOL_OUTPUT_KIND;
 
-const EVIDENCE_WITH_ANOTHER_OWNER: &str =
-    "Recover the original evidence through its owning thread, or provide another authoritative source.";
-const EVIDENCE_WRITER_ACTIVE: &str =
-    "Wait for the existing writer to settle, then recover the original evidence.";
-const EVIDENCE_ACCESS_FAILED: &str =
-    "Resolve the artifact access or I/O failure with its owner, then recover the original evidence.";
-const EVIDENCE_TOO_LARGE: &str =
-    "Recover the exact evidence in bounded selections before requesting a tool-disabled answer.";
-const EVIDENCE_REFUSED: &str =
-    "Do not use the refused evidence; recover it from a verified owner or another authoritative source.";
+const PART_NOT_INCLUDED: &str =
+    "A selected part could not be included, and no tool can read it in this request. Treat it as unread and say so where it matters. Reason: ";
+/// How long a request without tools waits for a snapshot that is still being written.
+const SNAPSHOT_SETTLE_WAIT: Duration = Duration::from_secs(10);
+const SNAPSHOT_LOOK_AGAIN: Duration = Duration::from_millis(200);
 const EXACT_SELECTION_INCLUDED: &str =
     "Exact selected bytes were included from the retained snapshot for this tool-disabled request. The original bounded read receipt is unchanged.";
 
@@ -82,26 +79,10 @@ impl RecoveryCause {
             Self::DeliveryBudgetExceeded => "delivery_budget_exceeded",
         }
     }
-
-    fn next_action(self) -> &'static str {
-        match self {
-            Self::MissingSnapshot =>
-                EVIDENCE_WITH_ANOTHER_OWNER,
-            Self::SnapshotStillWriting =>
-                EVIDENCE_WRITER_ACTIVE,
-            Self::UnreadableSnapshot =>
-                EVIDENCE_ACCESS_FAILED,
-            Self::DeliveryBudgetExceeded =>
-                EVIDENCE_TOO_LARGE,
-            _ =>
-                EVIDENCE_REFUSED,
-        }
-    }
 }
 
 struct RecoverySource<'a> {
     owner: &'a str,
-    call_id: &'a str,
     artifact_id: Option<&'a str>,
     canonical_sha256: Option<&'a str>,
     canonical_bytes: Option<u64>,
@@ -111,17 +92,8 @@ impl RecoverySource<'_> {
     fn failure(&self, cause: RecoveryCause, detail: impl std::fmt::Display) -> RecoveryFailure {
         RecoveryFailure {
             cause,
-            message: format!(
-                "Terminal read recovery refused [{}] (owner={}, call={}, artifact={}, expected_sha256={}, expected_bytes={}): {}. {} Recovery did not replay the producer.",
-                cause.code(),
-                self.owner,
-                self.call_id,
-                self.artifact_id.unwrap_or("unknown"),
-                self.canonical_sha256.unwrap_or("unknown"),
-                self.canonical_bytes.map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string()),
-                detail,
-                cause.next_action(),
-            ),
+            detail: detail.to_string(),
+
         }
     }
 
@@ -166,9 +138,16 @@ impl RecoverySource<'_> {
         artifact: &str,
         unauthenticated: &'static str,
     ) -> Result<Arc<ToolOutputSnapshot>, RecoveryFailure> {
-        let snapshot = load_tool_output_snapshot(&turn.config.codex_home, self.owner, artifact)
-            .await
-            .map_err(|error| self.snapshot_failure(error))?;
+        let deadline = tokio::time::Instant::now() + SNAPSHOT_SETTLE_WAIT;
+        let snapshot = loop {
+            match load_tool_output_snapshot(&turn.config.codex_home, self.owner, artifact).await {
+                Ok(snapshot) => break snapshot,
+                Err(ReadToolOutputError::StillWriting) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(SNAPSHOT_LOOK_AGAIN).await;
+                }
+                Err(error) => return Err(self.snapshot_failure(error)),
+            }
+        };
         if snapshot.authenticity() != HistoricalAuthenticity::Authenticated {
             return Err(self.failure(RecoveryCause::UnauthenticatedSnapshot, unauthenticated));
         }
@@ -222,15 +201,10 @@ impl RecoverySource<'_> {
     }
 }
 
-pub(super) struct RecoveryFailure {
+/// Why one read stays as it was. It never ends the request.
+struct RecoveryFailure {
     cause: RecoveryCause,
-    pub(super) message: String,
-}
-
-impl RecoveryFailure {
-    pub(super) fn code(&self) -> &'static str {
-        self.cause.code()
-    }
+    detail: String,
 }
 
 fn range(row: &Value) -> Option<(u64, u64)> {
@@ -336,10 +310,8 @@ pub(super) async fn project(
     sess: &Session,
     turn: &TurnContext,
     prompt: &Prompt,
-) -> Result<Option<Prompt>, RecoveryFailure> {
-    let Some(delivery) = turn.extension_data.get::<TerminalReadDelivery>() else {
-        return Ok(None);
-    };
+) -> Option<Prompt> {
+    let delivery = turn.extension_data.get::<TerminalReadDelivery>()?;
     let entries = delivery
         .clipped
         .lock()
@@ -355,131 +327,14 @@ pub(super) async fn project(
         {
             continue;
         }
-        let mut packet: Map<String, Value> = serde_json::from_str(&entry.original).map_err(|_| {
-            RecoverySource {
-                owner: &thread_id,
-                call_id: &entry.call_id,
-                artifact_id: None,
-                canonical_sha256: None,
-                canonical_bytes: None,
-            }
-            .failure(
-                RecoveryCause::InvalidReceipt,
-                "clipped read receipt is not a valid JSON object",
-            )
-        })?;
-        let source = RecoverySource {
-            owner: &thread_id,
-            call_id: &entry.call_id,
-            artifact_id: packet.get("artifact_id").and_then(Value::as_str),
-            canonical_sha256: packet.get("source_sha256").and_then(Value::as_str),
-            canonical_bytes: packet.get("canonical_bytes").and_then(Value::as_u64),
+        let full = match include_clipped_read(turn, &thread_id, entry, &mut remaining).await {
+            Ok(full) => full,
+            Err(failure) => match with_gap(&entry.call_id, &entry.original, failure) {
+                Some(noted) => noted,
+                None => continue,
+            },
         };
-        let invalid_receipt = |detail| source.failure(RecoveryCause::InvalidReceipt, detail);
-        let artifact = source
-            .artifact_id
-            .ok_or_else(|| invalid_receipt("missing artifact ID"))?;
-        let bytes = source
-            .canonical_bytes
-            .ok_or_else(|| invalid_receipt("missing canonical byte count"))?;
-        if source.canonical_sha256.is_none() {
-            return Err(invalid_receipt("missing canonical digest"));
-        }
-        let rows = packet
-            .get("results")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid_receipt("missing results"))?;
-        let needed = rows
-            .iter()
-            .filter(|row| is_oversized(row))
-            .try_fold(0_u64, |total, row| {
-                let (start, end) = range(row)?;
-                total.checked_add(end.checked_sub(start)?)
-            })
-            .ok_or_else(|| invalid_receipt("invalid clipped selector ranges"))?;
-        source.reserve(&mut remaining, needed)?;
-        let snapshot = source
-            .authenticated_snapshot(turn, artifact, "snapshot is not authenticated")
-            .await?;
-        let mut rows = rows.clone();
-        let mut ranges = Vec::with_capacity(rows.len());
-        for row in &mut rows {
-            let (start, end) =
-                range(row).ok_or_else(|| invalid_receipt("missing selector range"))?;
-            ranges.push((start, end));
-            if !is_oversized(row) {
-                continue;
-            }
-            let selected = snapshot
-                .select_within_source_bytes(
-                    vec![ToolOutputSelector::Bytes { start, end }],
-                    READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES,
-                    (end - start) as usize,
-                )
-                .await
-                .map_err(|error| source.snapshot_failure(error))?;
-            source.verify_snapshot_identity(&selected)?;
-            let selected_row = source.verify_selection(&selected)?;
-            if !selected_row
-                .canonical_range
-                .as_ref()
-                .is_some_and(|r| (r.start, r.end) == (start, end))
-            {
-                return Err(source.failure(
-                    RecoveryCause::IdentityMismatch,
-                    format_args!(
-                        "expected selection {start}..{end}, observed {:?}",
-                        selected_row.canonical_range,
-                    ),
-                ));
-            }
-            let text = selected_row
-                .text
-                .as_ref()
-                .filter(|text| text.len() as u64 == end - start)
-                .ok_or_else(|| {
-                    source.failure(
-                        RecoveryCause::InvalidSelection,
-                        "missing exact selection text or byte count mismatch",
-                    )
-                })?;
-            let fields = row
-                .as_object_mut()
-                .ok_or_else(|| invalid_receipt("non-object result row"))?;
-            for key in [
-                "continuation",
-                "child_selectors",
-                "subdivision_plan",
-                "message",
-            ] {
-                fields.remove(key);
-            }
-            row["status"] = json!(ToolOutputSelectorStatus::Ok);
-            row["complete"] = json!(true);
-            row["exact_bytes"] = json!(end - start);
-            row["text"] = json!(text);
-        }
-        ranges.sort_unstable();
-        let covered = ranges.into_iter().try_fold(0_u64, |end, (start, next)| {
-            (start <= end).then_some(end.max(next))
-        });
-        packet.insert("results".into(), json!(rows));
-        packet.insert("complete".into(), json!(true));
-        packet.insert("delivered_selection_complete".into(), json!(true));
-        packet.insert("selection_status".into(), json!(SelectionStatus::Complete));
-        packet.insert("file_complete".into(), json!(covered == Some(bytes)));
-        packet.insert(
-            "delivery_note".into(),
-            json!(
-                EXACT_SELECTION_INCLUDED
-            ),
-        );
-        packet.remove("recovery");
-        hydrated.push((
-            entry.call_id.as_str(),
-            entry.original.as_str(),
-            Value::Object(packet).to_string(),
-        ));
+        hydrated.push((entry.call_id.as_str(), entry.original.as_str(), full));
     }
     let exact = delivery
         .exact
@@ -505,7 +360,7 @@ pub(super) async fn project(
         if pin["kind"] != UNREAD_TOOL_OUTPUT_KIND {
             continue;
         }
-        let full = recover_compacted_read(
+        let recovered = recover_compacted_read(
             turn,
             &thread_id,
             call_id,
@@ -513,14 +368,149 @@ pub(super) async fn project(
             &pin["recovery"],
             &mut remaining,
         )
-        .await?;
+        .await;
+        let full = match recovered {
+            Ok(full) => full,
+            Err(failure) => match with_gap(call_id, original, failure) {
+                Some(noted) => noted,
+                None => continue,
+            },
+        };
         hydrated.push((call_id.as_str(), original, full));
     }
     let replacements = hydrated
         .iter()
         .map(|&(id, body, ref full)| (id, body, full.as_str()))
         .collect::<Vec<_>>();
-    Ok((!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &index, &replacements)))
+    (!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &index, &replacements))
+}
+
+/// The receipt as it was, with the reason why its missing part is not there.
+fn with_gap(call_id: &str, receipt: &str, failure: RecoveryFailure) -> Option<String> {
+    info!(target: "codex_core::session::turn", call_id, cause = failure.cause.code(), detail = %failure.detail,
+        "a read stays incomplete in a request without tools");
+    let mut packet: Map<String, Value> = serde_json::from_str(receipt).ok()?;
+    packet.insert("delivery_note".into(), json!(format!("{PART_NOT_INCLUDED}{}.", failure.detail)));
+    Some(Value::Object(packet).to_string())
+}
+
+async fn include_clipped_read(
+    turn: &TurnContext,
+    thread_id: &str,
+    entry: &ClippedRead,
+    remaining: &mut u64,
+) -> Result<String, RecoveryFailure> {
+    let mut packet: Map<String, Value> = serde_json::from_str(&entry.original).map_err(|_| RecoveryFailure {
+        cause: RecoveryCause::InvalidReceipt,
+        detail: "clipped read receipt is not a valid JSON object".to_owned(),
+    })?;
+    let source = RecoverySource {
+        owner: thread_id,
+        artifact_id: packet.get("artifact_id").and_then(Value::as_str),
+        canonical_sha256: packet.get("source_sha256").and_then(Value::as_str),
+        canonical_bytes: packet.get("canonical_bytes").and_then(Value::as_u64),
+    };
+    let invalid_receipt = |detail| source.failure(RecoveryCause::InvalidReceipt, detail);
+    let artifact = source
+        .artifact_id
+        .ok_or_else(|| invalid_receipt("missing artifact ID"))?;
+    let bytes = source
+        .canonical_bytes
+        .ok_or_else(|| invalid_receipt("missing canonical byte count"))?;
+    if source.canonical_sha256.is_none() {
+        return Err(invalid_receipt("missing canonical digest"));
+    }
+    let rows = packet
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_receipt("missing results"))?;
+    let needed = rows
+        .iter()
+        .filter(|row| is_oversized(row))
+        .try_fold(0_u64, |total, row| {
+            let (start, end) = range(row)?;
+            total.checked_add(end.checked_sub(start)?)
+        })
+        .ok_or_else(|| invalid_receipt("invalid clipped selector ranges"))?;
+    source.reserve(remaining, needed)?;
+    let snapshot = source
+        .authenticated_snapshot(turn, artifact, "snapshot is not authenticated")
+        .await?;
+    let mut rows = rows.clone();
+    let mut ranges = Vec::with_capacity(rows.len());
+    for row in &mut rows {
+        let (start, end) =
+            range(row).ok_or_else(|| invalid_receipt("missing selector range"))?;
+        ranges.push((start, end));
+        if !is_oversized(row) {
+            continue;
+        }
+        let selected = snapshot
+            .select_within_source_bytes(
+                vec![ToolOutputSelector::Bytes { start, end }],
+                READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES,
+                (end - start) as usize,
+            )
+            .await
+            .map_err(|error| source.snapshot_failure(error))?;
+        source.verify_snapshot_identity(&selected)?;
+        let selected_row = source.verify_selection(&selected)?;
+        if !selected_row
+            .canonical_range
+            .as_ref()
+            .is_some_and(|r| (r.start, r.end) == (start, end))
+        {
+            return Err(source.failure(
+                RecoveryCause::IdentityMismatch,
+                format_args!(
+                    "expected selection {start}..{end}, observed {:?}",
+                    selected_row.canonical_range,
+                ),
+            ));
+        }
+        let text = selected_row
+            .text
+            .as_ref()
+            .filter(|text| text.len() as u64 == end - start)
+            .ok_or_else(|| {
+                source.failure(
+                    RecoveryCause::InvalidSelection,
+                    "missing exact selection text or byte count mismatch",
+                )
+            })?;
+        let fields = row
+            .as_object_mut()
+            .ok_or_else(|| invalid_receipt("non-object result row"))?;
+        for key in [
+            "continuation",
+            "child_selectors",
+            "subdivision_plan",
+            "message",
+        ] {
+            fields.remove(key);
+        }
+        row["status"] = json!(ToolOutputSelectorStatus::Ok);
+        row["complete"] = json!(true);
+        row["exact_bytes"] = json!(end - start);
+        row["text"] = json!(text);
+    }
+    ranges.sort_unstable();
+    let covered = ranges.into_iter().try_fold(0_u64, |end, (start, next)| {
+        (start <= end).then_some(end.max(next))
+    });
+    packet.insert("results".into(), json!(rows));
+    packet.insert("complete".into(), json!(true));
+    packet.insert("delivered_selection_complete".into(), json!(true));
+    packet.insert("selection_status".into(), json!(SelectionStatus::Complete));
+    packet.insert("file_complete".into(), json!(covered == Some(bytes)));
+    packet.insert(
+        "delivery_note".into(),
+        json!(
+            EXACT_SELECTION_INCLUDED
+        ),
+    );
+    packet.remove("recovery");
+    Ok(Value::Object(packet).to_string())
 }
 
 async fn recover_compacted_read(
@@ -533,7 +523,6 @@ async fn recover_compacted_read(
 ) -> Result<String, RecoveryFailure> {
     let source = RecoverySource {
         owner: thread_id,
-        call_id,
         artifact_id: recovery["artifact_id"].as_str(),
         canonical_sha256: recovery["canonical_sha256"].as_str(),
         canonical_bytes: recovery["canonical_bytes"].as_u64(),

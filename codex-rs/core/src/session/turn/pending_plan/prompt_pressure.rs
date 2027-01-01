@@ -1,6 +1,5 @@
 //! Project the prompt and pending body growth against the active accounting scope.
 
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::user_input::UserInput;
 
@@ -51,6 +50,7 @@ pub(super) async fn estimate_pending_additional_context_tokens(sess: &Session, i
 }
 
 pub(super) fn estimate_pending_tokens(
+    turn: &TurnContext,
     input: &[TurnInput],
     injection_items: &[ResponseItem],
     context_update_items: Vec<ResponseItem>,
@@ -74,6 +74,7 @@ pub(super) fn estimate_pending_tokens(
                     })
                     .collect();
                 Session::estimate_attachment_projection(&mut content);
+                Session::estimate_shortened_text(turn, &mut content);
                 let item =
                     ResponseItem::from(codex_protocol::models::ResponseInputItem::from(content));
                 estimate_item_token_count(&item)
@@ -136,16 +137,12 @@ pub(super) async fn projected_prompt_pressure(
     pending_token_estimate: PendingTokenEstimate,
     planned_history: &crate::context_manager::ContextManager,
 ) -> Option<ProjectedPromptPressure> {
-    let body_after_prefix = matches!(
-        turn_context.config.model_auto_compact_token_limit_scope,
-        AutoCompactTokenLimitScope::BodyAfterPrefix
-    );
     // Match the composed request policy, including validation, authorization
     // and answer-delivery overlays. The raw model policy cannot match the
     // immutable basis recorded by sampling_attempt.
     let instructions = super::super::policy_base_instructions(turn_context);
-    let (history, auto_compact_window, calibration) =
-        sess.projected_prompt_state(body_after_prefix).await;
+    let (history, auto_compact_window, calibration) = sess.projected_prompt_state().await;
+    let prefill = auto_compact_window.prefill_input_tokens;
     if !history.matches_retirement_source(planned_history)
         || history.reference_context_item() != planned_history.reference_context_item()
     {
@@ -156,9 +153,8 @@ pub(super) async fn projected_prompt_pressure(
         &turn_context.model_info.input_modalities,
     );
     let model = &turn_context.model_info.slug;
-    let scope_limit = turn_context.model_info.auto_compact_body_limit(
-        auto_compact_window.and_then(|window| window.prefill_input_tokens),
-    );
+    let scope_limit = turn_context.model_info.auto_compact_body_limit(prefill);
+
     let calibrated_local_prompt = calibration.estimate(
         model,
         committed_history_tokens.unwrap_or(active_context_tokens)
@@ -197,14 +193,9 @@ pub(super) async fn projected_prompt_pressure(
             // A rewrite can invalidate calibration. If pressure remains,
             // cover both the triggering estimate and the local rewrite cost.
             let calibrated_active = if measured < active { measured.max(bound) } else { active };
-            let scoped = if body_after_prefix {
-                calibrated_active.saturating_sub(auto_compact_window.as_ref()
-                    .and_then(|window| window.prefill_input_tokens)
-                    .unwrap_or(calibrated_active))
-                    .saturating_add(pending_token_estimate.body_growth_tokens)
-            } else {
-                revised
-            };
+            let scoped = calibrated_active
+                .saturating_sub(prefill.unwrap_or(calibrated_active))
+                .saturating_add(pending_token_estimate.body_growth_tokens);
             if turn_context.model_context_window().is_none_or(|limit| revised < limit)
                 && scope_limit.is_none_or(|limit| scoped < limit)
             {
@@ -216,26 +207,16 @@ pub(super) async fn projected_prompt_pressure(
             }
         }
     }
-    let mut auto_compact_scope_tokens = match turn_context.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => total_tokens,
-        AutoCompactTokenLimitScope::BodyAfterPrefix => {
-            let baseline = auto_compact_window
-                .as_ref()
-                .and_then(|window| window.prefill_input_tokens)
-                .unwrap_or(active);
-            active
-                .saturating_sub(baseline)
-                .saturating_add(pending_token_estimate.body_growth_tokens)
-                .max(0)
-        }
-    };
+    let mut auto_compact_scope_tokens = active
+        .saturating_sub(prefill.unwrap_or(active))
+        .saturating_add(pending_token_estimate.body_growth_tokens)
+        .max(0);
     // Once relief is needed, a rewrite loses the measured history anchor.
     // Price pending growth against that local history too, without turning
     // the local estimate into a pressure trigger on a fitting request.
-    if body_after_prefix
-        && (turn_context.model_context_window().is_some_and(|limit| total_tokens >= limit)
-            || scope_limit.is_some_and(|limit| auto_compact_scope_tokens >= limit))
-        && let (Some(local), Some(prefill)) = (committed_history_tokens, auto_compact_window.and_then(|window| window.prefill_input_tokens))
+    if (turn_context.model_context_window().is_some_and(|limit| total_tokens >= limit)
+        || scope_limit.is_some_and(|limit| auto_compact_scope_tokens >= limit))
+        && let (Some(local), Some(prefill)) = (committed_history_tokens, prefill)
     {
         auto_compact_scope_tokens = auto_compact_scope_tokens.max(
             local.saturating_sub(prefill).saturating_add(pending_token_estimate.body_growth_tokens),

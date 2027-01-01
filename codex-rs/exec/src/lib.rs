@@ -143,7 +143,6 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
         json_progress,
         prompt,
         output_schema: output_schema_path,
-        allow_no_prose,
         image_paths,
         config_overrides,
     } = cli;
@@ -176,7 +175,6 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
         prompt,
         images,
         output_schema_path,
-        allow_no_prose,
     )
     .await?;
 

@@ -15,7 +15,6 @@ const STDIN_CLOSE_TAG: &str = "</stdin>";
 pub(super) struct InitialOperation {
     pub(super) items: Vec<UserInput>,
     pub(super) output_schema: Option<Value>,
-    pub(super) allow_no_prose: bool,
 }
 
 enum StdinPromptBehavior {
@@ -63,7 +62,6 @@ pub(super) async fn prepare_initial_operation(
     prompt: Option<String>,
     mut images: Vec<PathBuf>,
     output_schema_path: Option<PathBuf>,
-    allow_no_prose: bool,
 ) -> anyhow::Result<(InitialOperation, String)> {
     let output_schema = load_output_schema(output_schema_path).await?;
     let prompt_text = match command {
@@ -103,7 +101,6 @@ pub(super) async fn prepare_initial_operation(
         InitialOperation {
             items,
             output_schema,
-            allow_no_prose,
         },
         prompt_text,
     ))
