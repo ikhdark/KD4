@@ -18,7 +18,6 @@ pub(super) const ZERO_ENTRY_LIMIT: &str = "bounded directory read limit must be 
 pub(super) fn read_directory_for_walk<'a>(
     path: &'a PathUri,
     max_entries: usize,
-    include_metadata: bool,
 ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
     Box::pin(async move {
         if max_entries == 0 {
@@ -82,7 +81,6 @@ pub(super) fn read_directory_for_walk<'a>(
                 path.as_path(),
                 native_children,
                 max_entries,
-                include_metadata,
                 &cancel,
             )
         })
@@ -117,7 +115,6 @@ fn read_pinned_walk_directory(
     path: &Path,
     native_children: bool,
     max_entries: usize,
-    include_metadata: bool,
     cancel: &CancellationToken,
 ) -> io::Result<ReadDirectoryOutcome<WalkDirectoryEntry>> {
     use windows_sys::Win32::Storage::FileSystem as win32;
@@ -138,15 +135,13 @@ fn read_pinned_walk_directory(
                 is_directory,
                 is_file: !is_directory,
                 is_symlink,
-                details: include_metadata.then(|| {
-                    Box::new(codex_file_system::WalkFileMetadata {
-                        size: info.EndOfFile as u64,
-                        created_at_ms: filetime_to_unix_ms(info.CreationTime),
-                        modified_at_ms: filetime_to_unix_ms(info.LastWriteTime),
-                        readonly: attributes & win32::FILE_ATTRIBUTE_READONLY != 0,
-                        is_symlink,
-                    })
-                }),
+                details: codex_file_system::WalkFileMetadata {
+                    size: info.EndOfFile as u64,
+                    created_at_ms: filetime_to_unix_ms(info.CreationTime),
+                    modified_at_ms: filetime_to_unix_ms(info.LastWriteTime),
+                    readonly: attributes & win32::FILE_ATTRIBUTE_READONLY != 0,
+                    is_symlink,
+                },
             };
             entries.push(walk_directory_entry(
                 path,

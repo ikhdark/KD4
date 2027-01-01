@@ -2,6 +2,7 @@
 
 use codex_exec_server::WalkFilters;
 use codex_exec_server::WalkOptions;
+use codex_file_system::WalkStopReason;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -12,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::FunctionCallError;
+use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
@@ -34,15 +36,13 @@ use response_bound::WalkRecovery;
 use response_bound::bounded_listing_json;
 use response_bound::walk_recovery;
 
-const LISTING_SUMMARY_SCOPE: &str =
-    "Eligible descendants under effective_walk_options, excluding the root and skipped entries/subtrees; logical file bytes counted per path, not allocated storage or unique objects.";
-const LISTING_LINK_POLICY: &str =
-    "Directory links are omitted and never followed; file links count link sizes per path without probing targets.";
-
 pub(crate) struct ListFilesHandler;
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 50_000;
+/// For a listing that the model reads directly. A script gets everything and prints a part.
+const DIRECT_DEPTH: usize = 8;
+const DIRECT_ENTRIES: usize = 2000;
 const MAX_DIRECTORIES: usize = 10_000;
 const MAX_UNREPRESENTABLE_EXAMPLES: usize = 3;
 const MAX_EXAMPLE_URI_BYTES: usize = 512;
@@ -82,8 +82,6 @@ struct ListFilesArgs {
     path_style: PathStyle,
     include_hidden: Option<bool>,
     include_ignored: Option<bool>,
-    include_metadata: Option<bool>,
-    summary_only: Option<bool>,
     #[serde(default)]
     include: Vec<String>,
     #[serde(default)]
@@ -116,8 +114,12 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 Ok(next)
             };
             let more_entries = next_call("max_entries", json!(MAX_ENTRIES))?;
-            let max_depth = args.max_depth.unwrap_or(8).min(MAX_DEPTH);
-            let max_entries = args.max_entries.unwrap_or(2000).min(MAX_ENTRIES);
+            let (default_depth, default_entries) = match invocation.source {
+                ToolCallSource::CodeMode { .. } => (MAX_DEPTH, MAX_ENTRIES),
+                _ => (DIRECT_DEPTH, DIRECT_ENTRIES),
+            };
+            let max_depth = args.max_depth.unwrap_or(default_depth).min(MAX_DEPTH);
+            let max_entries = args.max_entries.unwrap_or(default_entries).min(MAX_ENTRIES);
             // Unfiltered walks list every traversed directory as an entry. Include
             // patterns list only matching files, so entries do not bound traversal.
             let max_directories = if args.include.is_empty() {
@@ -152,10 +154,9 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             let filesystem = environment.environment.get_filesystem();
             let options = WalkOptions {
                 max_depth,
+                depth_is_scope: args.max_depth.is_some_and(|depth| depth <= MAX_DEPTH),
                 max_directories,
                 max_entries,
-                summary_only: args.summary_only.unwrap_or(false),
-                include_metadata: args.include_metadata.unwrap_or(false),
                 prune_hidden_directories: !args.include_hidden.unwrap_or(false),
                 apply_gitignore: !args.include_ignored.unwrap_or(false),
                 filters,
@@ -269,13 +270,10 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                         }
                         return None;
                     };
-                    let mut value = json!({"path": display_path(&entry.path, native.into_string()), "kind": entry.kind});
-                    if options.include_metadata {
-                        if let Some(metadata) = &entry.metadata {
-                            value["metadata"] = json!(metadata);
-                        }
-                    }
-                    Some(value)
+                    Some(json!({
+                        "path": display_path(&entry.path, native.into_string()), "kind": entry.kind,
+                        "metadata": entry.metadata,
+                    }))
                 })
                 .collect::<Vec<_>>();
             if unrepresentable > 0 {
@@ -286,15 +284,14 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                     "diagnostic_uri_examples": diagnostic_uri_examples,
                 }));
             }
-            let complete = !outcome.truncated && errors.is_empty();
+            let errors_empty = errors.is_empty();
+            let complete = !outcome.truncated && errors_empty;
             let mut value = json!({
                 "path": root_native,
                 "effective_walk_options": {
                     "max_depth": options.max_depth,
                     "max_entries": options.max_entries,
                     "max_directories": options.max_directories,
-                    "include_metadata": options.include_metadata,
-                    "summary_only": options.summary_only,
                     "prune_hidden_directories": options.prune_hidden_directories,
                     "filters": options.filters,
                     "max_response_bytes": codex_exec_server::MAX_WALK_RESPONSE_BYTES,
@@ -338,29 +335,27 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             if args.path_style == PathStyle::RootRelative {
                 value["path_style"] = json!("root_relative");
             }
-            if let Some(summary) = &outcome.summary {
-                value["summary"] = json!({
-                    "files": summary.files,
-                    "directories": summary.directories,
-                    "file_bytes": summary.file_bytes,
-                    "entries_examined": summary.entries_examined,
-                    "directories_read": summary.directories_read,
-                    "skipped": summary.skipped,
-                    "totals_complete": complete,
-                    "scope": LISTING_SUMMARY_SCOPE,
-                    "symlink_policy": LISTING_LINK_POLICY,
-                });
-            } else if outcome.gitignored_entries > 0 {
-                // Summaries already report this as summary.skipped.gitignored.
-                value["gitignored_omitted"] = json!(outcome.gitignored_entries);
-            }
+            // Entries that do not fit into the response are counted, but any other cutoff leaves some out.
+            let all_counted = errors_empty
+                && outcome.unexplored_omitted == 0
+                && outcome.unexplored.iter().all(|stop| stop.reason == WalkStopReason::ResponseBytes);
+            let summary = &outcome.summary;
+            value["summary"] = json!({
+                "files": summary.files,
+                "directories": summary.directories,
+                "file_bytes": summary.file_bytes,
+                "entries_examined": summary.entries_examined,
+                "directories_read": summary.directories_read,
+                "skipped": summary.skipped,
+                "totals_complete": all_counted,
+            });
             // Compact display paths won't repair a cutoff in the underlying walk.
             let compact_paths = (!outcome.truncated
                 && args.path_style == PathStyle::CwdRelative
                 && path != *cwd_uri)
                 .then(|| next_call("path_style", json!(PathStyle::RootRelative)))
                 .transpose()?;
-            let serialized = bounded_listing_json(&mut value, &options, compact_paths)?;
+            let serialized = bounded_listing_json(&mut value, compact_paths)?;
             let evidence = crate::tools::context::semantic_evidence_sampling_signal(json!({
                 "source": "list_files",
                 "scope": {"path": value["path"], "walk_options": value["effective_walk_options"]},

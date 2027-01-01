@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::evidence_sequence::pack_evidence_sequence;
 
 const UNEXPLORED_SHAPE: &str = "script: unexplored is an array of {path, reason, ...}";
-const ENTRIES_SHAPE: &str = "script: entries is an array of {path, kind, ...}";
+const ENTRIES_SHAPE: &str = "script: entries is an array of {path, kind, metadata}";
 
 pub(super) fn is_listing_tool(tool: &ToolName) -> bool {
     // The owner of inspect_files' list operation. An MCP tool can reuse the name.
@@ -32,8 +32,35 @@ pub(super) fn compact_listing_cutoffs(raw: &Value) -> Option<Value> {
     listing_table(&raw["unexplored"], table, UNEXPLORED_SHAPE)
 }
 
+fn entries_without_metadata(raw: &Value) -> Option<Vec<Value>> {
+    let entries = raw["entries"].as_array()?.iter().map(|entry| {
+        let mut entry = entry.clone();
+        if let Some(fields) = entry.as_object_mut() {
+            fields.shift_remove("metadata");
+        }
+        entry
+    });
+    Some(entries.collect())
+}
+
+/// Sizes and times of every entry, and how much was scanned, are for the script. A print of them
+/// costs more than the listing itself.
+pub(super) fn without_script_data(printed: &mut Value) {
+    if let Some(entries) = entries_without_metadata(printed) {
+        printed["entries"] = Value::Array(entries);
+    }
+    if let Some(summary) = printed["summary"].as_object_mut() {
+        for field in ["entries_examined", "directories_read"] {
+            summary.shift_remove(field);
+        }
+        if summary["totals_complete"] == true {
+            summary.shift_remove("totals_complete");
+        }
+    }
+}
+
 pub(super) fn compact_listing_entries(raw: &Value) -> Option<Value> {
-    let entries = raw["entries"].as_array()?;
+    let entries = entries_without_metadata(raw)?;
     if !(8..=512).contains(&entries.len()) {
         return None;
     }
@@ -51,41 +78,22 @@ pub(super) fn compact_listing_entries(raw: &Value) -> Option<Value> {
                 })
         }))
     .then_some(root);
-    let mut table = pack_evidence_sequence(entries)?;
+    let mut table = pack_evidence_sequence(&entries)?;
     let columns = table["columns"].as_array()?;
     let path_col = columns.iter().position(|col| col == "path")?;
-    let metadata_col = columns.iter().position(|col| col == "metadata");
     let rows = table["rows"].as_array_mut()?;
-    let metadata = metadata_col
-        .map(|col| rows.iter().map(|row| row[col].clone()).collect::<Vec<_>>())
-        .and_then(|values| pack_evidence_sequence(&values))
-        .and_then(|mut table| {
-            let shared = take_shared_listing_columns(&mut table, &[]);
-            let columns = table["columns"].as_array()?.clone();
-            let rows = table["rows"].as_array()?.clone();
-            Some((columns, rows, shared))
-        });
-    for (index, row) in rows.iter_mut().enumerate() {
+    for row in rows.iter_mut() {
         if let Some(suffix) = base.and_then(|base| row[path_col].as_str()?.strip_prefix(base)) {
             row[path_col] = Value::from(suffix);
-        }
-        if let (Some(col), Some((_, metadata_rows, _))) = (metadata_col, &metadata) {
-            row[col] = metadata_rows[index].clone();
         }
     }
     if let Some(base) = base {
         table["path_prefix"] = Value::from(base);
     }
-    if let Some((columns, _, shared)) = metadata {
-        table["metadata_columns"] = Value::Array(columns);
-        if let Some(shared) = shared {
-            table["metadata_shared"] = shared;
-        }
-    }
-    if let Some(shared) = take_shared_listing_columns(&mut table, &["path", "metadata"]) {
+    if let Some(shared) = take_shared_listing_columns(&mut table, &["path"]) {
         table["shared"] = shared;
     }
-    listing_table(&raw["entries"], table, ENTRIES_SHAPE)
+    listing_table(&Value::Array(entries), table, ENTRIES_SHAPE)
 }
 
 // Label the display before the rows: stored results still expose the original

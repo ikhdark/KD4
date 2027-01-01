@@ -28,8 +28,7 @@ pub enum WalkEntryKind {
 pub struct WalkEntry {
     pub path: PathUri,
     pub kind: WalkEntryKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Box<WalkFileMetadata>>,
+    pub metadata: WalkFileMetadata,
 }
 
 /// A descendant that could not be inspected during a walk.
@@ -84,6 +83,7 @@ pub(super) enum WalkSkip {
     Gitignored,
     HiddenDirectorySubtree,
     DuplicateDirectorySubtree,
+    BelowChosenDepth,
     InaccessibleOrInvalid,
 }
 
@@ -96,6 +96,7 @@ impl WalkSkip {
             Self::Gitignored => "gitignored",
             Self::HiddenDirectorySubtree => "hidden_directory_subtree",
             Self::DuplicateDirectorySubtree => "duplicate_directory_subtree",
+            Self::BelowChosenDepth => "below_chosen_depth",
             Self::InaccessibleOrInvalid => "inaccessible_or_invalid",
         }
     }
@@ -125,9 +126,8 @@ pub struct WalkOutcome {
     /// once and its contents are not examined.
     #[serde(skip_serializing_if = "is_zero")]
     pub gitignored_entries: usize,
-    /// Present for a summary-only walk, including on empty trees.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<WalkSummary>,
+    /// Covers every entry that was examined, also those that did not fit into `entries`.
+    pub summary: WalkSummary,
     pub entries: Vec<WalkEntry>,
     pub errors: Vec<WalkError>,
     /// Whether a traversal budget prevented inspecting all eligible descendants.
@@ -140,9 +140,7 @@ pub struct WalkOutcome {
 }
 
 pub(super) fn record_walk_skip(outcome: &mut WalkOutcome, reason: WalkSkip) {
-    if let Some(summary) = &mut outcome.summary {
-        *summary.skipped.entry(reason.as_str().into()).or_default() += 1;
-    }
+    *outcome.summary.skipped.entry(reason.as_str().into()).or_default() += 1;
 }
 
 pub(crate) fn record_walk_stop(
