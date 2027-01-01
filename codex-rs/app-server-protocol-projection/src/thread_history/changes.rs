@@ -28,7 +28,7 @@ pub struct ThreadHistoryTurnChange {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub duration_ms: Option<i64>,
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
     pub surfaced_result: Option<SurfacedToolResult>,
 }
 

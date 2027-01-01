@@ -53,12 +53,13 @@ impl LocalAgentTaskStore {
         let idle = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(
                 SELECT 1 FROM workspace_actors
-                WHERE workspace_id = ? AND attempt_id = ? AND state <> ?
+                WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ? AND state <> ?
                   AND julianday(json_extract(last_progress_at, '$'))
                       <= julianday(json_extract(?, '$'))
              )",
         )
         .bind(&workspace_id)
+        .bind(task_actor_id(attempt.attempt_id))
         .bind(attempt.attempt_id.to_string())
         .bind(WorkspaceActorState::Terminal.as_str())
         .bind(encode(&no_progress_before)?)

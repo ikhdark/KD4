@@ -144,6 +144,7 @@ struct ModelClientState {
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
     startup_timing: Option<Arc<codex_turn_timing::startup_timing::StartupTimingState>>,
     retained_capture: StdMutex<RetainedRequestCaptureSink>,
+    layout_choices: Arc<crate::client_common::LayoutChoices>,
     /// Answers this thread's requests in process. No account, catalog service or socket is used.
     scripted_model: Option<Arc<dyn scripted_model::ScriptedModel>>,
 }
@@ -346,6 +347,7 @@ impl ModelClient {
                 prompt_context_measurements: Arc::default(),
                 startup_timing: None,
                 retained_capture: StdMutex::default(),
+                layout_choices: Arc::default(),
                 scripted_model: None,
             }),
             models_manager: None,
@@ -355,6 +357,11 @@ impl ModelClient {
     pub fn with_models_manager(mut self, manager: SharedModelsManager) -> Self {
         self.models_manager = Some(manager);
         self
+    }
+
+    /// Give this to every prompt of the thread.
+    pub fn layout_choices(&self) -> Arc<crate::client_common::LayoutChoices> {
+        Arc::clone(&self.state.layout_choices)
     }
 
     /// Synchronous scheduling hint; the dial rechecks the resolved auth snapshot.

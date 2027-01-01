@@ -169,7 +169,7 @@ impl RolloutRecordDecoder {
                         _ => unreachable!("only terminal events lend measurement evidence"),
                     };
                     if let Some(timing) = timing {
-                        timing.measurement_evidence = Some(evidence);
+                        std::sync::Arc::make_mut(timing).measurement_evidence = Some(evidence);
                     }
                 }
                 // Use the FIRST SessionMeta encountered in the file as the canonical

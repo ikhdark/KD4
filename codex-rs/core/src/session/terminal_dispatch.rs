@@ -125,7 +125,7 @@ impl Session {
             let execution_outcome = outcome.execution_label();
             // Close the native accepted-tool inventory only for a new append.
             // Recovery reuses the original record, including its evidence.
-            if persist && let Some(timing) = timing.as_mut() {
+            if persist && let Some(timing) = timing.as_mut().map(Arc::make_mut) {
                 let mut summary = review::snapshot(timing, review_outcome, &turn_context.sub_id);
                 if let Some(ledger) = turn_context.extension_data.get::<codex_verification::ledger::Ledger>() {
                     summary["behavioralEvidence"] = ledger.summary();
@@ -145,7 +145,7 @@ impl Session {
                 outcome,
                 persist,
             );
-            if let Some(execution) = timing.as_mut()
+            if let Some(execution) = timing.as_mut().map(Arc::make_mut)
                 .and_then(|timing| timing.performance_observations.as_mut())
                 .and_then(|packet| packet.get_mut("execution"))
                 .filter(|execution| execution.is_object())
@@ -211,8 +211,7 @@ impl Session {
                 EventMsg::TurnAborted(event) => &mut event.timing,
                 _ => unreachable!("{TERMINAL_EVENTS_ONLY}"),
             };
-            let assessment = timing
-                .get_or_insert_with(Default::default)
+            let assessment = Arc::make_mut(timing.get_or_insert_with(Default::default))
                 .completion_assessment
                 .get_or_insert_with(Default::default);
             let already_reported = assessment

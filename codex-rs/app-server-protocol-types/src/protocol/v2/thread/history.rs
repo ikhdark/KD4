@@ -228,7 +228,7 @@ pub struct Turn {
     /// Immutable wall-clock profile persisted at the terminal turn boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
     /// Authoritative typed tool result surfaced when the turn terminalized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

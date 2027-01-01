@@ -25,6 +25,7 @@ impl Session {
         environments: TurnEnvironmentSnapshot,
         git_metadata_source: Option<GitWorkspaceMetadataSource>,
         sub_id: String,
+        layout_choices: Arc<crate::client_common::LayoutChoices>,
     ) -> TurnContext {
         let configured_reasoning_effort =
             session_configuration.model_reasoning_effort.clone();
@@ -95,6 +96,7 @@ impl Session {
             pending_post_tool_contexts: Arc::new(Mutex::new(HashMap::new())),
             interventions: Default::default(),
             turn_timing_state: Arc::new(TurnTimingState::default()),
+            layout_choices,
             tool_call_acceptance: Arc::new(crate::state::ToolCallAcceptanceGate::default()),
             durable_history_completed_commits: Arc::new(Mutex::new(HashSet::new())),
             terminal_error: Arc::new(Mutex::new(None)),
@@ -257,6 +259,7 @@ impl Session {
             turn_environments,
             git_metadata_source,
             sub_id,
+            self.services.model_client.layout_choices(),
         );
         turn_context.inherited_service_tier = inherited_service_tier;
         // The question of a worker reaches the user through the client of its root.

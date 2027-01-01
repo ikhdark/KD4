@@ -27,12 +27,13 @@ impl LocalAgentTaskStore {
         let updated = sqlx::query(
             "UPDATE workspace_actors
              SET nudge_sent_at = ?
-             WHERE workspace_id = ? AND attempt_id = ? AND state <> ?
+             WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ? AND state <> ?
                AND julianday(json_extract(last_progress_at, '$')) <= julianday(json_extract(?, '$'))
                AND nudge_sent_at IS NULL",
         )
         .bind(encode(&reserved_at)?)
         .bind(workspace_id)
+        .bind(task_actor_id(attempt.attempt_id))
         .bind(attempt.attempt_id.to_string())
         .bind(WorkspaceActorState::Terminal.as_str())
         .bind(encode(&no_progress_before)?)
@@ -58,9 +59,10 @@ impl LocalAgentTaskStore {
         let updated = sqlx::query(
             "UPDATE workspace_actors
              SET nudge_sent_at = NULL
-             WHERE workspace_id = ? AND attempt_id = ? AND nudge_sent_at = ?",
+             WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ? AND nudge_sent_at = ?",
         )
         .bind(workspace_id)
+        .bind(task_actor_id(attempt.attempt_id))
         .bind(attempt.attempt_id.to_string())
         .bind(encode(&reserved_at)?)
         .execute(&mut *transaction)
@@ -78,13 +80,16 @@ impl LocalAgentTaskStore {
             "SELECT EXISTS(
                 SELECT 1 FROM agent_task_bindings b
                 JOIN attempts t ON t.attempt_id = b.attempt_id AND t.assignment_id = b.assignment_id
-                JOIN workspace_actors w ON w.attempt_id = b.attempt_id
+                JOIN assignment_repositories r ON r.assignment_id = b.assignment_id
+                JOIN workspace_actors w ON w.workspace_id = r.workspace_id
+                    AND w.actor_id = ? AND w.attempt_id = b.attempt_id
                 WHERE b.assignment_id = ? AND b.attempt_id = ? AND b.thread_id IS ?
                     AND b.root_session_id = ? AND b.agent_path = ? AND t.state = ?
                     AND w.state <> ? AND w.nudge_sent_at = ?
                     AND NOT EXISTS(SELECT 1 FROM pending_terminal_outcomes p WHERE p.attempt_id = b.attempt_id)
             )",
         )
+        .bind(task_actor_id(binding.attempt_id))
         .bind(binding.assignment_id.to_string())
         .bind(binding.attempt_id.to_string())
         .bind(&binding.thread_id)

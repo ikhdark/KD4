@@ -70,7 +70,7 @@ impl Library {
 
     /// Whether it holds the file, whose package makes a library of the name `own`. None without a list,
     /// where only the build that wrote it can tell.
-    pub(super) fn holds(&self, edit: &Edit, sources: &mut Sources, own: Option<&str>) -> Option<bool> {
+    pub(super) fn holds(&self, edit: &Edit, sources: &Sources, own: Option<&str>) -> Option<bool> {
         if let Some(listed) = &self.listed {
             return Some(sources.lists((self.path.clone(), self.written), listed, edit));
         }

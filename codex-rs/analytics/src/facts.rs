@@ -113,7 +113,7 @@ pub use codex_turn_timing::TurnProfile;
 pub struct TurnProfileFact {
     pub turn_id: String,
     pub profile: TurnProfile,
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -230,7 +230,7 @@ pub(crate) enum AnalyticsNotification {
         started_at: Option<i64>,
         completed_at: Option<i64>,
         duration_ms: Option<i64>,
-        timing: Option<Box<TurnTiming>>,
+        timing: Option<std::sync::Arc<TurnTiming>>,
         timing_completed_at_ms: Option<i64>,
     },
     ToolStarted {

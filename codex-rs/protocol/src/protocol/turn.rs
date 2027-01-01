@@ -91,7 +91,7 @@ pub struct TurnCompleteEvent {
     pub time_to_first_token_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<Box<TurnTiming>>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -123,7 +123,7 @@ pub struct TurnAbortedEvent {
     pub duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<Box<TurnTiming>>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, JsonSchema, TS)]

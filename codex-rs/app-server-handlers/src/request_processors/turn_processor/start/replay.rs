@@ -93,7 +93,7 @@ impl TurnRequestProcessor {
                     turn_completion_outcome(event.error.map(turn_error_from_event), earlier_error);
                 turn.completed_at = event.completed_at;
                 turn.duration_ms = event.duration_ms;
-                turn.timing = event.timing.map(|timing| *timing);
+                turn.timing = event.timing;
                 turn.surfaced_result = event.surfaced_result;
             }
             Some(codex_protocol::protocol::EventMsg::TurnAborted(event)) => {
@@ -106,7 +106,7 @@ impl TurnRequestProcessor {
                 }
                 turn.completed_at = event.completed_at;
                 turn.duration_ms = event.duration_ms;
-                turn.timing = event.timing.map(|timing| *timing);
+                turn.timing = event.timing;
             }
             _ if active.is_some() || thread.active_turn_id().await.as_deref() == Some(turn_id) => {}
             _ => return Err(invalid_request("the original submission outcome is uncertain; it was not executed again")),

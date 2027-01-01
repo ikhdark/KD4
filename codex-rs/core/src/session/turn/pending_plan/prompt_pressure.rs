@@ -184,6 +184,7 @@ pub(super) async fn projected_prompt_pressure(
         let prompt = crate::client_common::Prompt {
             input: prepared.shared_items(),
             replay_snapshot: Some(prepared.sampling_replay_snapshot()),
+            layout_choices: std::sync::Arc::clone(&turn_context.layout_choices),
             base_instructions: instructions.text.as_str().into(),
             tools: router.model_visible_schemas(),
             output_schema: turn_context.final_output_json_schema.as_ref()

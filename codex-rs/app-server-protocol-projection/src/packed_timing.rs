@@ -1,5 +1,7 @@
 //! Owns the compact form of a finished turn's timing that loaded threads keep in memory.
 
+use std::sync::Arc;
+
 use codex_app_server_protocol_types::TurnTiming;
 
 const LEVEL: i32 = 1;
@@ -11,26 +13,27 @@ pub struct PackedTiming(Form);
 enum Form {
     Packed(Vec<u8>),
     /// A timing that could not be packed, which no reader may lose.
-    Decoded(Box<TurnTiming>),
+    Decoded(Arc<TurnTiming>),
 }
 
 impl PackedTiming {
-    pub fn new(timing: &TurnTiming) -> Self {
+    pub fn new(timing: &Arc<TurnTiming>) -> Self {
         Self(match pack(timing) {
             Ok(packed) => Form::Packed(packed),
             Err(error) => {
                 tracing::debug!(%error, "keeping a turn timing unpacked");
-                Form::Decoded(Box::new(timing.clone()))
+                Form::Decoded(Arc::clone(timing))
             }
         })
     }
 
-    pub fn timing(&self) -> Option<TurnTiming> {
+    pub fn timing(&self) -> Option<Arc<TurnTiming>> {
         match &self.0 {
             Form::Packed(packed) => unpack(packed)
                 .inspect_err(|error| tracing::warn!(%error, "a packed turn timing is unreadable"))
-                .ok(),
-            Form::Decoded(timing) => Some(timing.as_ref().clone()),
+                .ok()
+                .map(Arc::new),
+            Form::Decoded(timing) => Some(Arc::clone(timing)),
         }
     }
 }

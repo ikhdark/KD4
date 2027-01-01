@@ -109,7 +109,7 @@ impl ThreadHistoryBuilder {
         turn.completed_at = payload.completed_at;
         turn.duration_ms = payload.duration_ms;
         turn.timing = (!self.omit_page_payloads && !self.omit_view_timing)
-            .then(|| payload.timing.as_deref().cloned())
+            .then(|| payload.timing.clone())
             .flatten();
         turn.surfaced_result = None;
         // A process loss can bypass the core paired-lifecycle close. Mirror
@@ -170,7 +170,7 @@ impl ThreadHistoryBuilder {
         turn.completed_at = payload.completed_at;
         turn.duration_ms = payload.duration_ms;
         turn.timing = (!self.omit_page_payloads && !self.omit_view_timing)
-            .then(|| payload.timing.as_deref().cloned())
+            .then(|| payload.timing.clone())
             .flatten();
         turn.surfaced_result = (!self.omit_page_payloads)
             .then(|| payload.surfaced_result.clone())

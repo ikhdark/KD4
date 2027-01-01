@@ -134,6 +134,7 @@ use workspace_actors::finish_task_actor;
 use workspace_actors::move_actor_to_attempt_tx;
 use workspace_actors::record_actor_progress_tx;
 use workspace_actors::record_actor_validation_tx;
+use workspace_actors::task_actor_id;
 
 // Keep the original tracing filter target across the local store modules.
 const LOCAL_TRACE_TARGET: &str = module_path!();

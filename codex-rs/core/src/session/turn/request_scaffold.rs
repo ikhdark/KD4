@@ -409,6 +409,7 @@ pub(super) fn build_projected_prompt_from_scaffold(
         input,
         replay_snapshot: Some(prepared.sampling_replay_snapshot()),
         formatted_inputs: Default::default(),
+        layout_choices: Arc::clone(&step_context.turn.layout_choices),
         stable_context_manifest: scaffold
             .manifest(resolved_scaffold.locally_reused)
             .clone()

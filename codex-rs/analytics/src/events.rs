@@ -229,7 +229,7 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) pending_input: Option<u32>,
     pub(crate) stop_hook: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) timing: Option<TurnTiming>,
+    pub(crate) timing: Option<std::sync::Arc<TurnTiming>>,
     pub(crate) duration_ms: Option<u64>,
     pub(crate) started_at: Option<u64>,
     pub(crate) completed_at: Option<u64>,

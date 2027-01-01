@@ -168,10 +168,13 @@ pub struct BackgroundTerminalInfo {
 impl CodexThread {
     pub(crate) fn new(
         codex: Codex,
-        session_configured: SessionConfiguredEvent,
+        mut session_configured: SessionConfiguredEvent,
         rollout_path: Option<PathBuf>,
         session_source: SessionSource,
     ) -> Self {
+        // The replayed events belong to the startup event. This handle lives as long as the
+        // thread and is copied by every status read, so it must not hold the history again.
+        session_configured.initial_messages = None;
         let created_at = chrono::Utc::now().timestamp();
         let listed_status = std::sync::Mutex::new(ListedStatusObservation {
             receiver: codex.agent_status.clone(),

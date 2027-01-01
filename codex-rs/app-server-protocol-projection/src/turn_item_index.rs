@@ -3,6 +3,7 @@
 mod pages;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::Turn;
@@ -177,7 +178,7 @@ impl TurnItemIndex {
         self.turns.insert(turn.id.clone(), turn);
     }
 
-    fn store_timing(&mut self, turn_id: &str, timing: Option<codex_app_server_protocol_types::TurnTiming>) {
+    fn store_timing(&mut self, turn_id: &str, timing: Option<Arc<codex_app_server_protocol_types::TurnTiming>>) {
         match timing {
             Some(timing) => {
                 self.timings.insert(turn_id.to_owned(), PackedTiming::new(&timing));

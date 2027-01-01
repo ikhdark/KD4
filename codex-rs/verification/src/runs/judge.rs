@@ -28,6 +28,7 @@ use super::modules::C;
 use super::names::file_key;
 use super::program::Holds;
 use super::program::Program;
+use super::program::Scripts;
 use super::program::Sources;
 
 /// What a decision about several files works with.
@@ -36,7 +37,8 @@ pub(super) struct Case<'a> {
     pub(super) runs: &'a [Started<'a>],
     /// Only full and partial builds, grouped by command in the snapshot's original order.
     compilers: Vec<(usize, &'a Process)>,
-    sources: &'a mut Sources,
+    sources: &'a Sources,
+    scripts: Scripts,
     /// The names of the edited files that a program can load when it runs.
     names: BTreeSet<String>,
     /// Resolve each folder and package once per decision. Links and manifests can change between decisions.
@@ -321,7 +323,7 @@ impl Started<'_> {
 
     /// Whether the program holds the edited file as it is now. None if it has nothing to do with it.
     fn holds(&self, program: &Program, run: &Run, edit: &Edit, case: &mut Case<'_>) -> Option<Result<(), Miss>> {
-        let contained = match case.sources.held(program, edit) {
+        let contained = match case.sources.held(program, edit, &mut case.scripts) {
             Holds::Current => Some(Ok(())),
             Holds::Older => Some(Err(Miss::Outdated)),
             Holds::Nothing => None,
@@ -372,10 +374,9 @@ impl<'a> Case<'a> {
     pub(super) fn new(
         commands: &'a VecDeque<Command>,
         runs: &'a [Started<'a>],
-        sources: &'a mut Sources,
+        sources: &'a Sources,
         names: BTreeSet<String>,
     ) -> Self {
-        sources.decide_anew();
         let mut compilers = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             for process in &command.processes {
@@ -384,7 +385,7 @@ impl<'a> Case<'a> {
                 }
             }
         }
-        Self { commands, runs, compilers, sources, names, folders: BTreeMap::new(), libraries: BTreeMap::new(), used: BTreeMap::new() }
+        Self { commands, runs, compilers, sources, scripts: Scripts::default(), names, folders: BTreeMap::new(), libraries: BTreeMap::new(), used: BTreeMap::new() }
     }
 
     fn folder_key(&mut self, folder: &Path) -> &String {

@@ -70,7 +70,7 @@ impl StoredTerminal {
                     time_to_first_token_ms: event.time_to_first_token_ms,
                     timing: None,
                 }),
-                event.timing.as_deref(),
+                event.timing.as_ref(),
             ),
             EventMsg::TurnAborted(event) => (
                 EventMsg::TurnAborted(TurnAbortedEvent {
@@ -80,7 +80,7 @@ impl StoredTerminal {
                     duration_ms: event.duration_ms,
                     timing: None,
                 }),
-                event.timing.as_deref(),
+                event.timing.as_ref(),
             ),
             event => (event.clone(), None),
         };
@@ -92,7 +92,7 @@ impl StoredTerminal {
         if let EventMsg::TurnComplete(TurnCompleteEvent { timing, .. })
         | EventMsg::TurnAborted(TurnAbortedEvent { timing, .. }) = &mut event
         {
-            *timing = self.timing.as_ref().and_then(PackedTiming::timing).map(Box::new);
+            *timing = self.timing.as_ref().and_then(PackedTiming::timing);
         }
         event
     }

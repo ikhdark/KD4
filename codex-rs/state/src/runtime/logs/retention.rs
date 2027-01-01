@@ -20,6 +20,11 @@ const LOG_PARTITION_SIZE_LIMIT_BYTES: i64 = 10 * 1024 * 1024;
 
 const LOG_PARTITION_ROW_LIMIT: i64 = 1_000;
 
+// Ranking reads every row of a partition. Starting it only at a quarter over a
+// cap, and then trimming back to the cap, spreads that read over many inserts;
+// a partition sitting exactly at its cap would otherwise be ranked per flush.
+const LOG_PARTITION_TRIM_SLACK_DIVISOR: i64 = 4;
+
 const LOG_RETENTION_DAYS: i64 = 10;
 
 const MAX_PENDING_RETENTION_KEYS: usize = 256;
@@ -101,6 +106,16 @@ impl LogPartition {
             Self::Thread => "thread_id IS NOT NULL",
             Self::Process => "thread_id IS NULL AND process_uuid IS NOT NULL",
             Self::NullProcess => "thread_id IS NULL AND process_uuid IS NULL",
+        }
+    }
+
+    /// The index that holds one partition's rows together, newest first.
+    /// SQLite keeps no statistics here and would otherwise satisfy
+    /// `thread_id IS NULL` first, reading the rows of every threadless process.
+    fn chronology_index(self) -> &'static str {
+        match self {
+            Self::Thread => "idx_logs_thread_id_ts",
+            Self::Process | Self::NullProcess => "idx_logs_process_uuid_threadless_ts",
         }
     }
 }
@@ -357,48 +372,35 @@ impl StateRuntime {
         after: Option<&str>,
         through: Option<String>,
     ) -> anyhow::Result<Option<(BTreeSet<String>, String)>> {
+        // Triggers keep one indexed usage row per live partition, so finding
+        // the next keys costs nothing per log row.
         let pool = &self.logs_pool;
-        let key = partition.key();
-        let predicate = partition.predicate();
         let through = match through {
             Some(through) => through,
             None => {
-                let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
-                query
-                    .push(key)
-                    .push(" FROM logs WHERE ")
-                    .push(predicate)
-                    .push(" ORDER BY ")
-                    .push(key)
-                    .push(" DESC LIMIT 1");
-                let Some(through) = query
-                    .build_query_scalar::<String>()
-                    .fetch_optional(pool)
-                    .await?
-                else {
+                let last = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT MAX(partition_key) FROM log_partition_usage WHERE kind = ?",
+                )
+                .bind(partition.kind())
+                .fetch_one(pool)
+                .await?;
+                let Some(last) = last else {
                     return Ok(None);
                 };
-                through
+                last
             }
         };
-        // Index-seek successive distinct keys; a large single partition must
-        // not turn discovery of the next partition into a scan over its rows.
-        let mut page = QueryBuilder::<Sqlite>::new("WITH RECURSIVE keys(key) AS (SELECT (");
-        let seek = format!("SELECT {key} FROM logs WHERE {predicate} AND {key} <= ");
-        page.push(&seek).push_bind(&through);
+        let mut page = QueryBuilder::<Sqlite>::new(
+            "SELECT partition_key FROM log_partition_usage WHERE kind = ",
+        );
+        page.push_bind(partition.kind())
+            .push(" AND partition_key <= ")
+            .push_bind(&through);
         if let Some(after) = after {
-            page.push(" AND ").push(key).push(" > ").push_bind(after);
+            page.push(" AND partition_key > ").push_bind(after);
         }
-        page.push(" ORDER BY ").push(key).push(" LIMIT 1) UNION ALL SELECT (");
-        page.push(&seek)
-            .push_bind(&through)
-            .push(" AND ")
-            .push(key)
-            .push(" > keys.key ORDER BY ")
-            .push(key)
-            .push(" LIMIT 1) FROM keys WHERE key IS NOT NULL LIMIT ")
-            .push_bind(RETENTION_QUERY_KEY_BATCH as i64)
-            .push(") SELECT key FROM keys WHERE key IS NOT NULL");
+        page.push(" ORDER BY partition_key LIMIT ")
+            .push_bind(RETENTION_QUERY_KEY_BATCH as i64);
         let keys: BTreeSet<String> = page
             .build_query_scalar::<String>()
             .fetch_all(pool)
@@ -537,8 +539,8 @@ async fn plan_log_partition_size(
     let mut tx = pool.begin().await?;
     let usage = load_partition_usage(&mut tx, partition, keys).await?;
     let over_limit = usage.iter()
-        .filter(|row| row.estimated_bytes > LOG_PARTITION_SIZE_LIMIT_BYTES
-            || row.ordinary_rows > LOG_PARTITION_ROW_LIMIT)
+        .filter(|row| exceeds_trim_slack(row.estimated_bytes, LOG_PARTITION_SIZE_LIMIT_BYTES)
+            || exceeds_trim_slack(row.ordinary_rows, LOG_PARTITION_ROW_LIMIT))
         .map(|row| row.partition_key.as_str())
         .collect::<Vec<_>>();
     if over_limit.is_empty() {
@@ -557,8 +559,9 @@ WITH ranked AS (
         SUM(target != 'codex_core::tools::execution_phase' AND estimated_bytes <= "#)
         .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
         .push(r#") OVER chronology AS kept_ordinary_rows
-    FROM logs
-    WHERE "#)
+    FROM logs INDEXED BY "#)
+        .push(partition.chronology_index())
+        .push(" WHERE ")
         .push(partition.predicate());
     if partition != LogPartition::NullProcess {
         query.push(" AND ").push(key).push(" IN (SELECT value FROM json_each(")
@@ -581,6 +584,10 @@ SELECT id FROM ranked WHERE estimated_bytes > "#)
     let candidates = query.build_query_scalar().fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok((usage, candidates))
+}
+
+fn exceeds_trim_slack(used: i64, limit: i64) -> bool {
+    used > limit + limit / LOG_PARTITION_TRIM_SLACK_DIVISOR
 }
 
 async fn apply_log_partition_size_plan(

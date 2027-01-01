@@ -184,7 +184,7 @@ pub struct Judgement {
 pub struct Runs {
     commands: Mutex<VecDeque<Command>>,
     network: Mutex<Network>,
-    sources: Mutex<Sources>,
+    sources: Sources,
     /// What the browser of a tool shows, if its server keeps that up to date.
     open_page: Mutex<Option<visit::Target>>,
 }
@@ -339,11 +339,10 @@ impl Runs {
         }
         let commands = &self.commands().clone();
         let runs = judge::ordered_runs(commands);
-        let sources = &mut *self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         let loadable = edits.iter().filter(|edit| !edit.is_compiled() && !edit.deleted);
         let names: BTreeSet<String> =
             loadable.filter_map(|edit| Some(edit.path.file_name()?.to_string_lossy().into_owned())).collect();
-        let mut case = Case::new(commands, &runs, sources, names);
+        let mut case = Case::new(commands, &runs, &self.sources, names);
         let mut judgement = Judgement::default();
         for mut edit in edits {
             // The layout of a source changes nothing that it does.

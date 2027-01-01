@@ -167,9 +167,10 @@ impl LocalAgentTaskStore {
         }
         let actor_row = sqlx::query(
             "SELECT state, last_progress_at, lease_expires_at, nudge_sent_at FROM workspace_actors
-             WHERE workspace_id = ? AND attempt_id = ?",
+             WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ?",
         )
         .bind(&assignment.workspace_id)
+        .bind(task_actor_id(current_attempt.attempt_id))
         .bind(current_attempt.attempt_id.to_string())
         .fetch_optional(&mut *transaction)
         .await?;

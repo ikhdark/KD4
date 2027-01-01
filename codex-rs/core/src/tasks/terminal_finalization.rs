@@ -281,6 +281,7 @@ impl Session {
                 turn_context.agent_task_binding.get().is_some_and(Option::is_some),
             );
         }
+        let timing = Arc::new(timing);
         if finalization
             .permit
             .as_ref()
@@ -291,7 +292,7 @@ impl Session {
                 .track_turn_profile(TurnProfileFact {
                     turn_id: turn_context.sub_id.clone(),
                     profile: timing_snapshot.sampling_profile.clone(),
-                    timing: Some(timing.clone()),
+                    timing: Some(Arc::clone(&timing)),
                 });
         }
         let ending = match abort_reason.clone() {
@@ -396,6 +397,7 @@ impl Session {
             turn_context.attach_provider_interruption(timing);
         })
         .await;
+        let timing = Arc::new(timing);
         let ending = match finalization.abort_reason.clone() {
             Some(reason) => TurnEnding::Aborted(reason),
             None => {

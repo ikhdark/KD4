@@ -138,7 +138,7 @@ fn unfinished_turn_boundary_items(
             reason: TurnAbortReason::ProcessLost,
             completed_at: None,
             duration_ms: None,
-            timing: Some(Box::new(timing)),
+            timing: Some(Arc::new(timing)),
         },
     )));
     items

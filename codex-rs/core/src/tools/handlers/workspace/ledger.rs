@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use codex_apply_patch::AppliedPatchDelta;
 use codex_utils_path_uri::PathUri;
+use futures::TryStreamExt;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
@@ -68,9 +69,12 @@ async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
     Ok(db)
 }
 
+// Older builds stored the whole texts of a file before its stamp and endpoint, up to tens of
+// megabytes a row, and SQLite reads through them to reach either. No row below the newest edit that
+// is an hour too old is asked for its stamp. The hour keeps edits from before a clock was set back.
 async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
     let mut events = Vec::new();
-    for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-900 AND seq>coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0) ORDER BY seq DESC LIMIT 8")
+    for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-900 AND seq>max(coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0),coalesce((SELECT seq FROM mutations WHERE stamp<unixepoch()-4500 ORDER BY seq DESC LIMIT 1),0)) ORDER BY seq DESC LIMIT 8")
         .bind(path).bind(owner).bind(path).bind(owner).fetch_all(db).await?{
         let parent:Option<String>=r.get(1);
         events.push(json!({"session":r.get::<String,_>(0),"parent":parent,"relation":if parent.as_deref()==Some(owner){"child"}else{"sibling"},"turn":r.get::<String,_>(2),"pre":r.get::<Option<String>,_>(3),"post":r.get::<Option<String>,_>(4)}));
@@ -88,6 +92,8 @@ async fn reader(home: &Path) -> Option<SqlitePool> {
             SqliteConnectOptions::new()
                 .filename(location(home))
                 .read_only(true)
+                // `left_by` stops early. Do not read rows ahead of it.
+                .row_buffer_size(1)
                 .busy_timeout(Duration::from_millis(50)),
         )
         .await
@@ -213,20 +219,22 @@ fn time(stamp: i64) -> SystemTime {
 /// the state was stored, and edits after that say nothing about it. Without it the state is the one on
 /// disk: if the newest edit did not leave that, nobody recorded who did.
 async fn left_by(db: &SqlitePool, root: &str, state: &State, stored_at: Option<i64>) -> sqlx::Result<LeftBy> {
-    let rows = sqlx::query_as::<_, (String, Option<String>, Content, Content, i64, Option<String>)>(
+    let mut rows = sqlx::query_as::<_, (String, Option<String>, Content, Content, i64, Option<String>)>(
         "SELECT owner,parent,pre,post,stamp,endpoint FROM mutations WHERE path=? ORDER BY seq DESC LIMIT ?",
     )
     .bind(key(&state.path))
     .bind(MAX_CHAIN)
-    .fetch_all(db)
-    .await?;
+    .fetch(db);
     let is_later = |stamp: i64, after: &Content| {
         stored_at.is_some_and(|stored| stamp > stored || stamp == stored && *after != state.content)
     };
-    let mut rows = rows.into_iter().skip_while(|(_, _, _, after, stamp, _)| is_later(*stamp, after)).peekable();
+    let mut next = rows.try_next().await?;
+    while next.as_ref().is_some_and(|(_, _, _, after, stamp, _)| is_later(*stamp, after)) {
+        next = rows.try_next().await?;
+    }
     let mut content = state.content.clone();
     let mut until = None;
-    while let Some((owner, parent, before, after, stamp, endpoint)) = rows.next() {
+    while let Some((owner, parent, before, after, stamp, endpoint)) = next {
         // An endpoint that was not captured cannot continue the chain.
         if endpoint.is_none() || after != content {
             break;
@@ -237,9 +245,10 @@ async fn left_by(db: &SqlitePool, root: &str, state: &State, stored_at: Option<i
         }
         let since = time(stamp);
         (content, until) = (before, Some(since));
+        next = rows.try_next().await?;
         // The same content can also have come back, after somebody had changed what the edit left.
         let is_reached = state.since.as_ref().is_some_and(|(earlier, at)| {
-            let older = rows.peek().map(|(.., stamp, _)| time(*stamp));
+            let older = next.as_ref().map(|(.., stamp, _)| time(*stamp));
             *earlier == content && at.is_none_or(|at| older.is_none_or(|older| older <= at))
         });
         if is_reached {
@@ -334,8 +343,13 @@ pub(in crate::tools::handlers) async fn record(
             if let (Some(end), Some(uri)) = (&pre, &endpoint) {
                 let mut cursor = end.clone();
                 let mut writers = Vec::new();
+                // Both endpoints come from the index, never from behind the texts of an older build.
                 for r in sqlx::query(
-                    "SELECT owner,pre,post,endpoint FROM mutations WHERE endpoint=? OR (endpoint IS NULL AND path=?) ORDER BY seq DESC LIMIT 64",
+                    "SELECT owner,pre,post,endpoint,seq FROM mutations INDEXED BY endpoint_history WHERE endpoint=?
+                     UNION ALL
+                     SELECT owner,pre,post,NULL,seq FROM mutations m INDEXED BY history WHERE path=?
+                       AND EXISTS(SELECT 1 FROM mutations n INDEXED BY endpoint_history WHERE n.endpoint IS NULL AND n.seq=m.seq)
+                     ORDER BY seq DESC LIMIT 64",
                 )
                 .bind(uri.as_str())
                 .bind(&p)

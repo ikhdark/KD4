@@ -138,6 +138,8 @@ pub struct TurnContext {
     pub(crate) pending_post_tool_contexts: Arc<Mutex<HashMap<String, PendingToolContext>>>,
     pub(crate) interventions: codex_verification::intervention::Interventions,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
+    /// The thread's, for every prompt this turn formats.
+    pub(crate) layout_choices: Arc<crate::client_common::LayoutChoices>,
     pub(crate) tool_call_acceptance: Arc<crate::state::ToolCallAcceptanceGate>,
     /// Remembers completed ordered-history commit retry keys for this turn only.
     pub(crate) durable_history_completed_commits: Arc<Mutex<HashSet<String>>>,

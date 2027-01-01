@@ -294,7 +294,7 @@ pub struct TurnCompletedNotification {
     pub turn: Turn,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<std::sync::Arc<TurnTiming>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub surfaced_result: Option<SurfacedToolResult>,

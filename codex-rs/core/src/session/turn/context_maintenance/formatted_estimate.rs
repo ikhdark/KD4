@@ -27,6 +27,7 @@ impl FormattedEstimate {
         let prompt = Prompt {
             input,
             replay_snapshot: Some(history.sampling_replay_snapshot()),
+            layout_choices: std::sync::Arc::clone(&turn.layout_choices),
             ..Default::default()
         };
         let history_tokens = prompt.formatted_admission_view().history_iter()

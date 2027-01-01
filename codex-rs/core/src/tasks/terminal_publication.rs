@@ -160,8 +160,7 @@ impl Session {
                 EventMsg::TurnAborted(event) => &mut event.timing,
                 _ => unreachable!("{TERMINAL_EVENTS_ONLY}"),
             };
-            timing
-                .get_or_insert_with(Default::default)
+            Arc::make_mut(timing.get_or_insert_with(Default::default))
                 .completion_assessment
                 .get_or_insert_with(Default::default)
                 .verification_gaps

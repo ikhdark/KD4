@@ -9,6 +9,10 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::PoisonError;
 use std::time::SystemTime;
 
 use super::crates::Unused;
@@ -127,43 +131,51 @@ struct Named {
     found: BTreeSet<String>,
 }
 
+type Kept<T> = Mutex<BTreeMap<State, Arc<T>>>;
+
+/// Holds the map only to find the entry. To fill one can take long, and only those who need the same
+/// program wait for it.
+fn entry<T: Default>(kept: &Kept<T>, of: State) -> Arc<T> {
+    Arc::clone(kept.lock().unwrap_or_else(PoisonError::into_inner).entry(of).or_default())
+}
+
 /// What the program files of a session hold. Each is read once for as long as it stays the same.
 #[derive(Default)]
 pub(super) struct Sources {
-    named: BTreeMap<State, Named>,
+    named: Kept<Mutex<Named>>,
     /// What a program of Cargo does not use, where that can be told.
-    unused: BTreeMap<State, Option<Unused>>,
+    unused: Kept<OnceLock<Option<Unused>>>,
     /// The keys of the sources that a list names, once one of them was needed.
-    listed: BTreeMap<State, BTreeSet<String>>,
+    listed: Kept<OnceLock<BTreeSet<String>>>,
     /// The keys of the folders of such sources.
-    folders: BTreeMap<PathBuf, String>,
-    /// What the build script of each package names. It can change between two decisions.
-    scripts: BTreeMap<PathBuf, Option<Words>>,
+    folders: Mutex<BTreeMap<PathBuf, String>>,
 }
 
-impl Sources {
-    /// Forget what only holds for one decision.
-    pub(super) fn decide_anew(&mut self) {
-        self.scripts.clear();
-    }
+/// What the build script of each package names. It can change between two decisions, so every
+/// decision has its own.
+#[derive(Default)]
+pub(super) struct Scripts(BTreeMap<PathBuf, Option<Words>>);
 
+impl Scripts {
     /// Whether the build script of a listed package names the file or a folder on the way to it. Cargo
     /// does not see what a script compiles or reads.
-    fn is_for_script(&mut self, edit: &Edit, sources: &BTreeSet<PathBuf>) -> bool {
+    fn name(&mut self, edit: &Edit, sources: &BTreeSet<PathBuf>) -> bool {
         let Some(package) = edit.package().filter(|_| !has_ending(&edit.path, RUST)) else { return false };
         let Ok(path) = edit.path.strip_prefix(package) else { return false };
-        let words = self.scripts.entry(package.to_owned()).or_insert_with(|| {
+        let words = self.0.entry(package.to_owned()).or_insert_with(|| {
             let text = std::fs::read_to_string(script_of(package)?).ok()?;
             Some(Words::of(&text))
         });
         words.as_ref().is_some_and(|words| words.name_part(path)) && package_contained(&edit.path, sources)
     }
+}
 
-    pub(super) fn held(&mut self, program: &Program, edit: &Edit) -> Holds {
+impl Sources {
+    pub(super) fn held(&self, program: &Program, edit: &Edit, scripts: &mut Scripts) -> Holds {
         match &program.sources {
             ProgramSources::Unknown => Holds::Unknown,
             ProgramSources::Installed(installed) => installed_content(installed, edit),
-            ProgramSources::Listed(sources) if self.lists(program.state(), sources, edit) || self.is_for_script(edit, sources) => {
+            ProgramSources::Listed(sources) if self.lists(program.state(), sources, edit) || scripts.name(edit, sources) => {
                 Holds::AsWritten(program.written)
             }
             ProgramSources::Listed(_) => Holds::Nothing,
@@ -172,29 +184,39 @@ impl Sources {
 
     /// Whether the list that Cargo wrote for a file names the edited one. It has the names of the
     /// command that built it: with other letters, or through a link.
-    pub(super) fn lists(&mut self, of: State, sources: &BTreeSet<PathBuf>, edit: &Edit) -> bool {
+    pub(super) fn lists(&self, of: State, sources: &BTreeSet<PathBuf>, edit: &Edit) -> bool {
         if edit.deleted {
             return package_contained(&edit.path, sources);
         }
         if sources.contains(&endpoint(&edit.path)) {
             return true;
         }
-        let folders = &mut self.folders;
-        let keys = self.listed.entry(of).or_insert_with(|| {
+        let listed = entry(&self.listed, of);
+        let keys = listed.get_or_init(|| {
             let key = |source: &PathBuf| {
                 let (folder, name) = (source.parent()?, source.file_name()?.to_string_lossy().to_lowercase());
-                let folder = folders.entry(folder.to_path_buf()).or_insert_with(|| file_key(folder));
-                Some(format!("{folder}\\{name}"))
+                Some(format!("{}\\{name}", self.folder_key(folder)))
             };
             sources.iter().filter_map(key).collect()
         });
         keys.contains(&edit.key)
     }
 
+    fn folder_key(&self, folder: &Path) -> String {
+        let folders = || self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = folders().get(folder).cloned();
+        known.unwrap_or_else(|| {
+            let key = file_key(folder);
+            folders().insert(folder.to_path_buf(), key.clone());
+            key
+        })
+    }
+
     /// Whether nothing in the program uses the file, although Cargo built it as well.
-    pub(super) fn leave_out(&mut self, program: &Program, edit: &Edit) -> bool {
+    pub(super) fn leave_out(&self, program: &Program, edit: &Edit) -> bool {
         let ProgramSources::Listed(sources) = &program.sources else { return false };
-        let unused = self.unused.entry(program.state()).or_insert_with(|| {
+        let kept = entry(&self.unused, program.state());
+        let unused = kept.get_or_init(|| {
             unused(&program.path.file_stem()?.to_string_lossy(), sources, program.written?)
         });
         unused.as_ref().is_some_and(|unused| unused.contains(edit))
@@ -202,8 +224,9 @@ impl Sources {
 
     /// Whether the program contains the name, as it must to start or load that file. All names
     /// that this decision can ask for are searched together.
-    pub(super) fn names(&mut self, program: &Program, name: &str, all: &BTreeSet<String>) -> bool {
-        let named = self.named.entry(program.state()).or_default();
+    pub(super) fn names(&self, program: &Program, name: &str, all: &BTreeSet<String>) -> bool {
+        let named = entry(&self.named, program.state());
+        let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
         if !named.searched.contains(name) {
             if program.written.is_none() || newest([&program.path]) != program.written {
                 return false;

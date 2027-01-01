@@ -137,7 +137,7 @@ async fn heartbeat_typed_workspace_actor_tx(
     .bind(&progress_at)
     .bind(&progress_at)
     .bind(workspace_id)
-    .bind(format!("attempt:{}", binding.attempt_id))
+    .bind(task_actor_id(binding.attempt_id))
     .bind(&binding.root_session_id)
     .bind(encode(&crate::WorkspaceActorKind::Typed)?)
     .bind(binding.assignment_id.to_string())
@@ -163,6 +163,12 @@ fn lease_until(observed_at: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
     observed_at + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)
 }
 
+/// The actor of an attempt, the second half of the primary key. Name it in every lookup:
+/// the workspace alone selects each actor that ever worked there.
+pub(super) fn task_actor_id(attempt_id: AttemptId) -> String {
+    format!("attempt:{attempt_id}")
+}
+
 pub(super) async fn admit_task_actor_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     workspace_id: &str,
@@ -176,7 +182,7 @@ pub(super) async fn admit_task_actor_tx(
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(workspace_id)
-    .bind(format!("attempt:{}", attempt.attempt_id))
+    .bind(task_actor_id(attempt.attempt_id))
     .bind(&assignment.root_session_id)
     .bind(encode(&crate::WorkspaceActorKind::Typed)?)
     .bind(assignment.assignment_id.to_string())
@@ -198,13 +204,16 @@ pub(super) async fn move_actor_to_attempt_tx(
     sqlx::query(
         "UPDATE workspace_actors SET actor_id = ?, attempt_id = ?, state = ?,
              last_progress_at = ?, lease_expires_at = ?, nudge_sent_at = NULL
-             WHERE assignment_id = ? AND attempt_id = ?",
+             WHERE workspace_id = (SELECT workspace_id FROM assignment_repositories WHERE assignment_id = ?)
+               AND actor_id = ? AND assignment_id = ? AND attempt_id = ?",
     )
-    .bind(format!("attempt:{}", next.attempt_id))
+    .bind(task_actor_id(next.attempt_id))
     .bind(next.attempt_id.to_string())
     .bind(WorkspaceActorState::Active.as_str())
     .bind(encode(&next.created_at)?)
     .bind(encode(&lease_until(next.created_at))?)
+    .bind(next.assignment_id.to_string())
+    .bind(task_actor_id(previous))
     .bind(next.assignment_id.to_string())
     .bind(previous.to_string())
     .execute(&mut **transaction)
@@ -223,11 +232,12 @@ pub(super) async fn record_actor_validation_tx(
     sqlx::query(
         "UPDATE workspace_actors
                      SET last_progress_at = ?, nudge_sent_at = NULL, lease_expires_at = ?
-                     WHERE workspace_id = ? AND attempt_id = ? AND state <> ?",
+                     WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ? AND state <> ?",
     )
     .bind(encode(&progress_at)?)
     .bind(encode(&lease_until(progress_at))?)
     .bind(workspace_id)
+    .bind(task_actor_id(attempt_id))
     .bind(attempt_id.to_string())
     .bind(WorkspaceActorState::Terminal.as_str())
     .execute(&mut **transaction)
@@ -246,12 +256,13 @@ pub(super) async fn record_actor_progress_tx(
     sqlx::query(
         "UPDATE workspace_actors SET last_progress_at = ?, state = ?,
              nudge_sent_at = NULL, lease_expires_at = ?
-         WHERE workspace_id = ? AND attempt_id = ?",
+         WHERE workspace_id = ? AND actor_id = ? AND attempt_id = ?",
     )
     .bind(encode(&created_at)?)
     .bind(WorkspaceActorState::Active.as_str())
     .bind(encode(&lease_until(created_at))?)
     .bind(workspace_id)
+    .bind(task_actor_id(attempt_id))
     .bind(attempt_id.to_string())
     .execute(&mut **transaction)
     .await?;
@@ -264,10 +275,15 @@ pub(super) async fn finish_task_actor(
 ) -> StoreResult<()> {
     sqlx::query(
         "UPDATE workspace_actors SET state = ?, last_progress_at = ?,
-         lease_expires_at = NULL WHERE assignment_id = ?",
+         lease_expires_at = NULL
+         WHERE workspace_id = (SELECT workspace_id FROM assignment_repositories WHERE assignment_id = ?)
+           AND actor_id IN (SELECT 'attempt:' || attempt_id FROM attempts WHERE assignment_id = ?)
+           AND assignment_id = ?",
     )
     .bind(WorkspaceActorState::Terminal.as_str())
     .bind(encode(&Utc::now())?)
+    .bind(assignment_id.to_string())
+    .bind(assignment_id.to_string())
     .bind(assignment_id.to_string())
     .execute(&mut **transaction)
     .await?;

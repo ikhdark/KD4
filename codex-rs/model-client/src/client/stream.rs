@@ -249,7 +249,7 @@ impl ModelClientSession {
                 input.history_sources().nth(index).is_some_and(|actual| {
                     super::websocket_history_items_match(source, actual)
                         && crate::client_common::standalone_projection_matches(
-                            call, actual, &delivered[index],
+                            call, actual, &delivered[index], &self.client.state.layout_choices,
                         )
                 })
             },

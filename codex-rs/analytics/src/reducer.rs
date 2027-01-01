@@ -174,7 +174,7 @@ struct TurnState {
     started_at: Option<u64>,
     token_usage: Option<TokenUsage>,
     profile: Option<TurnProfile>,
-    timing: Option<TurnTiming>,
+    timing: Option<std::sync::Arc<TurnTiming>>,
     completed: Option<CompletedTurnState>,
     codex_error: Option<TurnCodexError>,
     final_diff_counts: Option<(String, crate::accepted_lines::AcceptedLineCounts)>,

@@ -1,5 +1,7 @@
 //! Owns the timing that a turn's terminal event carries, and that event's shape.
 
+use std::sync::Arc;
+
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
@@ -44,7 +46,7 @@ pub(super) enum TurnEnding {
 pub(super) fn terminal_event(
     turn_context: &TurnContext,
     snapshot: &TurnTimingSnapshot,
-    timing: TurnTiming,
+    timing: Arc<TurnTiming>,
     ending: TurnEnding,
 ) -> EventMsg {
     match ending {
@@ -53,7 +55,7 @@ pub(super) fn terminal_event(
             reason,
             completed_at: snapshot.completed_at_unix_secs,
             duration_ms: snapshot.duration_ms,
-            timing: Some(Box::new(timing)),
+            timing: Some(timing),
         }),
         TurnEnding::Complete { last_agent_message, surfaced_result, error } => {
             EventMsg::TurnComplete(TurnCompleteEvent {
@@ -64,7 +66,7 @@ pub(super) fn terminal_event(
                 completed_at: snapshot.completed_at_unix_secs,
                 duration_ms: snapshot.duration_ms,
                 time_to_first_token_ms: snapshot.time_to_first_token_ms,
-                timing: Some(Box::new(timing)),
+                timing: Some(timing),
             })
         }
     }

@@ -3,6 +3,7 @@
 
 mod exec_layout;
 mod receipt;
+pub use exec_layout::LayoutChoices;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -51,7 +52,6 @@ impl<'a> SourceOwners<'a> {
     }
 }
 
-#[derive(Default)]
 struct IncludedContent<'a> {
     exact: HashMap<[u8; 32], Vec<IncludedBody<'a>>>,
     literal_exec_outputs: VecDeque<(&'a str, Value)>,
@@ -81,16 +81,18 @@ pub(crate) fn standalone_projection_matches(
     call: &ResponseItem,
     source: &ResponseItem,
     delivered: &ResponseItem,
+    choices: &LayoutChoices,
 ) -> bool {
-    deduplicate([call, source]).get(&1).is_some_and(|display| {
+    deduplicate([call, source], choices).get(&1).is_some_and(|display| {
         crate::client::websocket_history_items_match(display, delivered)
     })
 }
 
 pub(super) fn deduplicate<'a>(
     source: impl IntoIterator<Item = &'a ResponseItem>,
+    choices: &'a LayoutChoices,
 ) -> BTreeMap<usize, Arc<ResponseItem>> {
-    let mut included = IncludedContent::default();
+    let mut included = IncludedContent::new(choices);
     let mut result = BTreeMap::new();
     for (item_index, item) in source.into_iter().enumerate() {
         if matches!(item, ResponseItem::Message { role, .. } if role == "user") {
@@ -196,6 +198,20 @@ fn saves_tokens(original: &str, replacement: &str) -> bool {
 }
 
 impl<'a> IncludedContent<'a> {
+    fn new(choices: &'a LayoutChoices) -> Self {
+        Self {
+            exact: HashMap::new(),
+            literal_exec_outputs: VecDeque::new(),
+            layouts: exec_layout::Layouts::new(choices),
+            new_field_owners: Vec::new(),
+            packed_evidence: HashMap::new(),
+            sources: HashMap::new(),
+            artifact_sources: HashMap::new(),
+            exec_calls: Default::default(),
+            exec_wait_calls: Default::default(),
+        }
+    }
+
     /// Share a complete nonsource payload without hiding its surrounding
     /// status, timing, recovery or other changed result metadata.
     fn project_body<T>(
@@ -410,7 +426,7 @@ impl<'a> IncludedContent<'a> {
             return Some(excerpt);
         }
         if let Some(id) = layout_call
-            && let Some(packet) = self.layouts.project(id, text)
+            && let Some(packet) = self.layouts.project(id, text, digest)
         {
             for hash in self.new_field_owners.drain(..).rev() {
                 if let Some(owners) = self.exact.get_mut(&hash) {

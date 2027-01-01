@@ -1,9 +1,11 @@
 //! Choose one reversible representation for a successful plain exec output.
-//! Owners and layout choices are request-local; only digest-keyed token counts
-//! are cached across requests. No transport mutation, feature switch or canonical edit.
+//! Owners are request-local. The thread reuses a choice, and the process a token
+//! count, by digest of its exact input. No transport mutation, feature switch or canonical edit.
 mod formats;
 mod json_formats;
 mod json_text;
+mod layout_choices;
+pub use layout_choices::LayoutChoices;
 use codex_utils_output_truncation::OMITTED_LINES_START;
 use codex_utils_output_truncation::OUTPUT_TRUNCATED_START;
 use codex_utils_output_truncation::model_token_count;
@@ -12,6 +14,7 @@ use formats::{
     window_bridge,
 };
 use json_formats::{json_hits, numbered_json};
+use layout_choices::{SelectionKey, TextDigest, text_digest};
 
 type Owner<'a> = (&'a str, &'a str);
 const MAX_OWNERS: usize = 12;
@@ -28,7 +31,7 @@ pub(super) struct Packet {
     reuse: Reuse,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
     LiteralRows,
     WholeOnly,
@@ -51,19 +54,34 @@ impl Packet {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Layouts<'a> {
-    literals: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
+    literals: Vec<Literal<'a>>,
+    choices: &'a LayoutChoices,
+}
+
+struct Literal<'a> {
+    id: &'a str,
+    text: std::borrow::Cow<'a, str>,
+    digest: TextDigest,
 }
 
 impl<'a> Layouts<'a> {
+    pub(super) fn new(choices: &'a LayoutChoices) -> Self {
+        Self { literals: Vec::new(), choices }
+    }
+
     pub(super) fn new_turn(&mut self) {
         self.literals.clear();
     }
 
     /// Called only after existing frame, exact-body, and excerpt sharing have
     /// declined. Never index hidden original rows or references to other owners.
-    pub(super) fn project(&mut self, id: &'a str, text: &'a str) -> Option<Packet> {
+    pub(super) fn project(
+        &mut self,
+        id: &'a str,
+        text: &'a str,
+        digest: TextDigest,
+    ) -> Option<Packet> {
         if !(super::MIN_BODY_BYTES..=MAX_GUTTER_INPUT_BYTES).contains(&text.len())
             || !(1..=128).contains(&id.len())
             || !id
@@ -77,21 +95,26 @@ impl<'a> Layouts<'a> {
             // Only fold source line numbers, or unescape text inside a complete
             // result, which moves no field. Never register the original or
             // offer other substitutions for protected or oversized results.
-            let gutters = source_gutters_only(text);
-            let json_text = text.len() <= MAX_BYTES && !incomplete_output(text);
-            return (gutters || json_text)
-                .then(|| select(text, Candidates::Receipts { gutters, json_text }))
-                .flatten();
+            // Which layouts compete follows from the output alone, so its digest is the whole key.
+            return self.choices.reuse_or_select(SelectionKey::receipts(&digest), || {
+                let gutters = source_gutters_only(text);
+                let json_text = text.len() <= MAX_BYTES && !incomplete_output(text);
+                (gutters || json_text)
+                    .then(|| select(text, Candidates::Receipts { gutters, json_text }))
+                    .flatten()
+            });
         }
-        let owners: Vec<Owner<'_>> = self
-            .literals
-            .iter()
-            .map(|(k, v)| (*k, v.as_ref()))
-            .collect();
-        if let Some(packet) = select(text, Candidates::All(&owners)) {
-            return Some(packet);
+        let literals = &self.literals;
+        let key = SelectionKey::all(&digest, literals.iter().map(|owner| (owner.id, &owner.digest)));
+        let packet = self.choices.reuse_or_select(key, || {
+            let owners: Vec<Owner<'_>> =
+                literals.iter().map(|owner| (owner.id, owner.text.as_ref())).collect();
+            select(text, Candidates::All(&owners))
+        });
+        if packet.is_some() {
+            return packet;
         }
-        self.remember(id, text.into());
+        self.remember(id, text.into(), digest);
         None
     }
 
@@ -101,15 +124,15 @@ impl<'a> Layouts<'a> {
             && !packet.display.contains(['⟦', '⟧'])
             && !protected(&packet.display)
         {
-            self.remember(id, packet.display.clone().into());
+            self.remember(id, packet.display.clone().into(), text_digest(&packet.display));
         }
     }
 
-    fn remember(&mut self, id: &'a str, text: std::borrow::Cow<'a, str>) {
+    fn remember(&mut self, id: &'a str, text: std::borrow::Cow<'a, str>, digest: TextDigest) {
         if self.literals.len() == MAX_OWNERS {
             self.literals.remove(0);
         }
-        self.literals.push((id, text));
+        self.literals.push(Literal { id, text, digest });
     }
 }
 

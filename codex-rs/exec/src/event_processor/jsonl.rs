@@ -238,7 +238,7 @@ impl EventProcessorWithJsonOutput {
         &mut self,
         error: ThreadErrorEvent,
         disposition: TurnFailureDisposition,
-        timing: Option<TurnTiming>,
+        timing: Option<std::sync::Arc<TurnTiming>>,
     ) -> ThreadEvent {
         self.clear_final_message();
         ThreadEvent::TurnFailed(Box::new(TurnFailedEvent {

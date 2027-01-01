@@ -6,6 +6,7 @@ mod response_stream;
 
 pub use calibration::{PromptCalibrationBasis, RequestOutputSchema};
 pub use codex_api::ResponseEvent;
+pub use repeated_bodies::LayoutChoices;
 pub(crate) use repeated_bodies::standalone_projection_matches;
 
 use std::collections::BTreeMap;
@@ -109,6 +110,8 @@ pub struct Prompt {
     // Admission and dispatch share one immutable formatting of each input.
     // Weak source identity fences later mutations without retaining old histories.
     pub formatted_inputs: Arc<Mutex<Vec<Arc<FormattedPromptInput>>>>,
+    /// Shared by the thread's prompts, so that formatting one reuses the layouts of the last.
+    pub layout_choices: Arc<LayoutChoices>,
 
     /// Internal-only context identity and accounting sidecar. This field is
     /// never serialized into a provider request.
@@ -152,6 +155,7 @@ impl Default for Prompt {
             input: Arc::from([]),
             replay_snapshot: None,
             formatted_inputs: Arc::new(Mutex::new(Vec::new())),
+            layout_choices: Arc::default(),
             stable_context_manifest: StableContextManifest::default(),
             deferred_dynamic_history: None,
             prompt_provenance: PromptProvenanceSidecar::default(),
@@ -212,7 +216,8 @@ impl Prompt {
         }
         // Work on this complete request, never borrowing a reference owner
         // from a different prompt that may not reach the model.
-        let mut overrides = repeated_bodies::deduplicate(source.iter());
+        self.layout_choices.begin_pass();
+        let mut overrides = repeated_bodies::deduplicate(source.iter(), &self.layout_choices);
         for (index, item) in source.iter().enumerate() {
             // Keep the original retirement record (including every proof)
             // in rollout and replay history. Admission, billing estimates and

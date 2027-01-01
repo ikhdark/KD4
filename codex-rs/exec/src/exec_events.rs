@@ -54,7 +54,7 @@ pub struct TurnCompletedEvent {
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surfaced_result: Option<codex_app_server_protocol_types::SurfacedToolResult>,
-    pub timing: Option<codex_app_server_protocol_types::TurnTiming>,
+    pub timing: Option<std::sync::Arc<codex_app_server_protocol_types::TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -65,7 +65,7 @@ pub struct TurnFailedEvent {
     #[serde(default)]
     pub usage: Option<Usage>,
     #[serde(default)]
-    pub timing: Option<codex_app_server_protocol_types::TurnTiming>,
+    pub timing: Option<std::sync::Arc<codex_app_server_protocol_types::TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]

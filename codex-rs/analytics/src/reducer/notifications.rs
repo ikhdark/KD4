@@ -155,7 +155,7 @@ impl AnalyticsReducer {
                 };
                 turn_state.thread_id = Some(thread_id);
                 if turn_state.timing.is_none() {
-                    turn_state.timing = timing.map(|timing| *timing);
+                    turn_state.timing = timing;
                 }
                 if turn_state.started_at.is_none() {
                     turn_state.started_at = option_i64_to_u64(started_at);
