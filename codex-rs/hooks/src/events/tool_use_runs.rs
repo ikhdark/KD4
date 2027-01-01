@@ -3,14 +3,13 @@
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookRunSummary;
 
-use crate::engine::ClaimedHandler;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::dispatcher;
 use crate::events::common::serialization_failure_hook_events;
 
 pub(crate) fn serialization_failure_hook_events_for_tool_use(
-    handlers: Vec<ClaimedHandler<'_>>,
+    handlers: Vec<&ConfiguredHandler>,
     turn_id: Option<String>,
     error_message: String,
     tool_use_id: &str,
@@ -31,7 +30,7 @@ pub(crate) fn hook_completed_for_tool_use(
 
 pub(in crate::events) fn preview_tool_handlers<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
     run_id_suffix: &str,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_selected(matched, gate)

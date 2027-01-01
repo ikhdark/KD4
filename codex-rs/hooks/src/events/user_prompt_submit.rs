@@ -12,14 +12,13 @@ use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
-use crate::schema::SubagentCommandInputFields;
 use crate::schema::UserPromptSubmitCommandInput;
 
 const OUTPUT_UNUSABLE: &str = "UserPromptSubmit hook blocked the prompt because its output could not be used";
@@ -28,7 +27,6 @@ const OUTPUT_UNUSABLE: &str = "UserPromptSubmit hook blocked the prompt because 
 pub struct UserPromptSubmitRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: AbsolutePathBuf,
     pub transcript_path: Option<PathBuf>,
     pub model: String,
@@ -38,7 +36,7 @@ pub struct UserPromptSubmitRequest {
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(handlers, gate, HookEventName::UserPromptSubmit, &[])
 }
@@ -47,19 +45,15 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: UserPromptSubmitRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> ContextInjectingHookOutcome {
-    let matched = dispatcher::claim_handlers(handlers, gate, HookEventName::UserPromptSubmit, &[]);
+    let matched = dispatcher::handlers_to_run(handlers, gate, HookEventName::UserPromptSubmit, &[]);
     if matched.is_empty() {
         return ContextInjectingHookOutcome::default();
     }
-
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     let input_json = match serde_json::to_string(&UserPromptSubmitCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id.clone(),
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
         hook_event_name: HookEventName::UserPromptSubmit.into(),

@@ -145,8 +145,7 @@ impl Session {
                 .cloned()
                 .collect::<Vec<_>>();
             let hooks = hooks
-                .bind_mcp_runtime(Arc::clone(&self.services.mcp_runtime), self.thread_id)
-                .with_run_history_from(&previous_hooks);
+                .bind_mcp_runtime(Arc::clone(&self.services.mcp_runtime), self.thread_id);
             self.services.hooks.store(Arc::new(hooks));
             let new_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));

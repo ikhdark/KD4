@@ -36,8 +36,6 @@ pub(crate) struct DiscoveryResult {
     pub handlers: Vec<ConfiguredHandler>,
     pub hook_entries: Vec<HookListEntry>,
     pub warnings: Vec<String>,
-    /// Handler run ids whose user hook state limits how often they run.
-    pub once_per: HashMap<String, super::OncePerLimit>,
 }
 
 struct HookHandlerSource<'a> {
@@ -99,7 +97,6 @@ pub(crate) fn discover_handlers_with_cancel(
         handlers: Vec::new(),
         hook_entries: Vec::new(),
         warnings: plugin_hook_load_warnings,
-        once_per: HashMap::new(),
     };
     if cancelled() {
         return result;
@@ -112,6 +109,7 @@ pub(crate) fn discover_handlers_with_cancel(
         mode,
         cancelled,
         listing_hashes: HashMap::new(),
+        layer_runs: LayerRuns::default(),
     };
     let mut visited_json_hook_folders = HashSet::new();
     let policy = HookDiscoveryPolicy {
@@ -146,6 +144,7 @@ pub(crate) fn discover_handlers_with_cancel(
                 _ => None,
             };
             let toml_hooks = load_toml_hooks_from_layer(layer, &mut discovery.result.warnings);
+            discovery.layer_runs = LayerRuns::default();
             let both = json_hooks.as_ref().zip(toml_hooks.as_ref());
             if let Some(((json_path, _), (toml_path, _))) = both {
                 discovery.result.warnings.push(format!(
@@ -190,7 +189,7 @@ pub(crate) fn discover_handlers_with_cancel(
                     duplicate_events.sort_unstable();
                     duplicate_events.dedup();
                     discovery.result.warnings.push(format!(
-                        "found {duplicate_count} equivalent hook declaration(s) for {} in both {} and {}; both sources are retained and can run, so remove the duplicate from one file if unintentional",
+                        "found {duplicate_count} equivalent hook declaration(s) for {} in both {} and {}; each runs once",
                         duplicate_events.join(", "),
                         json_path.display(),
                         toml_path.display()
@@ -216,6 +215,18 @@ struct Discovery<'a> {
     mode: DiscoveryMode,
     cancelled: &'a dyn Fn() -> bool,
     listing_hashes: HashMap<AbsolutePathBuf, Result<String, String>>,
+    layer_runs: LayerRuns,
+}
+
+/// Which file of a configuration layer supplied each hook that runs. The same hook in the
+/// other file is a copy; twice in one file is meant.
+#[derive(Default)]
+struct LayerRuns(HashMap<(&'static str, String), AbsolutePathBuf>);
+
+impl LayerRuns {
+    fn admit(&mut self, identity: (&'static str, String), file: &AbsolutePathBuf) -> bool {
+        self.0.entry(identity).or_insert_with(|| file.clone()) == file
+    }
 }
 
 impl<'a> Discovery<'a> {
@@ -276,6 +287,7 @@ impl<'a> Discovery<'a> {
                         continue;
                     }
                 };
+                let is_async = matches!(&handler, HookHandlerConfig::Command { r#async: true, .. });
                 let (command, mcp_tool, timeout_sec, status_message, normalized_handler, handler_type) =
                     match handler {
                         HookHandlerConfig::Command {
@@ -288,10 +300,9 @@ impl<'a> Discovery<'a> {
                             let command = command_windows.unwrap_or(command);
                             if r#async {
                                 self.result.warnings.push(format!(
-                                    "skipping async hook in {}: async hooks are not supported yet",
+                                    "async hook in {}: KD4 waits for it, and its output decides nothing",
                                     source.path.display()
                                 ));
-                                continue;
                             }
                             if command.trim().is_empty() {
                                 self.result.warnings.push(format!(
@@ -356,7 +367,8 @@ impl<'a> Discovery<'a> {
                         }
                     };
                 // Compute an effective runtime identity for cross-representation
-                // diagnostics without changing persisted declaration approvals.
+                // duplicates without changing persisted declaration approvals.
+                let mut identity = None;
                 if let Some(declarations) = declarations.as_deref_mut() {
                     let mut effective = normalized_handler.clone();
                     match &mut effective {
@@ -366,7 +378,9 @@ impl<'a> Discovery<'a> {
                         }
                         _ => unreachable!("only executable handlers are normalized"),
                     }
-                    declarations.insert((event_label, command_hook_hash(event_name, matcher, effective)));
+                    let effective = (event_label, command_hook_hash(event_name, matcher, effective));
+                    declarations.insert(effective.clone());
+                    identity = Some(effective);
                 }
                 let declaration_hash = command_hook_hash(event_name, matcher, normalized_handler);
                 let state = if source.is_managed {
@@ -449,13 +463,8 @@ impl<'a> Discovery<'a> {
                 } else if enabled
                     && (source.bypass_hook_trust
                         || matches!(trust_status, HookTrustStatus::Managed | HookTrustStatus::Trusted))
+                    && identity.is_none_or(|identity| self.layer_runs.admit(identity, source.path))
                 {
-                    if let Some(scope) = state.and_then(|state| state.once_per) {
-                        self.result.once_per.insert(
-                            super::hook_run_id(event_name, self.display_order, source.path),
-                            super::OncePerLimit { scope, key },
-                        );
-                    }
                     // Listing fingerprints never authorize runtime execution.
                     // A matching declaration still requires per-execution verification.
                     let plugin_trust = if source.bypass_hook_trust {
@@ -476,6 +485,7 @@ impl<'a> Discovery<'a> {
                         env: source.env.clone(),
                         plugin_trust,
                         workspace_access: None,
+                        decides: !is_async,
                     });
                 }
                 self.display_order += 1;
@@ -500,6 +510,9 @@ fn plugin_trust_for(
     })
 }
 
+/// The user waits for an interrupt, so its hooks get no more. It is also their default.
+const INTERRUPT_MAX_SECONDS: u64 = 3;
+
 fn normalized_timeouts(
     event: HookEventName,
     requested: Option<u64>,
@@ -508,11 +521,14 @@ fn normalized_timeouts(
 ) -> (u64, u64) {
     let execution_timeout = match event {
         HookEventName::Interrupt => {
-            let timeout = requested.unwrap_or(1).max(1);
-            if timeout > 3 {
-                warnings.push(format!("clamping Interrupt hook timeout to 3s in {}", source.display()));
+            // One second was the default that approvals were given for.
+            let Some(requested) = requested else {
+                return (INTERRUPT_MAX_SECONDS, 1);
+            };
+            if requested > INTERRUPT_MAX_SECONDS {
+                warnings.push(format!("clamping Interrupt hook timeout to {INTERRUPT_MAX_SECONDS}s in {}", source.display()));
             }
-            let timeout = timeout.min(3);
+            let timeout = requested.clamp(1, INTERRUPT_MAX_SECONDS);
             return (timeout, timeout);
         }
         HookEventName::PreToolUse

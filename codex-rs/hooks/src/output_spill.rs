@@ -1,4 +1,4 @@
-//! Owns the hook output spool: when output is too large to go inline, and writing it to a file.
+//! Owns the hook output spool: writing output that cannot go inline to a file.
 
 mod retention;
 mod spool_directory;
@@ -11,7 +11,6 @@ use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_output_truncation::approx_token_count;
 use tracing::warn;
 use uuid::Uuid;
 use retention::remove_spill_file;
@@ -24,13 +23,6 @@ const SPILL_FAILED: &str = "hook spill failed";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
-
-const HOOK_OUTPUT_TOKEN_LIMIT: usize = 2_500;
-
-/// Check a whole hook fragment before any host-specific framing or turn budget.
-pub fn hook_output_fits_inline(text: &str) -> bool {
-    approx_token_count(text) <= HOOK_OUTPUT_TOKEN_LIMIT
-}
 
 /// Retain the original serialized hook completion in the per-user,
 /// thread-scoped spool.

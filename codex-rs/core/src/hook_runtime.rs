@@ -113,6 +113,9 @@ pub(crate) async fn run_pending_session_start_hooks(
             },
         };
         let parent = lifecycle_owner(turn_context);
+        if let Some(owner) = &parent {
+            subagent::warn_about_unseen_calls(owner).await;
+        }
         let mut request = codex_hooks::SessionStartRequest {
             session_id: sess.session_id().into(),
             cwd: parent.as_ref().map_or(turn_context, |p| &p.turn).cwd().clone(),
@@ -159,7 +162,7 @@ async fn dispatch_start(
     sess: &Arc<Session>, turn: &Arc<TurnContext>, hooks: &codex_hooks::Hooks,
     request: codex_hooks::SessionStartRequest,
 ) -> HookRuntimeOutcome {
-    let preview = hooks.preview_session_start(&request, Some(turn.sub_id.as_str()));
+    let preview = hooks.preview_session_start(&request);
     run_context_injecting_hook(
         sess, turn, preview, Some(turn.paired_lifecycle().start_hook_invocation()),
         hooks.run_session_start(request, Some(turn.sub_id.clone())),
@@ -271,11 +274,7 @@ pub(crate) async fn run_turn_interrupt_hooks(sess: &Arc<Session>, turn_context: 
 
     let hooks = sess.hooks();
     let dispatched_mcp_servers = turn_context.dispatched_mcp_servers();
-    let preview_runs = hooks.preview_interrupt(
-        sess.session_id().into(),
-        &turn_context.sub_id,
-        &dispatched_mcp_servers,
-    );
+    let preview_runs = hooks.preview_interrupt(&dispatched_mcp_servers);
     if preview_runs.is_empty() {
         return;
     }
@@ -318,14 +317,13 @@ pub(crate) async fn inspect_pending_input(
             let request = UserPromptSubmitRequest {
                 session_id: sess.session_id().into(),
                 turn_id: turn_context.sub_id.clone(),
-                subagent: thread_spawn_subagent_hook_context(sess, turn_context),
                 cwd: turn_context.cwd().clone(),
                 transcript_path: sess.hook_transcript_path().await,
                 model: turn_context.model_info.slug.clone(),
                 permission_mode: hook_permission_mode(turn_context),
                 prompt: UserMessageItem::new(content).message(),
             };
-            let preview_runs = hooks.preview_user_prompt_submit(&request);
+            let preview_runs = hooks.preview_user_prompt_submit();
             run_context_injecting_hook(
                 sess,
                 turn_context,
@@ -441,18 +439,6 @@ fn hook_permission_mode(turn_context: &TurnContext) -> String {
         }
     }
     .to_string()
-}
-
-fn thread_spawn_subagent_hook_context(
-    sess: &Arc<Session>,
-    turn_context: &TurnContext,
-) -> Option<SubagentHookContext> {
-    match &turn_context.session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { agent_role, .. }) => {
-            Some(subagent_hook_context(sess, agent_role))
-        }
-        _ => None,
-    }
 }
 
 fn subagent_hook_context(sess: &Arc<Session>, agent_role: &Option<String>) -> SubagentHookContext {

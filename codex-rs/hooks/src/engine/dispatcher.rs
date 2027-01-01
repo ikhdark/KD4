@@ -11,10 +11,9 @@ use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::HookScope;
 
-use super::ClaimedHandler;
 use super::CommandShell;
 use super::ConfiguredHandler;
-use super::ScopedRunGate;
+use super::RunGate;
 use super::command_runner::CommandRunResult;
 use super::command_runner::run_command;
 
@@ -26,7 +25,7 @@ pub(crate) struct ParsedHandler<T> {
 
 pub(crate) fn preview_handlers(
     handlers: &[ConfiguredHandler],
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
     event_name: HookEventName,
     matcher_inputs: &[&str],
 ) -> Vec<HookRunSummary> {
@@ -35,37 +34,34 @@ pub(crate) fn preview_handlers(
 }
 
 /// Apply the same admission rules to live matches and a plan's pinned selection.
-/// Preview never reserves a once-per run; execution must still claim it.
 pub(crate) fn preview_selected<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> impl Iterator<Item = HookRunSummary> {
     matched
         .filter(move |handler| gate.admits(handler))
         .map(running_summary)
 }
 
-pub(crate) fn claim_handlers<'a>(
+pub(crate) fn handlers_to_run<'a>(
     handlers: &'a [ConfiguredHandler],
-    gate: &'a ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
     event_name: HookEventName,
     matcher_inputs: &[&str],
-) -> Vec<ClaimedHandler<'a>> {
+) -> Vec<&'a ConfiguredHandler> {
     let matched = matching_handlers_for_matcher_inputs(handlers, event_name, matcher_inputs);
-    claim_selected(matched, gate)
+    admitted(matched, gate)
 }
 
-pub(crate) fn claim_selected<'a>(
+pub(crate) fn admitted<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &'a ScopedRunGate<'_>,
-) -> Vec<ClaimedHandler<'a>> {
-    matched
-        .filter_map(|handler| gate.claim(handler))
-        .collect()
+    gate: &RunGate<'_>,
+) -> Vec<&'a ConfiguredHandler> {
+    matched.filter(|handler| gate.admits(handler)).collect()
 }
 
 /// Check each configured handler once even when multiple compatibility names
-/// match it. The caller can preview or claim without copying the handler.
+/// match it. The caller can preview or run it without copying the handler.
 pub(crate) fn matching_handlers_for_matcher_inputs<'h, 'm>(
     handlers: &'h [ConfiguredHandler],
     event_name: HookEventName,
@@ -118,7 +114,7 @@ fn run_summary(handler: &ConfiguredHandler, started_at: i64) -> HookRunSummary {
 
 pub(crate) async fn execute_handlers<T>(
     shell: &CommandShell,
-    handlers: Vec<ClaimedHandler<'_>>,
+    handlers: Vec<&ConfiguredHandler>,
     input_json: String,
     cwd: &Path,
     turn_id: Option<String>,
@@ -126,26 +122,23 @@ pub(crate) async fn execute_handlers<T>(
 ) -> Vec<ParsedHandler<T>> {
     let mcp_event = crate::mcp::SharedMcpEvent::new(&input_json);
     let mut pending = FuturesUnordered::new();
-    for (configured_order, claimed) in handlers.into_iter().enumerate() {
+    for (configured_order, handler) in handlers.into_iter().enumerate() {
         let input_json = input_json.as_str();
         let mcp_event = &mcp_event;
         let turn_id = turn_id.clone();
         pending.push(async move {
-            let handler = claimed.handler;
-            let execution = &claimed.execution;
             let result = if let Some(target) = &handler.mcp_tool {
                 crate::mcp::run_mcp_tool(
                     shell.mcp_executor.as_deref(),
                     handler,
                     target,
                     mcp_event,
-                    execution,
                 )
                 .await
             } else {
-                run_command(shell, handler, configured_order, input_json, cwd, execution).await
+                run_command(shell, handler, configured_order, input_json, cwd).await
             };
-            drop(claimed);
+            let result = if handler.decides { result } else { result.without_decision() };
             (configured_order, parse(handler, result, turn_id))
         });
     }

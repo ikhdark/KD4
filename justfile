@@ -163,7 +163,3 @@ write-config-schema:
 # Fail if the checked-in editor schema differs from ConfigToml; do not write.
 check-config-schema:
     @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --check --out (Join-Path $env:KD4_JUST_ROOT "codex-rs/core/config.schema.json"); exit $LASTEXITCODE
-
-# Regenerate hook schema artifacts through the Rust workspace from any cwd.
-write-hooks-schema:
-    just cargo-lane auto cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-hooks --bin write_hooks_schema_fixtures; exit $LASTEXITCODE

@@ -13,20 +13,18 @@ use super::common;
 use super::common::StatelessHookOutcome;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::PostCompactCommandInput;
 use crate::schema::PreCompactCommandInput;
-use crate::schema::SubagentCommandInputFields;
 
 #[derive(Debug, Clone)]
 pub struct PreCompactRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: AbsolutePathBuf,
     pub transcript_path: Option<PathBuf>,
     pub model: String,
@@ -37,7 +35,6 @@ pub struct PreCompactRequest {
 pub struct PostCompactRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: AbsolutePathBuf,
     pub transcript_path: Option<PathBuf>,
     pub model: String,
@@ -60,7 +57,7 @@ impl CompactRequest<'_> {
     pub(crate) fn preview(
         &self,
         handlers: &[ConfiguredHandler],
-        gate: &ScopedRunGate<'_>,
+        gate: &RunGate<'_>,
     ) -> Vec<HookRunSummary> {
         let (event, triggers) = self.selector();
         dispatcher::preview_handlers(handlers, gate, event, &triggers)
@@ -70,10 +67,10 @@ impl CompactRequest<'_> {
         self,
         handlers: &[ConfiguredHandler],
         shell: &CommandShell,
-        gate: &ScopedRunGate<'_>,
+        gate: &RunGate<'_>,
     ) -> StatelessHookOutcome {
         let (event, triggers) = self.selector();
-        let matched = dispatcher::claim_handlers(handlers, gate, event, &triggers);
+        let matched = dispatcher::handlers_to_run(handlers, gate, event, &triggers);
         if matched.is_empty() {
             return no_stop(Vec::new());
         }
@@ -105,12 +102,9 @@ impl CompactRequest<'_> {
 }
 
 fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_json::Error> {
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PreCompactCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id.clone(),
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
         hook_event_name: HookEventName::PreCompact.into(),
@@ -120,12 +114,9 @@ fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_j
 }
 
 fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde_json::Error> {
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PostCompactCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id.clone(),
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
         hook_event_name: HookEventName::PostCompact.into(),

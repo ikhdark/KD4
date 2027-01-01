@@ -3,15 +3,11 @@ pub(crate) mod discovery;
 pub(crate) mod dispatcher;
 pub(crate) mod output_parser;
 pub(crate) mod plugin_trust;
-mod scoped_runs;
+mod run_gate;
 
-pub(crate) use scoped_runs::ClaimedHandler;
-pub(crate) use scoped_runs::HookExecution;
-pub(crate) use scoped_runs::OncePerLimit;
-use scoped_runs::RunScope;
-pub(crate) use scoped_runs::ScopedRunGate;
-pub(crate) use scoped_runs::ScopedRuns;
-pub use scoped_runs::observe_command_effects;
+pub(crate) use run_gate::RunGate;
+pub(crate) use run_gate::mark_effects_possible;
+pub use run_gate::observe_command_effects;
 
 use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
@@ -33,7 +29,6 @@ use crate::events::stop::StopRequest;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
 use codex_config::ConfigLayerStack;
 use codex_plugin::PluginHookSource;
-use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookHandlerType;
 use codex_protocol::protocol::HookRunSummary;
@@ -44,8 +39,6 @@ use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 
 /// Workspace policy no longer admits the plugin that owns the hook.
 pub(crate) const PLUGIN_HOOK_DISABLED: &str = "workspace policy disabled this plugin hook";
@@ -79,6 +72,8 @@ pub(crate) struct ConfiguredHandler {
     /// Approved plugin contents, re-verified before each command or MCP execution.
     pub plugin_trust: Option<plugin_trust::PluginHookTrust>,
     pub(crate) workspace_access: Option<tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
+    /// False for a hook declared `async`: its author did not expect anybody to act on its output.
+    pub(crate) decides: bool,
 }
 
 impl ConfiguredHandler {
@@ -114,8 +109,8 @@ impl ConfiguredHandler {
     }
 }
 
-/// Stable handler identity shared by run summaries and per-scope run gating.
-pub(crate) fn hook_run_id(
+/// Handler identity in run summaries.
+fn hook_run_id(
     event_name: HookEventName,
     display_order: i64,
     source_path: &AbsolutePathBuf,
@@ -168,8 +163,6 @@ pub(crate) struct ClaudeHooksEngine {
     handlers: Arc<[ConfiguredHandler]>,
     warnings: Vec<String>,
     shell: CommandShell,
-    once_per: Arc<HashMap<String, OncePerLimit>>,
-    scoped_runs: Arc<ScopedRuns>,
 }
 
 impl ClaudeHooksEngine {
@@ -190,8 +183,6 @@ impl ClaudeHooksEngine {
             handlers: discovered.handlers.into(),
             warnings: discovered.warnings,
             shell,
-            once_per: Arc::new(discovered.once_per),
-            scoped_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -206,22 +197,6 @@ impl ClaudeHooksEngine {
     pub(crate) fn with_mcp_executor(mut self, executor: Arc<dyn crate::mcp::HookMcpExecutor>) -> Self {
         self.shell.mcp_executor = Some(executor);
         self
-    }
-
-    /// Shares `once_per` run history with the engine this one replaces.
-    pub(crate) fn inherit_scoped_runs(&mut self, previous: &Self) {
-        self.scoped_runs = Arc::clone(&previous.scoped_runs);
-    }
-
-    pub(crate) fn finish_turn(&self, session_id: ThreadId, turn_id: &str) {
-        self.scoped_runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&RunScope::Turn(session_id, turn_id.to_owned()));
-    }
-
-    fn scoped_run_gate(&self, session_id: ThreadId, turn_id: &str) -> ScopedRunGate<'_> {
-        ScopedRunGate::new(&self.once_per, &self.scoped_runs, session_id, turn_id)
     }
 
     pub(crate) fn warnings(&self) -> &[String] {
@@ -257,26 +232,19 @@ impl ClaudeHooksEngine {
         )
     }
 
-    pub(crate) fn preview_session_start(
-        &self,
-        request: &SessionStartRequest,
-        turn_id: Option<&str>,
-    ) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, request.scope_turn_id(turn_id));
-        crate::events::session_start::preview(&self.handlers, request, &gate)
+    pub(crate) fn preview_session_start(&self, request: &SessionStartRequest) -> Vec<HookRunSummary> {
+        crate::events::session_start::preview(&self.handlers, request, &RunGate::default())
     }
 
     pub(crate) fn preview_pre_tool_use(&self, request: &PreToolUseRequest) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::pre_tool_use::preview(&self.handlers, request, &gate)
+        crate::events::pre_tool_use::preview(&self.handlers, request, &RunGate::default())
     }
 
     pub(crate) fn preview_permission_request(
         &self,
         request: &PermissionRequestRequest,
     ) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::permission_request::preview(&self.handlers, request, &gate)
+        crate::events::permission_request::preview(&self.handlers, request, &RunGate::default())
     }
 
     pub(crate) fn plan_post_tool_use(
@@ -284,13 +252,7 @@ impl ClaudeHooksEngine {
         tool_name: &str,
         matcher_aliases: &[String],
     ) -> PostToolUsePlan {
-        crate::events::post_tool_use::plan(
-            &self.handlers,
-            &self.once_per,
-            &self.scoped_runs,
-            tool_name,
-            matcher_aliases,
-        )
+        crate::events::post_tool_use::plan(&self.handlers, tool_name, matcher_aliases)
     }
 
     pub(crate) fn preview_planned_post_tool_use(
@@ -306,10 +268,9 @@ impl ClaudeHooksEngine {
         request: SessionStartRequest,
         turn_id: Option<String>,
     ) -> ContextInjectingHookOutcome {
-        let session_id = request.session_id;
-        let scope_turn_id = request.scope_turn_id(turn_id.as_deref()).to_string();
-        let gate = self.scoped_run_gate(session_id, &scope_turn_id);
-        crate::events::session_start::run(&self.handlers, &self.shell, request, turn_id, &gate).await
+        crate::events::session_start::run(
+            &self.handlers, &self.shell, request, turn_id, &RunGate::default(),
+        ).await
     }
 
     pub(crate) async fn run_pre_tool_use(
@@ -317,16 +278,18 @@ impl ClaudeHooksEngine {
         request: PreToolUseRequest,
         tool_history: impl FnOnce() -> Vec<String>,
     ) -> PreToolUseOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::pre_tool_use::run(&self.handlers, &self.shell, request, &gate, tool_history).await
+        crate::events::pre_tool_use::run(
+            &self.handlers, &self.shell, request, &RunGate::default(), tool_history,
+        ).await
     }
 
     pub(crate) async fn run_permission_request(
         &self,
         request: PermissionRequestRequest,
     ) -> PermissionRequestOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::permission_request::run(&self.handlers, &self.shell, request, &gate).await
+        crate::events::permission_request::run(
+            &self.handlers, &self.shell, request, &RunGate::default(),
+        ).await
     }
 
     pub(crate) async fn run_planned_post_tool_use(
@@ -338,42 +301,35 @@ impl ClaudeHooksEngine {
     }
 
     pub(crate) fn preview_pre_compact(&self, request: &PreCompactRequest) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        CompactRequest::Pre(request).preview(&self.handlers, &gate)
+        CompactRequest::Pre(request).preview(&self.handlers, &RunGate::default())
     }
 
     pub(crate) async fn run_pre_compact(&self, request: PreCompactRequest) -> StatelessHookOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        CompactRequest::Pre(&request).run(&self.handlers, &self.shell, &gate).await
+        CompactRequest::Pre(&request).run(&self.handlers, &self.shell, &RunGate::default()).await
     }
 
     pub(crate) fn preview_post_compact(&self, request: &PostCompactRequest) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        CompactRequest::Post(request).preview(&self.handlers, &gate)
+        CompactRequest::Post(request).preview(&self.handlers, &RunGate::default())
     }
 
     pub(crate) async fn run_post_compact(
         &self,
         request: PostCompactRequest,
     ) -> StatelessHookOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        CompactRequest::Post(&request).run(&self.handlers, &self.shell, &gate).await
+        CompactRequest::Post(&request).run(&self.handlers, &self.shell, &RunGate::default()).await
     }
 
-    pub(crate) fn preview_user_prompt_submit(
-        &self,
-        request: &UserPromptSubmitRequest,
-    ) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::user_prompt_submit::preview(&self.handlers, &gate)
+    pub(crate) fn preview_user_prompt_submit(&self) -> Vec<HookRunSummary> {
+        crate::events::user_prompt_submit::preview(&self.handlers, &RunGate::default())
     }
 
     pub(crate) async fn run_user_prompt_submit(
         &self,
         request: UserPromptSubmitRequest,
     ) -> ContextInjectingHookOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::user_prompt_submit::run(&self.handlers, &self.shell, request, &gate).await
+        crate::events::user_prompt_submit::run(
+            &self.handlers, &self.shell, request, &RunGate::default(),
+        ).await
     }
 
     pub(crate) fn preview_stop(
@@ -381,10 +337,7 @@ impl ClaudeHooksEngine {
         request: &StopRequest,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<HookRunSummary> {
-        let gate = self
-            .scoped_run_gate(request.session_id, &request.turn_id)
-            .with_terminal_mcp_servers(dispatched_mcp_servers);
-        crate::events::stop::preview(&self.handlers, request, &gate)
+        crate::events::stop::preview(&self.handlers, request, &RunGate::terminal(dispatched_mcp_servers))
     }
 
     pub(crate) async fn run_stop(
@@ -392,22 +345,15 @@ impl ClaudeHooksEngine {
         request: StopRequest,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> StopOutcome {
-        let gate = self
-            .scoped_run_gate(request.session_id, &request.turn_id)
-            .with_terminal_mcp_servers(dispatched_mcp_servers);
+        let gate = RunGate::terminal(dispatched_mcp_servers);
         crate::events::stop::run(&self.handlers, &self.shell, request, &gate).await
     }
 
     pub(crate) fn preview_interrupt(
         &self,
-        session_id: ThreadId,
-        turn_id: &str,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<HookRunSummary> {
-        let gate = self
-            .scoped_run_gate(session_id, turn_id)
-            .with_terminal_mcp_servers(dispatched_mcp_servers);
-        crate::events::interrupt::preview(&self.handlers, &gate)
+        crate::events::interrupt::preview(&self.handlers, &RunGate::terminal(dispatched_mcp_servers))
     }
 
     pub(crate) async fn run_interrupt(
@@ -415,9 +361,7 @@ impl ClaudeHooksEngine {
         request: InterruptRequest,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> InterruptOutcome {
-        let gate = self
-            .scoped_run_gate(request.session_id, &request.turn_id)
-            .with_terminal_mcp_servers(dispatched_mcp_servers);
+        let gate = RunGate::terminal(dispatched_mcp_servers);
         crate::events::interrupt::run(&self.handlers, &self.shell, request, &gate).await
     }
 }

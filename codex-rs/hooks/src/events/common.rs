@@ -5,7 +5,7 @@ use codex_protocol::protocol::HookOutputEntry;
 use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 
-use crate::engine::ClaimedHandler;
+use crate::engine::ConfiguredHandler;
 use crate::engine::dispatcher;
 pub(crate) use crate::events::added_context::append_additional_context;
 pub(crate) use crate::events::added_context::join_distinct_text_chunks;
@@ -39,7 +39,7 @@ pub(crate) fn command_input_cwd(
     )
 }
 
-/// Identifies a thread-spawned subagent when a normal hook runs inside it.
+/// Identifies a worker to the hooks that run when it starts and stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentHookContext {
     pub agent_id: String,
@@ -54,14 +54,14 @@ pub struct StatelessHookOutcome {
 }
 
 pub(crate) fn serialization_failure_hook_events(
-    handlers: Vec<ClaimedHandler<'_>>,
+    handlers: Vec<&ConfiguredHandler>,
     turn_id: Option<String>,
     error_message: String,
 ) -> Vec<HookCompletedEvent> {
     handlers
         .into_iter()
         .map(|handler| {
-            let mut run = dispatcher::running_summary(handler.handler);
+            let mut run = dispatcher::running_summary(handler);
             run.status = HookRunStatus::Failed;
             run.completed_at = Some(run.started_at);
             // No handler was started, so its elapsed time was not measured.

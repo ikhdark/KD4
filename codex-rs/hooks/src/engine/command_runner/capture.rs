@@ -17,7 +17,7 @@ const HOOK_STREAM_READ_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct CapturedOutput {
-    /// One byte more than the limit if the stream was longer. Capture stops there.
+    /// One byte more than the limit if the stream was longer. The rest is read and dropped.
     bytes: Vec<u8>,
     eof: bool,
 }
@@ -50,23 +50,18 @@ pub(super) async fn capture_output(
 ) -> Result<(), CommandRunError> {
     let mut buffer = [0_u8; HOOK_STREAM_READ_BUFFER_BYTES];
     loop {
-        // Read at most one byte beyond the retained limit, to distinguish
-        // an exact-cap stream followed by EOF from an overflow.
-        let read_size = buffer
-            .len()
-            .min(HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(captured.bytes.len()) + 1);
         let bytes_read = output
-            .read(&mut buffer[..read_size])
+            .read(&mut buffer)
             .await
             .map_err(CommandRunError::Wait)?;
         if bytes_read == 0 {
             captured.eof = true;
             return Ok(());
         }
-        captured.bytes.extend_from_slice(&buffer[..bytes_read]);
-        if captured.was_truncated() {
-            return Err(CommandRunError::OutputLimit);
-        }
+        // Retain at most one byte beyond the limit, to distinguish an exact-cap
+        // stream from an overflow. A chatty hook still runs to its end.
+        let free = (HOOK_STREAM_CAPTURE_MAX_BYTES + 1).saturating_sub(captured.bytes.len());
+        captured.bytes.extend_from_slice(&buffer[..bytes_read.min(free)]);
     }
 }
 
@@ -76,7 +71,6 @@ pub(super) fn finish_captured_command(
     status: Option<ExitStatus>,
     stdout_capture: CapturedOutput,
     stderr_capture: CapturedOutput,
-    overflow: bool,
 ) -> CommandRunResult {
     let exit_code = status.and_then(|status| status.code());
     let mut output_failure = None;
@@ -112,9 +106,6 @@ pub(super) fn finish_captured_command(
     } else {
         stderr_capture.into_diagnostic()
     };
-    if overflow && exit_code.is_none() {
-        output_failure = Some(CommandOutputFailure::OutputLimit);
-    }
     finish_command_run(
         started_at,
         started,
@@ -130,7 +121,6 @@ pub(super) fn finish_captured_command(
                 Some(CommandOutputFailure::UnavailableBlockingInstruction) => {
                     "unavailable_blocking_instruction"
                 }
-                None if overflow => "completed_with_output_limit",
                 None => "completed",
             },
         },

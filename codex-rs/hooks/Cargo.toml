@@ -24,7 +24,6 @@ codex-utils-pty = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 hex = { workspace = true }
 regex = { workspace = true }
-schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

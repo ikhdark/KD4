@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,16 +15,13 @@ use super::common;
 use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::OncePerLimit;
-use crate::engine::ScopedRuns;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::PostToolUseCommandInput;
-use crate::schema::SubagentCommandInputFields;
 
 const OUTPUT_UNUSABLE: &str = "PostToolUse hook output could not be used";
 
@@ -33,7 +29,6 @@ const OUTPUT_UNUSABLE: &str = "PostToolUse hook output could not be used";
 pub struct PostToolUseRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: AbsolutePathBuf,
     /// Original local command execution cwd reported in hook stdin, including
     /// delayed results. `None` retains `cwd`. Hooks still run in `cwd`.
@@ -54,8 +49,6 @@ pub struct PostToolUseRequest {
 pub struct PostToolUsePlan {
     handlers: Arc<[ConfiguredHandler]>,
     matched: Vec<usize>,
-    once_per: Arc<HashMap<String, OncePerLimit>>,
-    scoped_runs: Arc<ScopedRuns>,
 }
 
 impl PostToolUsePlan {
@@ -65,10 +58,6 @@ impl PostToolUsePlan {
 
     fn matched_handlers(&self) -> impl Iterator<Item = &ConfiguredHandler> {
         self.matched.iter().map(|index| &self.handlers[*index])
-    }
-
-    fn gate(&self, request: &PostToolUseRequest) -> ScopedRunGate<'_> {
-        ScopedRunGate::new(&self.once_per, &self.scoped_runs, request.session_id, &request.turn_id)
     }
 }
 
@@ -91,8 +80,6 @@ struct PostToolUseHandlerData {
 
 pub(crate) fn plan(
     handlers: &Arc<[ConfiguredHandler]>,
-    once_per: &Arc<HashMap<String, OncePerLimit>>,
-    scoped_runs: &Arc<ScopedRuns>,
     tool_name: &str,
     matcher_aliases: &[String],
 ) -> PostToolUsePlan {
@@ -104,13 +91,11 @@ pub(crate) fn plan(
     PostToolUsePlan {
         handlers: Arc::clone(handlers),
         matched,
-        once_per: Arc::clone(once_per),
-        scoped_runs: Arc::clone(scoped_runs),
     }
 }
 
 pub(crate) fn preview(plan: &PostToolUsePlan, request: &PostToolUseRequest) -> Vec<HookRunSummary> {
-    common::preview_tool_handlers(plan.matched_handlers(), &plan.gate(request), &request.tool_use_id)
+    common::preview_tool_handlers(plan.matched_handlers(), &RunGate::default(), &request.tool_use_id)
 }
 
 pub(crate) async fn run(
@@ -118,8 +103,7 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: PostToolUseRequest,
 ) -> PostToolUseOutcome {
-    let gate = plan.gate(&request);
-    let matched = dispatcher::claim_selected(plan.matched_handlers(), &gate);
+    let matched = dispatcher::admitted(plan.matched_handlers(), &RunGate::default());
     if matched.is_empty() {
         return outcome_without_execution(Vec::new());
     }
@@ -180,12 +164,9 @@ pub(crate) async fn run(
 /// events across processes. Shell-like tools pass `{ "command": ... }` as
 /// `tool_input`; MCP tools pass their resolved JSON arguments.
 fn command_input_json(request: PostToolUseRequest) -> Result<String, serde_json::Error> {
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PostToolUseCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id,
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
         hook_event_name: HookEventName::PostToolUse.into(),

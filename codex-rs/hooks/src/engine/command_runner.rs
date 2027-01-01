@@ -23,7 +23,6 @@ use tracing::Span;
 
 use super::CommandShell;
 use super::ConfiguredHandler;
-use super::HookExecution;
 use super::dispatcher::hook_scope_label;
 use super::dispatcher::scope_for_event;
 use codex_protocol::protocol::HookEventName;
@@ -56,6 +55,22 @@ pub(crate) struct CommandRunResult {
     pub output_failure: Option<CommandOutputFailure>,
 }
 
+impl CommandRunResult {
+    /// What is left of it for the user: that the hook ran, or how it failed.
+    pub(super) fn without_decision(mut self) -> Self {
+        if self.error.is_none() && self.exit_code != Some(0) {
+            self.error = Some(match self.exit_code {
+                Some(code) => format!("async hook exited with code {code}"),
+                None => "async hook exited without a status code".to_string(),
+            });
+        }
+        self.stdout.clear();
+        self.exit_code = self.error.is_none().then_some(0);
+        self.output_failure = None;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandOutputFailure {
     OutputLimit,
@@ -66,6 +81,19 @@ pub(crate) enum CommandOutputFailure {
 const OUTPUT_LIMIT_EXCEEDED: &str = "hook output exceeded the 1 MiB per-stream limit; its decision is unavailable";
 const BLOCKING_INSTRUCTION_UNUSABLE: &str = "hook exited with a blocking status, but its stderr instruction was incomplete or not valid UTF-8; do not automatically replay the hook";
 const MUTABLE_INSTALL_PATH: &str = "trusted plugin command refers to its mutable install path; use PLUGIN_ROOT or CLAUDE_PLUGIN_ROOT";
+
+/// KD4's own work before the hook runs: finding PowerShell, checking and copying the plugin,
+/// creating the process. The configured timeout starts only after it.
+const PREPARATION_LIMIT: Duration = Duration::from_secs(30);
+
+/// An interrupt waits for its hooks, so for them the preparation is as short as the hook.
+pub(crate) fn preparation_limit(handler: &ConfiguredHandler) -> Duration {
+    if handler.event_name == HookEventName::Interrupt {
+        Duration::from_secs(handler.timeout_sec)
+    } else {
+        PREPARATION_LIMIT
+    }
+}
 
 impl CommandOutputFailure {
     pub(crate) fn message(self) -> &'static str {
@@ -100,14 +128,12 @@ pub(crate) async fn run_command(
     configured_order: usize,
     input_json: &str,
     cwd: &Path,
-    execution: &HookExecution,
 ) -> CommandRunResult {
     run_owned_command(
         build_command(shell, handler, cwd),
         input_json,
         handler,
         codex_utils_pty::ManagedRootProcess::reserve_with_reclaim(),
-        execution,
     )
     .await
 }
@@ -117,29 +143,27 @@ async fn run_owned_command(
     input_json: &str,
     handler: &ConfiguredHandler,
     reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
-    execution: &HookExecution,
 ) -> CommandRunResult {
     let timeout_sec = handler.timeout_sec;
     let event_name = handler.event_name;
     let plugin_trust = handler.plugin_trust.as_ref();
     let started_at = chrono::Utc::now().timestamp();
     let started = Instant::now();
-    let Some(timeout_deadline) = TokioInstant::now().checked_add(Duration::from_secs(timeout_sec))
-    else {
-        return finish_command_error(
-            started_at,
-            started,
-            "hook timeout exceeds supported deadline range".to_string(),
-            "spawn_error",
-        );
-    };
+    let preparation = preparation_limit(handler);
+    let preparation_deadline = TokioInstant::now() + preparation;
+    let preparation_timed_out = || finish_command_error(
+        started_at,
+        started,
+        format!("KD4 could not start the hook within {}s", preparation.as_secs()),
+        "timeout",
+    );
     // Early hooks can wait here for the session's PowerShell lookup.
-    let mut command = match timeout_at(timeout_deadline, command).await {
+    let mut command = match timeout_at(preparation_deadline, command).await {
         Ok(Ok(command)) => command,
         Ok(Err(error)) => {
             return finish_command_error(started_at, started, error.to_string(), "spawn_error");
         }
-        Err(_) => return finish_timeout(started_at, started, timeout_sec),
+        Err(_) => return preparation_timed_out(),
     };
     let plugin_snapshot = if let Some(trust) = plugin_trust {
         // Literal install paths would reopen the mutable bundle. The supported
@@ -155,12 +179,12 @@ async fn run_owned_command(
                 "trust_error",
             );
         }
-        let version = match timeout_at(timeout_deadline, trust.verified_version()).await {
+        let version = match timeout_at(preparation_deadline, trust.verified_version()).await {
             Ok(Ok(version)) => version,
             Ok(Err(error)) => {
                 return finish_command_error(started_at, started, error.to_string(), "trust_error");
             }
-            Err(_) => return finish_timeout(started_at, started, timeout_sec),
+            Err(_) => return preparation_timed_out(),
         };
         let new_cwd = command.as_std().get_current_dir().and_then(|cwd| {
             cwd.strip_prefix(trust.root.as_path()).ok()
@@ -184,7 +208,7 @@ async fn run_owned_command(
         .kill_on_drop(true);
     command.creation_flags(WINDOWS_CREATE_SUSPENDED);
 
-    let managed = match timeout_at(timeout_deadline, reservation).await {
+    let managed = match timeout_at(preparation_deadline, reservation).await {
         Ok(Ok(managed)) => managed,
         Ok(Err(err)) => {
             return finish_command_error(
@@ -194,14 +218,14 @@ async fn run_owned_command(
                 "spawn_error",
             );
         }
-        Err(_) => return finish_timeout(started_at, started, timeout_sec),
+        Err(_) => return preparation_timed_out(),
     };
 
-    if TokioInstant::now() >= timeout_deadline {
-        return finish_timeout(started_at, started, timeout_sec);
+    if TokioInstant::now() >= preparation_deadline {
+        return preparation_timed_out();
     }
 
-    let fence = HookLaunchFence::new(execution);
+    let fence = HookLaunchFence::new();
     let launch_state = Arc::clone(&fence.state);
     let runtime = tokio::runtime::Handle::current();
     let observation = ProcessObservationContext::current();
@@ -209,7 +233,7 @@ async fn run_owned_command(
     let mut launch = tokio::task::spawn_blocking(move || {
         let spawn = || {
             // The process stays suspended until the launch fence permits execution.
-            if TokioInstant::now() >= timeout_deadline
+            if TokioInstant::now() >= preparation_deadline
                 || launch_state.load(Ordering::Acquire) != HOOK_LAUNCH_PENDING
             {
                 return Err(HookLaunchError::Deadline);
@@ -237,7 +261,7 @@ async fn run_owned_command(
                     Box::new(process),
                 ));
             }
-            begin_hook_launch(&launch_state, timeout_deadline)?;
+            begin_hook_launch(&launch_state, preparation_deadline)?;
             if let Err(err) = owned.managed.root.attach_and_resume(pid) {
                 return Err(HookLaunchError::Containment(err, Box::new(process)));
             }
@@ -245,7 +269,7 @@ async fn run_owned_command(
         };
         ProcessObservationContext::scope_sync(observation, spawn)
     });
-    let launched = timeout_at(timeout_deadline, &mut launch).await;
+    let launched = timeout_at(preparation_deadline, &mut launch).await;
     // Finish the launch fence *before* returning or doing pipe I/O. On
     // cancellation during the await its Drop performs the same settlement.
     drop(fence);
@@ -255,7 +279,7 @@ async fn run_owned_command(
             // Abort a still queued task; a started worker keeps containment and
             // will clean up any process that cannot be handed back.
             launch.abort();
-            return finish_timeout(started_at, started, timeout_sec);
+            return preparation_timed_out();
         }
         Ok(Ok(Err(HookLaunchError::Containment(err, process)))) => {
             let _ = process.cleanup().await;
@@ -278,10 +302,8 @@ async fn run_owned_command(
             );
         }
     };
-    if TokioInstant::now() >= timeout_deadline {
-        let _ = process.cleanup().await;
-        return finish_timeout(started_at, started, timeout_sec);
-    }
+    // The hook runs since a moment ago. A timeout beyond the clock is none.
+    let timeout_deadline = tokio::time::sleep(Duration::from_secs(timeout_sec)).deadline();
 
     let owned = process.running_mut();
     let HookPipes {
@@ -344,21 +366,18 @@ async fn run_owned_command(
                 root_status,
                 stdout_capture,
                 stderr_capture,
-                /*overflow*/ false,
             )
         }
         Err(err) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
-            let overflow = matches!(err, CommandRunError::OutputLimit);
-            if !terminal && (overflow || status.as_ref().and_then(ExitStatus::code) == Some(2)) {
+            if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
                 return finish_captured_command(
                     started_at,
                     started,
                     status,
                     stdout_capture,
                     stderr_capture,
-                    overflow,
                 );
             }
             let (error, outcome) = match err {
@@ -372,20 +391,6 @@ async fn run_owned_command(
                     result.stdout = stdout_capture.into_diagnostic();
                     result.stderr = stderr_capture.into_diagnostic();
                     return result;
-                }
-                CommandRunError::OutputLimit => {
-                    return finish_command_run(
-                        started_at,
-                        started,
-                        CommandRunCompletion {
-                            exit_code: status.and_then(|status| status.code()),
-                            stdout: stdout_capture.into_diagnostic(),
-                            stderr: stderr_capture.into_diagnostic(),
-                            output_failure: Some(CommandOutputFailure::OutputLimit),
-                            outcome: "output_limit",
-                            ..Default::default()
-                        },
-                    );
                 }
             };
             finish_command_run(
@@ -407,7 +412,6 @@ async fn run_owned_command(
 enum CommandRunError {
     Stdin(io::Error),
     Wait(io::Error),
-    OutputLimit,
     Timeout,
 }
 

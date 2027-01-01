@@ -17,7 +17,6 @@ use super::context::prepare_hook_feedback;
 use super::hook_permission_mode;
 use super::hook_reason_or_default;
 use super::record_additional_contexts;
-use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
@@ -44,7 +43,6 @@ macro_rules! tool_hook_request {
         $request {
             session_id: $sess.session_id().into(),
             turn_id: $turn.sub_id.clone(),
-            subagent: thread_spawn_subagent_hook_context($sess, $turn),
             tool_cwd: hook_tool_cwd($tool_cwd),
             model: $turn.model_info.slug.clone(),
             permission_mode: hook_permission_mode($turn),

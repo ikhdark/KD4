@@ -5,7 +5,7 @@
 //! stopping execution outright; instead they can return a concrete allow/deny
 //! decision, or decline to decide and let the normal approval flow continue.
 //!
-//! Preview pending handlers for the UI, then run claimed handlers concurrently.
+//! Preview pending handlers for the UI, then run them concurrently.
 //! Report each result in configured order. Any denial wins; without denials,
 //! an allow wins over no verdict.
 use std::path::PathBuf;
@@ -14,13 +14,12 @@ use super::common;
 use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::PermissionRequestCommandInput;
-use crate::schema::SubagentCommandInputFields;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
@@ -35,7 +34,6 @@ const NO_REASON: &str = "PermissionRequest hook denied execution without providi
 pub struct PermissionRequestRequest {
     pub session_id: ThreadId,
     pub turn_id: String,
-    pub subagent: Option<common::SubagentHookContext>,
     pub cwd: PathBuf,
     /// Local approval action cwd reported in hook stdin. `None` retains `cwd`.
     /// The hook process still runs in `cwd`.
@@ -66,7 +64,7 @@ pub struct PermissionRequestOutcome {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PermissionRequestRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
     let matched = dispatcher::matching_handlers_for_matcher_inputs(
@@ -81,10 +79,10 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: PermissionRequestRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> PermissionRequestOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let matched = dispatcher::claim_handlers(
+    let matched = dispatcher::handlers_to_run(
         handlers,
         gate,
         HookEventName::PermissionRequest,
@@ -160,12 +158,9 @@ fn resolve_permission_request_decision<'a>(
 }
 
 fn build_command_input(request: PermissionRequestRequest) -> PermissionRequestCommandInput {
-    let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     PermissionRequestCommandInput {
         session_id: request.session_id.to_string(),
         turn_id: request.turn_id,
-        agent_id: subagent.agent_id,
-        agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
         hook_event_name: HookEventName::PermissionRequest.into(),

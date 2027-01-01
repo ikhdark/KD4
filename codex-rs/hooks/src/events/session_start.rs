@@ -11,7 +11,7 @@ use crate::events::added_context::ContextInjectingHandlerData;
 use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
@@ -49,17 +49,6 @@ pub struct SessionStartRequest {
     pub target: StartHookTarget,
 }
 
-impl SessionStartRequest {
-    /// Returns the turn that scopes `once_per` limits: a subagent start carries
-    /// its own turn, while a session start uses the dispatching turn.
-    pub(crate) fn scope_turn_id<'a>(&'a self, turn_id: Option<&'a str>) -> &'a str {
-        match &self.target {
-            StartHookTarget::SessionStart { .. } => turn_id.unwrap_or_default(),
-            StartHookTarget::SubagentStart { turn_id, .. } => turn_id,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum StartHookTarget {
     SessionStart {
@@ -91,7 +80,7 @@ impl StartHookTarget {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &SessionStartRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(
         handlers,
@@ -106,9 +95,9 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: SessionStartRequest,
     turn_id: Option<String>,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> ContextInjectingHookOutcome {
-    let matched = dispatcher::claim_handlers(
+    let matched = dispatcher::handlers_to_run(
         handlers,
         gate,
         request.target.event_name(),

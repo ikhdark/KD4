@@ -10,7 +10,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use super::common;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
-use crate::engine::ScopedRunGate;
+use crate::engine::RunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
@@ -35,7 +35,7 @@ pub struct InterruptOutcome {
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(handlers, gate, HookEventName::Interrupt, &[])
 }
@@ -44,9 +44,9 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: InterruptRequest,
-    gate: &ScopedRunGate<'_>,
+    gate: &RunGate<'_>,
 ) -> InterruptOutcome {
-    let matched = dispatcher::claim_handlers(handlers, gate, HookEventName::Interrupt, &[]);
+    let matched = dispatcher::handlers_to_run(handlers, gate, HookEventName::Interrupt, &[]);
     if matched.is_empty() {
         return InterruptOutcome::default();
     }
