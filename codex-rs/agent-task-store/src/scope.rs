@@ -52,6 +52,17 @@ pub(crate) fn is_scratch(path: &str) -> bool {
     path.contains(&folder)
 }
 
+/// What a path of the repository's own scratch folder names in it, without the folder of an assignment.
+pub(crate) fn below_scratch(path: &str) -> Option<&str> {
+    let folder = path.get(..DISPOSABLE_FOLDER.len())?;
+    let below = path[folder.len()..].strip_prefix('/')?;
+    if !folder.eq_ignore_ascii_case(DISPOSABLE_FOLDER) {
+        return None;
+    }
+    let assigned = below.split_once('/').filter(|(first, _)| first.parse::<crate::AssignmentId>().is_ok());
+    Some(assigned.map_or(below, |(_, rest)| rest))
+}
+
 /// A scope as the author of an assignment writes it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

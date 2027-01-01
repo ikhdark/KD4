@@ -75,6 +75,12 @@ fn outside_write_authority(path: &str) -> StoreError {
     StoreError::InvalidScope(format!("source write outside declared authority: {path}"))
 }
 
+/// The worker's own scratch folder needs no scope, so the refusal names the path that would pass.
+fn outside_own_scratch(assignment: &Assignment, path: &str, below: &str) -> StoreError {
+    let own = crate::scope::worker_scratch(assignment.assignment_id);
+    StoreError::InvalidScope(format!("{path} is outside this assignment's scratch folder. Use {own}/{below}"))
+}
+
 /// Authorize a normalized repository-relative endpoint against the actual
 /// directory lookup policy. Absolute paths and traversal are never authority.
 pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: Option<&AttemptAmendment>,
@@ -123,7 +129,10 @@ impl<'a> SourceWriteAuthorizer<'a> {
                         && self.paths.covers(scope, path, false)
                 }))
         {
-            return Err(outside_write_authority(path));
+            return Err(match crate::scope::below_scratch(path) {
+                Some(below) => outside_own_scratch(assignment, path, below),
+                None => outside_write_authority(path),
+            });
         }
         let prohibited = assignment.prohibited_changes.iter()
             .flat_map(|WriteProhibition::Paths { scopes }| scopes)
