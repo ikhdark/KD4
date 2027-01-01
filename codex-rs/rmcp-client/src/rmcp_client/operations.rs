@@ -23,6 +23,7 @@ use crate::elicitation_timing::active_time_timeout;
 pub(crate) use liveness::SessionLiveness;
 use cancellation::OperationCancellationGuard;
 use cancellation::OperationRequestTracker;
+use liveness::CONFIRMING_PINGS;
 use liveness::LIVENESS_PROBE_MAX;
 use liveness::LivenessProbeOutcome;
 
@@ -103,7 +104,7 @@ async fn send_tracked_request_observed(
         .send_request_with_option(request, options)
         .await?;
     let _progress_route = item_token
-        .map(|token| routes.register(handle.progress_token.clone(), token));
+        .map(|token| routes.register(handle.progress_token.clone(), token, tracker.pause_state.clone()));
     drop(registration);
     let id = handle.id.clone();
     tracker.register(service, id.clone());
@@ -155,17 +156,40 @@ impl RmcpClient {
                 let epoch = state.epoch;
                 let liveness = Arc::clone(&liveness);
                 tokio::spawn(async move {
-                    let outcome = Self::run_liveness_probe(service).await;
-                    let mut state = liveness
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.epoch == epoch {
-                        state.probe = None;
-                        if matches!(outcome, LivenessProbeOutcome::Responsive) {
-                            state.suspect = false;
+                    // False once a newer timeout owns the state.
+                    let record = |update: fn(&mut SessionLiveness)| {
+                        let mut state = liveness
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let is_current = state.epoch == epoch;
+                        if is_current {
+                            update(&mut state);
+                        }
+                        is_current
+                    };
+                    let outcome = Self::run_liveness_probe(Arc::clone(&service)).await;
+                    let is_responsive = matches!(outcome, LivenessProbeOutcome::Responsive);
+                    let is_current = record(if is_responsive {
+                        |state| {
+                            state.probe = None;
+                            state.mark_responsive();
+                        }
+                    } else {
+                        |state| state.probe = None
+                    });
+                    sender.send_replace(Some(outcome));
+                    if is_responsive || !is_current {
+                        return;
+                    }
+                    for _ in 0..CONFIRMING_PINGS {
+                        if let LivenessProbeOutcome::Responsive =
+                            Self::run_liveness_probe(Arc::clone(&service)).await
+                        {
+                            record(SessionLiveness::mark_responsive);
+                            return;
                         }
                     }
-                    sender.send_replace(Some(outcome));
+                    record(|state| state.is_silent = true);
                 });
                 observation
             }
