@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use std::path::PathBuf;
 
 use codex_analytics::TrackEventsContext;

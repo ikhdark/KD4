@@ -2,6 +2,7 @@
 
 mod prompt_form;
 mod read_offers;
+mod unusable_images;
 
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -19,6 +20,9 @@ pub(crate) use read_offers::ProviderReadOffers;
 pub(super) use read_offers::FinishReadOfferMeasurements;
 pub(super) use read_offers::project_provider_read_outputs;
 pub(super) use read_offers::provider_read_index;
+pub(crate) use unusable_images::ImageUse;
+pub(crate) use unusable_images::leave_out_images;
+pub(super) use unusable_images::refuse_images;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();

@@ -38,7 +38,6 @@ pub(super) fn project_retirement_checkpoint(
 /// check then prices the whole rewritten history, not the provider's previous
 /// total minus local savings. Keep that check in addition to the trigger.
 pub(super) fn rewritten_history_reclaim(
-    turn: &TurnContext,
     status: &context_window::ContextWindowTokenStatus,
     tokens: i64,
 ) -> u64 {

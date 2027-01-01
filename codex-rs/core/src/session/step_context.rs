@@ -38,12 +38,21 @@ pub(crate) struct McpToolSnapshot {
 const MCP_SNAPSHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn bounded_mcp_snapshot(
+    mcp: &McpRuntimeSnapshot,
     capture: impl std::future::Future<Output = McpToolSnapshot>,
 ) -> McpToolSnapshot {
     match tokio::time::timeout(MCP_SNAPSHOT_DEADLINE, capture).await {
-        Ok(snapshot) => snapshot,
+        Ok(snapshot) => {
+            mcp.remember_catalog(&snapshot);
+            snapshot
+        }
         Err(_) => {
             tracing::warn!("MCP catalog did not stabilize before the sampling deadline");
+            // The same servers are connecting again. Their last complete catalog keeps the
+            // tool list, and so the cached prefix. A call to a lost tool fails by itself.
+            if let Some(last) = mcp.last_catalog() {
+                return last;
+            }
             // Advertise no MCP capabilities when a coherent catalog is unavailable.
             // This distinct identity prevents reuse of a router from a real catalog.
             // The next sampling step gets a new capture attempt.
@@ -156,7 +165,7 @@ impl StepContext {
     pub(crate) async fn mcp_tool_snapshot(&self) -> &McpToolSnapshot {
         self.mcp_tool_snapshot
             .get_or_init(|| async {
-                bounded_mcp_snapshot(async {
+                bounded_mcp_snapshot(&self.mcp, async {
                     // Required startup is validated by construction. Optional
                     // discovery must not hide another server's ready tools.
                     loop {

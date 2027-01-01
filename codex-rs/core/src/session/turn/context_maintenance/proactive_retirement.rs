@@ -193,7 +193,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         return false;
     }
     // A proactive cache rewrite must not itself force immediate compaction.
-    if rewritten_history_reclaim(turn_context, &status, limit_tokens) > 0 {
+    if rewritten_history_reclaim(&status, limit_tokens) > 0 {
         observation.outcome = RetirementOutcome::RewriteExceedsLimit;
         return false;
     }

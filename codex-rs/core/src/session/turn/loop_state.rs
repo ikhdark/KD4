@@ -47,6 +47,9 @@ pub(super) struct TurnLoopState {
     pub(super) accepted_final_message: Option<AcceptedFinalMessage>,
     pub(super) completion_assessment: Option<TurnCompletionAssessment>,
     pub(super) runtime_gap: Option<RuntimeGap>,
+    /// Failed runs of the changed code, as the user would read them.
+    pub(super) failed_runs: Option<String>,
+    pub(super) missed_edits: Vec<serde_json::Value>,
     pub(super) stop_hook_active: bool,
     pub(super) pending_continuation_cause: Option<ContinuationCause>,
     pub(super) pending_generation_request: Option<GenerationRequestDisposition>,
@@ -80,6 +83,8 @@ impl TurnLoopState {
             accepted_final_message: None,
             completion_assessment: None,
             runtime_gap: None,
+            failed_runs: None,
+            missed_edits: Vec::new(),
             stop_hook_active: false,
             pending_continuation_cause: None,
             pending_generation_request: None,

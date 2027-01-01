@@ -267,7 +267,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     // calibrated estimator and both of the triggering pressure limits.
     let fits = |saved: i64, rewritten: i64| {
         saved > 0
-            && rewritten_history_reclaim(turn_context, &status, rewritten) == 0
+            && rewritten_history_reclaim(&status, rewritten) == 0
             && status.auto_compact_scope_tokens.saturating_sub(saved) < limit
             && status.full_context_window_limit
                 .is_none_or(|full| pressure_tokens.saturating_sub(saved) < full)

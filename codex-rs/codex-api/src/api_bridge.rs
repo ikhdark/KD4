@@ -99,6 +99,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             refused_before_output: false,
         },
         ApiError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
+        ApiError::InvalidImage => CodexErr::InvalidImageRequest(),
         ApiError::CyberPolicy { message } => CodexErr::CyberPolicy { message },
         ApiError::Transport(transport) => match transport {
             TransportError::Http {
@@ -161,7 +162,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
 
                 if status == http::StatusCode::BAD_REQUEST {
                     if body_text
-                        .contains("The image data you provided does not represent a valid image")
+                        .contains(crate::responses_stream::INVALID_IMAGE_MESSAGE)
                     {
                         CodexErr::InvalidImageRequest()
                     } else {

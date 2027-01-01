@@ -227,6 +227,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
         ApiError::WebsocketClosed { .. } => "websocket closed",
         ApiError::RateLimit(_) => "rate limit",
         ApiError::InvalidRequest { .. } => "invalid request",
+        ApiError::InvalidImage => "invalid image",
         ApiError::CyberPolicy { .. } => "cyber policy",
         ApiError::ServerOverloaded { .. } => "server overloaded",
         ApiError::IncompleteResponse(_) => "incomplete response",

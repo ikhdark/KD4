@@ -11,7 +11,7 @@ use context_baseline::commit_accepted_context_baseline;
 use interruption_recovery::interruption_can_be_reconciled;
 pub(super) use interruption_recovery::lost_response_can_be_followed;
 use interruption_recovery::save_tool_checkpoint;
-use restored_image_notice::warn_restored_images_omitted;
+pub(super) use restored_image_notice::warn_earlier_images_omitted;
 use usage_accounting::CompletedUsage;
 use usage_accounting::SampledHistory;
 use usage_accounting::account_completed_response;
@@ -192,7 +192,7 @@ pub(super) fn try_run_sampling_request<'a>(
             select_admitted_prompt(&sess, &turn_context, prompt, &cancellation_token).await?;
         let prompt = read_prompt.as_ref().unwrap_or(prompt);
         if omitted_restored_user_images {
-            warn_restored_images_omitted(&sess, &turn_context).await;
+            warn_earlier_images_omitted(&sess, &turn_context).await;
         }
         let request_effort = sess.request_reasoning_effort(&turn_context).await;
         let service_tier = service_tier_for_sampling(&sess, &turn_context).await;

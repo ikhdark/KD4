@@ -18,6 +18,10 @@ use world_state_messages::render_world_state;
 use super::context_contributors::collection::CONTRIBUTION_KEY_PREFIX;
 
 impl Session {
+    pub(crate) async fn session_source(&self) -> codex_protocol::protocol::SessionSource {
+        self.state.lock().await.session_configuration.session_source.clone()
+    }
+
     pub(super) async fn build_context_candidate(
         &self,
         turn_context: &TurnContext,

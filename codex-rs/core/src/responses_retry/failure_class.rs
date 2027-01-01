@@ -28,7 +28,7 @@ pub(super) async fn waits_out_outages(sess: &Session, session_source: &SessionSo
         return interactive(session_source);
     }
     match sess.services.agent_control.root_session_for_permissions(sess.thread_id).await {
-        Some(root) => interactive(&root.state.lock().await.session_configuration.session_source),
+        Some(root) => interactive(&root.session_source().await),
         None => false,
     }
 }

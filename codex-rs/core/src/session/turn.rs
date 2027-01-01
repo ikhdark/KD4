@@ -69,6 +69,8 @@ use std::sync::Arc;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -90,6 +92,9 @@ pub(crate) use sampling_request::prepare_sampling_prompt_for_client;
 pub(super) use opened_project::OpenedRemoteProject;
 use pending_plan::planning_failure_with_timing;
 use prepared_prompt::AdmissionRefusedProjection;
+pub(crate) use prepared_prompt::ImageUse;
+pub(crate) use prepared_prompt::leave_out_images;
+use prepared_prompt::refuse_images;
 use sampling_attempt::SamplingRequestResult;
 use answer_delivery::CompletionAcceptance;
 use answer_delivery::accept_completion;
@@ -135,6 +140,8 @@ use request_settlement::SampledOutput;
 use request_settlement::observe_sampled_output;
 use request_settlement::settle_request_evidence;
 use sampling_request::dispatch_logical_request;
+
+const IMAGES_LEFT_OUT: &str = "The provider rejected an image as invalid but did not say which one. KD4 asks again without these images, which stay in the conversation:";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -858,9 +865,20 @@ pub(crate) fn run_turn<'a>(
                     }
                 }
                 Err(codex_error @ CodexErr::InvalidImageRequest()) => {
-                    // This provider error has no item/index attribution. Do not
-                    // destroy valid siblings or make a retry/resume see different
-                    // canonical evidence by guessing which image was rejected.
+                    // This provider error has no item/index attribution. Ask again without
+                    // the images that it can mean, and never for the same ones twice.
+                    // History keeps them all. The refused request did no work.
+                    let left_out = refuse_images(&sess).await;
+                    if !left_out.is_empty() {
+                        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                            message: format!("{IMAGES_LEFT_OUT} {}", left_out.join(", ")),
+                        })).await;
+                        logical_generation_budget.release_undispatched(generation_budget_admission);
+                        state.pending_generation_request = Some(generation_request);
+                        state.missing_answer_terminal_repair_revision = repair_revision;
+                        state.blocked_delivery = prior_delivery;
+                        continue 'sampling_loop;
+                    }
                     sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
                     sess.publish_turn_error(
                         &turn_context,
