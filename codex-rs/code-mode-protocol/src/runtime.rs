@@ -24,8 +24,10 @@ pub use tool_deadlines::DEFAULT_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::MAX_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::NESTED_TOOL_TIMEOUT_GRACE_MS;
 pub use tool_deadlines::WORKSPACE_HANDOFF_MS;
+pub use tool_deadlines::WORKSPACE_WRITE_WAIT_MS;
 pub use tool_deadlines::explicit_tool_timeout;
 pub use tool_deadlines::tool_owned_timeout_with_grace;
+pub use tool_deadlines::workspace_admission_ms;
 pub use tool_deadlines::workspace_read_admission_ms;
 
 pub const DEFAULT_EXEC_YIELD_TIME_MS: u64 = 10_000;

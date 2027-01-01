@@ -70,6 +70,7 @@ pub(super) async fn acquire_patch_workspace(
     cancellation_token: &tokio_util::sync::CancellationToken,
     turn_timing_state: &Arc<crate::turn_timing::TurnTimingState>,
     holder: crate::scoped_workspace_gate::WorkspaceGateCall,
+    nested_deadline: Option<std::time::Instant>,
 ) -> Result<crate::scoped_workspace_gate::WorkspaceLease, PatchWorkspaceWaitError> {
     // Waiting for another patch is tool activity, not model orchestration or
     // executor setup. Validation has a separate gate.
@@ -79,7 +80,7 @@ pub(super) async fn acquire_patch_workspace(
     // in any session of this process can attribute its wait.
     let claim = additions.map_or(OperationClaim::Workspace, OperationClaim::Endpoints);
     let acquisition = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
-        cwd, claim, holder,
+        cwd, claim, holder, nested_deadline,
     );
     tokio::select! {
         biased;

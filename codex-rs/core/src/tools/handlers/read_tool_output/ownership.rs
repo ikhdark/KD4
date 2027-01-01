@@ -117,40 +117,40 @@ pub(crate) async fn route_audit_to_readable_owner(
 // Ownership diagnosis must not turn a failed lookup into a long wait.
 const ARTIFACT_OWNER_RELATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// A handle missing from this thread may still be retained by the thread that
-/// produced it, such as a subagent. Name that owner instead of reporting
-/// expiry; recovery itself stays confined to the calling thread.
-/// Under a foreign `source_thread_id` only an owner the caller can read is
-/// named: the caller itself or a known live descendant. Otherwise the storage
-/// owner's expiry answer stands.
+/// The thread to read instead when `missed` does not keep the artifact: the caller itself or one of its
+/// workers. Reading it still passes the ordinary authorization.
+pub(super) async fn readable_owner(
+    invocation: &ToolInvocation,
+    artifact_id: &str,
+    missed: codex_protocol::ThreadId,
+) -> Option<codex_protocol::ThreadId> {
+    let session = &invocation.session;
+    let home = invocation.step_context.turn.config.codex_home.as_path();
+    let owner = find_other_thread_artifact_owner(home, &missed.to_string(), artifact_id).await?;
+    match owner_relation(session, &owner, &mut None).await {
+        OwnerRelation::Caller => Some(session.thread_id),
+        OwnerRelation::Descendant => codex_protocol::ThreadId::from_string(&owner).ok(),
+        OwnerRelation::Unknown => None,
+    }
+}
+
+/// No thread that the caller may read keeps the artifact. Another owner is named only to a caller that
+/// asked its own thread; otherwise the storage owner's expiry answer stands.
 pub(super) async fn missing_artifact_error(
     invocation: &ToolInvocation,
     artifact_id: &str,
     source_thread_id: codex_protocol::ThreadId,
 ) -> String {
-    let session = &invocation.session;
-    let Some(owner_thread_id) = find_other_thread_artifact_owner(
-        invocation.step_context.turn.config.codex_home.as_path(),
-        &source_thread_id.to_string(),
-        artifact_id,
-    )
-    .await
-    else {
+    if source_thread_id != invocation.session.thread_id {
         return ReadToolOutputError::Expired.for_model();
-    };
-    let known_descendant = match owner_relation(session, &owner_thread_id, &mut None).await {
-        OwnerRelation::Caller => return caller_owned_handle_message(&owner_thread_id),
-        OwnerRelation::Descendant => true,
-        OwnerRelation::Unknown if source_thread_id != session.thread_id => {
-            return ReadToolOutputError::Expired.for_model();
-        }
-        OwnerRelation::Unknown => false,
-    };
-    ReadToolOutputError::OwnedByOtherThread {
-        owner_thread_id,
-        known_descendant,
     }
-    .for_model()
+    let home = invocation.step_context.turn.config.codex_home.as_path();
+    match find_other_thread_artifact_owner(home, &source_thread_id.to_string(), artifact_id).await {
+        Some(owner_thread_id) => {
+            ReadToolOutputError::OwnedByOtherThread { owner_thread_id, known_descendant: false }.for_model()
+        }
+        None => ReadToolOutputError::Expired.for_model(),
+    }
 }
 
 // A handle the caller owns, addressed through a foreign `source_thread_id`.

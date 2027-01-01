@@ -85,7 +85,7 @@ impl Handoff<'_> {
         let call = WorkspaceGateCall { tool_name: SUBMIT_AGENT_RECEIPT_TOOL.into(), call_id: self.call_id.into() };
         let (root, held) = self.held_still().await?;
         let claim = OperationClaim::Subtrees { root: &root, paths: &held };
-        let admission = acquire_patch_operation_with_timeout(primary.native_cwd(), claim, call);
+        let admission = acquire_patch_operation_with_timeout(primary.native_cwd(), claim, call, None);
         let lease = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => return Err(cancelled()),

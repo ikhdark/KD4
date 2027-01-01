@@ -24,8 +24,20 @@ pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;
 pub const WORKSPACE_HANDOFF_MS: u64 =
     crate::command_outcome::DEFAULT_COMMAND_STALL_TIMEOUT_MS + NESTED_TOOL_TIMEOUT_GRACE_MS;
 
+/// How long a patch or a worker's report waits for its turn in the workspace. Nothing has started by
+/// then, so waiting repeats no effect, while a refusal leaves finished work to be sent again.
+pub const WORKSPACE_WRITE_WAIT_MS: u64 = 300_000;
+
 pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
     crate::is_workspace_read_name(native_name).then_some(WORKSPACE_HANDOFF_MS)
+}
+
+/// What a nested call may spend on getting into the workspace, beside the time for its own work.
+pub fn workspace_admission_ms(native_name: &str) -> Option<u64> {
+    if native_name == "apply_patch" {
+        return Some(WORKSPACE_WRITE_WAIT_MS);
+    }
+    workspace_read_admission_ms(native_name)
 }
 
 /// Hard deadline for an explicit `{timeout_ms}`. A tool that hands back live work
