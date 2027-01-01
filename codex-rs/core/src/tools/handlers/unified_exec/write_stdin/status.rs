@@ -27,7 +27,7 @@ pub(super) async fn observe_status(
     let incarnation = args.incarnation.ok_or_else(|| {
         FunctionCallError::structured(ToolFailure::no_effects(
             ToolFailureCode::StaleInput,
-            "status_only requires incarnation from the originating session_capabilities",
+            "no process with this session_id was started here",
         ))
     })?;
     let observed = session.services.unified_exec_manager

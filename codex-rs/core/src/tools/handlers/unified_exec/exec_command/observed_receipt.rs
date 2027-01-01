@@ -14,27 +14,14 @@ use super::diagnostics::attach_command_failure_advisory;
 use super::launch_result::LaunchedCommand;
 use super::launch_result::TrackedExecution;
 
-const SEARCH_COLLECTION_INCOMPLETE: &str = concat!(
-    "The process may be running or have unread output after exit. ",
-    "This is not a no-match result.",
-);
-const SEARCH_COLLECTION_RECOVERY: &str = concat!(
-    "Pass continuation.arguments unchanged to manage_process to collect the terminal result and drain unread output. ",
-    "Only if the acquisition is obsolete or superseded and session_capabilities.cancellation is true, ",
-    "add terminate: true inside continuation.arguments.arguments to cancel. ",
-    "If replacing the search with bounded searches, carry forward the original unread scope; cancellation does not establish coverage.",
-);
+const SEARCH_COLLECTION_INCOMPLETE: &str =
+    "This is not a no-match result; the rest arrives by itself with a later tool result.";
 
-fn search_collection_incomplete(has_continuation: bool) -> String {
-    let mut notice = format!(
-        "Search collection incomplete ({} s observation window): {SEARCH_COLLECTION_INCOMPLETE}",
+fn search_collection_incomplete() -> String {
+    format!(
+        "Search still running after {} s. {SEARCH_COLLECTION_INCOMPLETE}",
         NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
-    );
-    if has_continuation {
-        notice.push(' ');
-        notice.push_str(SEARCH_COLLECTION_RECOVERY);
-    }
-    notice
+    )
 }
 
 pub(super) async fn observed_receipt(
@@ -53,8 +40,7 @@ pub(super) async fn observed_receipt(
     // partial listing of a search that is still scanning for its
     // complete answer or for a no-match result.
     if launched.nested_search_window && response.process_id.is_some() {
-        let notice = search_collection_incomplete(response.collection_handle().is_some());
-        append_notice(&mut response.repair_notice, "\n", notice);
+        append_notice(&mut response.repair_notice, "\n", search_collection_incomplete());
     }
     if let Some(process_id) = response.process_id {
         if let Some(capabilities) = &response.session_capabilities {

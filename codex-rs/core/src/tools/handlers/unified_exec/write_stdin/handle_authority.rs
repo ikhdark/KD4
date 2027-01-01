@@ -12,7 +12,15 @@ use super::retained_receipt::completed_process_output;
 use super::retained_receipt::durable_evidence_note;
 
 const PROCESS_HANDLE_STALE: &str =
-    "process handle is stale or lacks its creation identity; supply incarnation from the originating session_capabilities. No process was polled, written, or terminated.";
+    "process handle is stale or was never issued here. No process was polled, written, or terminated.";
+
+/// A call that names only the session means the process that has the ID: this thread's
+/// manager issues an ID once and never for a restored handle. A wrong identity stays refused.
+pub(super) async fn fill_incarnation(session: &Session, args: &mut WriteStdinArgs) {
+    if args.incarnation.is_none() {
+        args.incarnation = session.services.unified_exec_manager.receipt_incarnation(args.session_id).await;
+    }
+}
 
 pub(super) enum HandleAuthority {
     Live {

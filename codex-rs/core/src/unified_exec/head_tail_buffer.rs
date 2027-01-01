@@ -276,6 +276,12 @@ impl HeadTailBuffer {
         meaningful
     }
 
+    /// The end of what is retained, without collecting it.
+    pub(crate) fn latest_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        let retained = self.retained_bytes();
+        self.head.iter().chain(&self.tail).skip(retained.saturating_sub(max_bytes)).copied().collect()
+    }
+
     pub(crate) fn pending_output(&self) -> Option<&Self> {
         self.pending_report.as_deref()
     }

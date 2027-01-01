@@ -30,10 +30,15 @@ const RETRY_UNSENT_INPUT_ONLY: &str =
 const CORRECT_REFUSED_INPUT: &str =
     "The process was not touched. Correct this call on the same handle, or pass live_operations[0].arguments to manage_process to collect output. Do not start the command again while this one runs.";
 const COLLECT_EXISTING_OPERATION: &str =
-    "Pass live_operations[0].arguments unchanged to manage_process to collect the existing operation. Do not resend input or launch a replacement command. A retired handle is not proof of rollback.";
-
+    "The command still has its owner; details.process is its state now. Do not resend input or start a replacement. live_operations[0].arguments passed to manage_process collects the rest.";
+const RESULT_ATTACHED: &str =
+    "The command has ended; details.receipt is its result. Do not resend input.";
+const NO_RECEIPT: &str =
+    "Neither a live process nor a saved result exists for this handle. What the command did is unknown: check its effects before starting it again.";
 const RECOVER_PROCESS_RECEIPT: &str =
-    "Pass details.passive_poll.arguments unchanged to manage_process to look for the receipt. A live owner was not confirmed. Do not resend input or restart the command.";
+    "The saved result could not be read in time. Pass details.passive_poll.arguments to manage_process to look for it. Do not resend input or restart the command.";
+/// The end of the output that a failed interaction shows.
+const LATEST_OUTPUT_BYTES: usize = 1_024;
 
 fn write_stdin_failed(err: impl std::fmt::Display) -> String {
     format!("manage_process failed: {err}")
@@ -60,7 +65,6 @@ pub(super) async fn stdin_failure(
         session.services.unified_exec_manager.process_output_recovery(session_id, incarnation),
     )
     .await;
-    let passive_poll = || ToolOperationHandle::process_collection(session_id, incarnation);
     let (mut reference, live_operation) = match observed {
         Ok(Some(recovery)) => (recovery.reference, recovery.live_operation),
         Ok(None) => (RawOutputArtifact::output_reference(None), None),
@@ -77,17 +81,31 @@ pub(super) async fn stdin_failure(
     let mut details = serde_json::json!({"output_reference": reference});
     let next_action = if let Some(operation) = live_operation {
         failure.live_operations.push(operation);
+        let manager = &session.services.unified_exec_manager;
+        if let Ok(Ok((_, mut state))) = bounded_failure_read(bound, manager.process_status(session_id, incarnation)).await {
+            state["latest_output"] = manager.peek_latest_output(session_id, incarnation, LATEST_OUTPUT_BYTES).into();
+            details["process"] = state;
+        }
         match code {
             _ if failure.retry_safe => RETRY_UNSENT_INPUT_ONLY,
             ToolFailureCode::InvalidInput => CORRECT_REFUSED_INPUT,
             _ => COLLECT_EXISTING_OPERATION,
         }
     } else {
-        // Passive receipt lookup can still use the exact identity. It is not
-        // a live operation or authority to retry an effect-bearing request.
-        details["passive_poll"] = serde_json::json!(passive_poll());
+        // The exact identity still finds a receipt. It is not a live operation
+        // or authority to retry an effect-bearing request.
         failure.retry_safe = false;
-        RECOVER_PROCESS_RECEIPT
+        match bounded_failure_read(bound, session.retained_process_result(session_id, incarnation)).await {
+            Ok(Ok(Some(receipt))) => {
+                details["receipt"] = receipt;
+                RESULT_ATTACHED
+            }
+            Ok(Ok(None)) => NO_RECEIPT,
+            Ok(Err(_)) | Err(_) => {
+                details["passive_poll"] = serde_json::json!(ToolOperationHandle::process_collection(session_id, incarnation));
+                RECOVER_PROCESS_RECEIPT
+            }
+        }
     };
     failure.details = Some(details);
     failure.safe_next_actions.push(next_action.into());

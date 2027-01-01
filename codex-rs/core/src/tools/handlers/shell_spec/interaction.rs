@@ -20,7 +20,7 @@ use super::output::unified_exec_output_schema;
 const INTERACTION_RECOVER_STREAMS_DESCRIPTION: &str =
     "Set by await_command when a poll needs it. For ordinary polling only, without input, close_stdin, terminate or observation-only modes. On a drained exit, recover exact UTF-8 stdout/stderr from the same owner's bounded snapshot, including earlier polls. Check streams_complete; unavailable for retained-history-only results, PTYs, gaps, or more than 1 MiB total. Recovery does not replay input, relaunch, or change this poll's combined display cursor.";
 const INTERACTION_STATUS_ONLY_DESCRIPTION: &str =
-    "Read the current owner's lifecycle snapshot or retained terminal evidence without collecting output, acknowledging bytes, advancing recovery/event cursors, or retiring the handle. Requires the originating incarnation. Expired owners reuse the original durable receipt and output reference, not a dead process handle. Omit input, termination, wait, output-budget and event_filter options. Returns running, exited, uncertain or unavailable; unavailable is not evidence of exit, and exited is not success or complete output delivery. This is not a command receipt for await_command; use ordinary manage_process/interact to collect output.";
+    "Read the current owner's lifecycle snapshot or retained terminal evidence without collecting output, acknowledging bytes, advancing recovery/event cursors, or retiring the handle. Expired owners reuse the original durable receipt and output reference, not a dead process handle. Omit input, termination, wait, output-budget and event_filter options. Returns running, exited, uncertain or unavailable; unavailable is not evidence of exit, and exited is not success or complete output delivery. This is not a command receipt for await_command; use ordinary manage_process/interact to collect output.";
 const INTERACTION_EVENT_FILTER_DESCRIPTION: &str =
     "Conditional process wait for readiness/error literals or exit. Observation-only: omit other controls/output budgets. Replays retained producer bytes unless after is supplied, then waits through irrelevant output until a match or terminal event. Empty contains subscribes only to the incarnation-bound lifecycle owner, without reading logs or advancing output_cursor. exit_status distinguishes confirmed exited, timed_out, unavailable exit ownership/evidence, and not_observed (a literal event without exit). Each call closes on return, deadline or cancellation; cancellation never terminates the process. Exit/failure are always included, even without a literal match.";
 const INTERACTION_EVENT_STREAM_DESCRIPTION: &str = "Default any. PTY output is stdout.";
@@ -33,7 +33,7 @@ const INTERACTION_TERMINATE_DESCRIPTION: &str =
 const INTERACTION_CLOSE_STDIN_DESCRIPTION: &str =
     "True closes piped stdin after previously accepted input, delivering real EOF. Idempotent; later writes fail. Requires empty chars and session_capabilities.close_stdin=true. Cannot combine with terminate, status_only, event_filter or wait_for_output=true. Terminal Ctrl-D is not pipe EOF.";
 const INTERACTION_INCARNATION_DESCRIPTION: &str =
-    "Exact creation identity from the originating session_capabilities.incarnation. Required with session_id for polling, input, and termination; a session_id alone is rejected.";
+    "Creation identity from session_capabilities.incarnation. Filled in when omitted.";
 const INTERACTION_ACKNOWLEDGE_ONLY_DESCRIPTION: &str =
     "For nonempty input to piped stdin, return after the write without waiting for child output. yield_time_ms still bounds delivery. This is not EOF, exit, or proof that the child consumed input; check the interaction error before closing stdin separately.";
 const INTERACTION_WAIT_FOR_OUTPUT_DESCRIPTION: &str =
@@ -172,7 +172,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         defer_loading: None,
         parameters: JsonSchema::object(
             properties,
-            Some(vec!["session_id".to_string(), "incarnation".to_string()]),
+            Some(vec!["session_id".to_string()]),
             Some(false.into()),
         ),
         output_schema: Some(json!({"anyOf":[

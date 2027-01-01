@@ -259,6 +259,13 @@ impl UnifiedExecProcessManager {
         }
     }
 
+    /// What a live command printed last. Nothing is collected or acknowledged.
+    pub(crate) fn peek_latest_output(&self, process_id: u32, incarnation: Uuid, max_bytes: usize) -> Option<String> {
+        let store = self.process_store.try_lock().ok()?;
+        let entry = store.processes.get(&process_id).filter(|entry| entry.process.incarnation() == incarnation)?;
+        entry.process.latest_output(max_bytes)
+    }
+
     /// Consume only an already-complete exact incarnation. Every fallible
     /// readiness check precedes the output acknowledgement/finished-result commit.
     pub(crate) fn try_finish_for_packet(

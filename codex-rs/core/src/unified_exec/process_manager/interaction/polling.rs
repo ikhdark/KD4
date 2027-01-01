@@ -53,7 +53,7 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
-        const RECOVERY: &str = "Poll the retained session; do not restart the command.";
+        const RECOVERY: &str = "The command keeps its session; do not restart it.";
         let notice = if error.is_some() {
             format!(
                 "Interaction admission ended after {:.3}s (deadline or cancellation). {state} {RECOVERY}",

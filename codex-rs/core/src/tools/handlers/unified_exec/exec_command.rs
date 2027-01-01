@@ -122,6 +122,7 @@ impl ExecCommandHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let preparation_phase =
             crate::tools::tool_dispatch_trace::begin_tool_phase("exec_handler_preparation");
+        let call = invocation.clone();
         let ToolInvocation {
             session,
             step_context,
@@ -171,9 +172,9 @@ impl ExecCommandHandler {
         drop(preparation_phase);
         let attempt = identify_attempt(&context, &site, &tracker, &analysis, &attempt_context).await;
         if let Some(key) = &attempt.managed_build_wait_key
-            && let Some(refusal) = manager.managed_build_wait_refusal(key).await
+            && let Some((session_id, incarnation)) = manager.equal_managed_build(key).await
         {
-            return Err(FunctionCallError::structured(refusal));
+            return super::WriteStdinHandler::default().join_build(call, session_id, incarnation).await;
         }
         let LaunchAnalysis {
             args,
