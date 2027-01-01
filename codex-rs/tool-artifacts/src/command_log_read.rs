@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use codex_protocol::artifact::script_pages::serialized_len;
 use tokio_util::sync::CancellationToken;
 
 use super::{HistoricalAuthenticity, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
@@ -27,6 +28,7 @@ use line_index::{
 };
 use line_ranges::deliver_lines;
 use search_page::SearchPages;
+use crate::selector::search::ExcerptRoom;
 use structured_page::select_structured;
 use tail_page::select_tail;
 use undelivered_rows::invalid;
@@ -202,6 +204,9 @@ pub async fn read_command_log_with_origin(
                 {"start": capture.retained_bytes, "end": capture.retained_bytes.saturating_add(omitted)}
             ]);
         }
+        let used = serialized_len(&response).map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
+        let room = ExcerptRoom::new(remaining as u64, wire_bytes.saturating_sub(used));
+        search_pages.add_excerpts(&mut response["results"], room);
         Ok(Some((response, capture.origin)))
     }).await.map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?
 }
