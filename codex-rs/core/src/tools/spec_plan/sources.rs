@@ -170,6 +170,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
+            crate::tools::handlers::ProjectHistoryHandler,
+            searchable,
+            TypedToolClass::ReadSearch,
+        );
+        planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::WaitForFileHandler,
             searchable,
             TypedToolClass::ReadSearch,

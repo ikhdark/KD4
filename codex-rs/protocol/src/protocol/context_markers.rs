@@ -20,6 +20,9 @@ pub const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
 pub const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
 
 pub const USER_MESSAGE_BEGIN: &str = "## My request for Codex:";
+/// The header that Desktop writes now. Only a wrapper makes it one, because people write it too.
+const WRAPPED_MESSAGE_BEGIN_SHORT: &str = "## My request:";
+const WRAPPED_MESSAGE_BEGIN: &str = "## My request";
 
 /// Removes the model-context prefix from a user message before displaying it.
 pub fn strip_user_message_prefix(text: &str) -> &str {
@@ -32,9 +35,12 @@ pub fn strip_user_message_prefix(text: &str) -> &str {
     if text.starts_with(IDE_CONTEXT_HEADING)
         || text.starts_with(MENTIONED_FILES_HEADING)
     {
-        for (offset, _) in text.match_indices(USER_MESSAGE_BEGIN) {
+        for (offset, _) in text.match_indices(WRAPPED_MESSAGE_BEGIN) {
+            let request = [USER_MESSAGE_BEGIN, WRAPPED_MESSAGE_BEGIN_SHORT]
+                .iter()
+                .find_map(|marker| text[offset..].strip_prefix(marker));
             if text[..offset].ends_with('\n')
-                && let Some(request) = text[offset..].strip_prefix(USER_MESSAGE_BEGIN)
+                && let Some(request) = request
             {
                 return request.trim();
             }

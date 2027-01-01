@@ -23,6 +23,7 @@ mod mcp_resource;
 pub(crate) mod multi_agents_v2;
 pub(crate) mod native_tools;
 mod plan;
+mod project_history;
 pub(crate) mod read_file;
 mod read_tool_output;
 pub(crate) use read_tool_output::spec as read_tool_output_spec;
@@ -60,6 +61,7 @@ pub use mcp::McpHandler;
 pub use mcp_resource::ListMcpResourcesHandler;
 pub use mcp_resource::ReadMcpResourceHandler;
 pub use plan::PlanHandler;
+pub(crate) use project_history::ProjectHistoryHandler;
 pub(crate) use read_file::ReadFileHandler;
 pub(crate) use read_file::canonical_read_file_arguments;
 

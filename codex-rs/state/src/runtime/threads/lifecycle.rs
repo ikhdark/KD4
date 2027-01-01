@@ -220,6 +220,13 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         .execute(&mut *tx)
         .await?;
 
+        let has_history: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turn_history WHERE thread_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(&thread_ids_json)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let rows_affected =
             sqlx::query("DELETE FROM threads WHERE id IN (SELECT value FROM json_each(?))")
                 .bind(&thread_ids_json)
@@ -239,6 +246,9 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         tx.commit().await?;
         self.schedule_deleted_thread_log_cleanup();
         durable.restore().await;
+        if has_history && let Err(error) = self.purge_deleted_turn_words().await {
+            warn!(target: "codex_state::runtime::threads", %error, "words of a deleted thread stay in the turn index until the next deletion");
+        }
         if let Err(error) = self.purge_deleted_thread_queues(&thread_ids_json).await {
             warn!(target: "codex_state::runtime::threads", %error, "queue purge deferred until state restart");
         }

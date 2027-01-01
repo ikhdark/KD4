@@ -99,6 +99,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/commands/command_packets.js"), "\n",
         include_str!("orchestration/orchestration.js"), "\n",
         include_str!("orchestration/sources/structured_query.js"), "\n",
+        include_str!("orchestration/sources/project_history.js"), "\n",
         include_str!("orchestration/sources/context_reads.js"), "\n",
         include_str!("../../../../verification/src/runtime/workload.js"), "\n",
         include_str!("orchestration/files/nearest_lines.js"), "\n",

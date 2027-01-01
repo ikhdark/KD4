@@ -52,7 +52,7 @@ const CONTROL_WITHOUT_SPAWN: &str =
 const GROUPS: &[Group] = &[
     (
         "inspect_files",
-        "List/search paths, wait until a path exists or is absent, query structured files, list undeclared names across Rust sources, and inspect checksums, freshness and verification evidence.",
+        "List/search paths, wait until a path exists or is absent, query structured files, list undeclared names across Rust sources, search earlier work in this project, and inspect checksums, freshness and verification evidence.",
         TypedToolClass::ReadSearch,
         &[
             ("list", "list_files"),
@@ -63,6 +63,7 @@ const GROUPS: &[Group] = &[
             ("rust_graph", "rust_graph"),
             ("verification", "observe_verification"),
             ("freshness", "check_snapshot_freshness"),
+            ("project_history", "project_history"),
         ],
     ),
     (

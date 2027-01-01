@@ -20,6 +20,7 @@ mod sqlite_metrics;
 mod staging;
 pub mod state_integration;
 mod tool_manifest;
+mod turn_history;
 mod wire;
 mod writer_lock;
 pub use compression::open_regular_rollout_identity_file;
@@ -105,4 +106,6 @@ pub use search::RolloutSearchQuery;
 pub use state_integration::StateDbHandle;
 pub use state_integration::sqlite_telemetry_recorder;
 pub use tool_manifest::ToolManifestDictionary;
+pub use turn_history::TurnHistoryCoverage;
+pub use turn_history::refresh_turn_history;
 
