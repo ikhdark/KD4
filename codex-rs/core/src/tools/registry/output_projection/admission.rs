@@ -60,7 +60,8 @@ pub(super) fn admission_only_artifact_is_profitable(canonical: &CanonicalToolRes
 
 pub(in crate::tools::registry) async fn prepare_model_projection(
     invocation: &ToolInvocation,
-    result: &AnyToolResult,
+    // Exclusive only because a tool output is `Send`, not `Sync`.
+    result: &mut AnyToolResult,
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
     force_inline_carrier: bool,
     track_for_admission: bool,
