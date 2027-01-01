@@ -35,6 +35,8 @@ const PLAN_RECEIPT_STEP_STATES_DESCRIPTION: &str = concat!(
 );
 const PLAN_RECEIPT_PREVIOUS_ANSWER_DESCRIPTION: &str =
     "Items of your previous answer that this plan does not track one by one, with the text that names each group in inventory.proposal.item.";
+const PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION: &str =
+    "Once all steps are completed: what the user sent while the plan was open, shortened.";
 const PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION: &str =
     "Runtime evidence that is still missing.";
 const PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION: &str =
@@ -124,6 +126,9 @@ pub(super) fn update_plan_output_schema() -> Value {
         },"required":["items","item"],"additionalProperties":false}},
         "next":{"type":"string"}
     },"required":["items","groups","next"],"additionalProperties":false});
+    let later_messages = json!({"type":"object","description":PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION,"properties":{
+        "texts":ids(),"older_omitted":{"type":"integer","minimum":0},"next":{"type":"string"}
+    },"required":["texts","older_omitted","next"],"additionalProperties":false});
     json!({
         "type":"object",
         "properties":{
@@ -148,6 +153,7 @@ pub(super) fn update_plan_output_schema() -> Value {
             },"required":["ids","reason"],"additionalProperties":false},
             "step_states":step_states,
             "previous_answer":previous_answer,
+            "later_messages":later_messages,
             "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION}
         },
         "required":["effect","revision","current_plan","step_ids","changed","unresolved","obligations"],
