@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 /// A Cargo or npm package. Paths use `/` and are relative to the indexed root.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Package {
     pub name: String,
     /// Directory of the manifest; empty for the root.
@@ -25,7 +25,7 @@ pub enum PackageKind {
     Npm,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Target {
     pub(crate) path: String,
     pub(crate) library: bool,

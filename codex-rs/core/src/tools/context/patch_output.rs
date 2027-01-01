@@ -49,6 +49,8 @@ pub struct ApplyPatchToolOutput {
     pub tool_failure: Option<codex_protocol::tool_failure::ToolFailure>,
     /// Kept until the patch has given back the workspace, for the note about the architecture.
     pub(crate) manifest_edits: crate::tools::handlers::ManifestEdits,
+    /// The same for the check of Rust names.
+    pub(crate) rust_edits: crate::tools::source_graph::RustEdits,
 }
 
 struct PatchDiffDisplay {
@@ -263,6 +265,7 @@ impl ApplyPatchToolOutput {
             diagnostics,
             tool_failure: None,
             manifest_edits: Default::default(),
+            rust_edits: Default::default(),
         }
     }
 

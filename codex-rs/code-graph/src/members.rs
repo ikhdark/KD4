@@ -21,7 +21,7 @@ const MAX_BASES: u8 = 8;
 
 pub(crate) struct Members<'g> {
     pub(crate) files: &'g [File],
-    scopes: &'g Scopes,
+    scopes: &'g Scopes<'g>,
     file_of: &'g [u32],
     pub(crate) owner_type: HashMap<Sym, Sym>,
     pub(crate) by_owner: HashMap<Sym, Vec<Sym>>,
@@ -39,7 +39,7 @@ pub(crate) struct Contracts {
 }
 
 impl<'g> Members<'g> {
-    pub(crate) fn build(files: &'g [File], file_of: &'g [u32], scopes: &'g Scopes) -> Self {
+    pub(crate) fn build(files: &'g [File], file_of: &'g [u32], scopes: &'g Scopes<'g>) -> Self {
         let mut members = Self {
             files,
             scopes,

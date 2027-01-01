@@ -237,6 +237,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 };
                 output.diagnostics.extend(stale);
                 output.manifest_edits = super::architecture_note::manifest_edits(receipt_delta);
+                output.rust_edits = crate::tools::source_graph::rust_edits(receipt_delta);
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {

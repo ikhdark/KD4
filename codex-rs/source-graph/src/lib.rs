@@ -5,6 +5,7 @@
 //! calls, trait bounds, macro output and borrows are left to the compiler. An answer that something is
 //! missing is only given where everything that could declare it was read.
 
+mod alike;
 mod attributes;
 mod cache;
 mod causes;
@@ -23,6 +24,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+pub use alike::names_alike;
+pub use cache::has_read;
 pub use causes::Cause;
 pub use causes::causes;
 pub use unresolved::Kind;

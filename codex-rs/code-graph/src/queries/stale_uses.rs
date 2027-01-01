@@ -26,6 +26,7 @@ use crate::graph::Confidence;
 use crate::graph::Edge;
 use crate::graph::Graph;
 use crate::graph::Sym;
+use crate::index::Former;
 use crate::index::Index;
 use crate::index::IndexError;
 
@@ -83,9 +84,22 @@ pub fn stale_uses(
     if !compared.iter().flat_map(|(_, compared)| &compared.changes).any(can_break) {
         return Ok(Vec::new());
     }
-    let after = index.refresh(cancelled)?;
-    let before = index.with_versions(files.iter().map(|file| (file.path.as_str(), file.before.as_deref())), cancelled)?;
-    Ok(find(&before, &after.graph, &compared))
+    let (after, before) = index.around(&names_to_follow(&compared), Some(&former(&compared)), cancelled)?;
+    Ok(before.map_or_else(Vec::new, |before| find(&before, &after, &compared)))
+}
+
+/// The names whose uses decide the answer. Literals of a struct are found by its own name.
+pub(super) fn names_to_follow(compared: &[(&FileVersions, Compared)]) -> HashSet<String> {
+    compared
+        .iter()
+        .flat_map(|(_, compared)| &compared.changes)
+        .filter(|change| can_break(change))
+        .map(|change| if change.kind == ChangeKind::Added { change.owner.clone() } else { change.name.clone() })
+        .collect()
+}
+
+pub(super) fn former<'f>(compared: &'f [(&FileVersions, Compared)]) -> Vec<Former<'f>> {
+    compared.iter().map(|(file, compared)| (file.path.as_str(), compared.old.clone())).collect()
 }
 
 pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Compared)]) -> Vec<StaleUses> {

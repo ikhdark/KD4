@@ -29,6 +29,8 @@ use super::sites::label;
 use super::sites::sites;
 use super::stale_uses::StaleUses;
 use super::stale_uses::find;
+use super::stale_uses::former;
+use super::stale_uses::names_to_follow;
 use crate::facts::SymbolKind;
 use crate::graph::Graph;
 use crate::graph::Sym;
@@ -117,8 +119,7 @@ pub fn of_change(
     }
     let snapshot = index.refresh(cancelled)?;
     let graph = &snapshot.graph;
-    let before =
-        index.with_versions(files.iter().map(|file| (file.path.as_str(), file.before.as_deref())), cancelled)?;
+    let before = index.before(&names_to_follow(&compared), &former(&compared), cancelled)?;
     // Left out of the index, or changed again since it was read.
     compared.retain(|(file, compared)| {
         let current = compared.is_current(graph, &file.path);

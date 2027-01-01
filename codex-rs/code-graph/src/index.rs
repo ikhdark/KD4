@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::graph::Graph;
 use crate::link::WORKER_STACK_BYTES;
 use crate::link::link;
 use crate::packages::MANIFESTS;
+use crate::packages::Package;
 use crate::packages::owner_of;
 use crate::search::SearchIndex;
 
@@ -48,9 +50,51 @@ pub struct Index {
 
 #[derive(Default)]
 struct State {
-    files: HashMap<String, Cached>,
+    /// In path order, which the files of a graph keep.
+    files: BTreeMap<String, Cached>,
     manifests: BTreeMap<String, Stamp>,
+    packages: Vec<Package>,
+    /// What the last walk left out.
+    walked: Coverage,
+    /// Linked when a question needs the whole graph.
     current: Option<Arc<Snapshot>>,
+}
+
+/// A changed file as it was; `None` for one that did not exist.
+pub(crate) type Former<'f> = (&'f str, Option<Arc<FileFacts>>);
+
+impl State {
+    /// The files of a graph in path order, with other versions of some.
+    fn sources(&self, former: &[Former<'_>]) -> Vec<File> {
+        let by_directory: HashMap<&str, u32> = self
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| (package.directory.as_str(), index as u32))
+            .collect();
+        let file = |path: &str, facts: Arc<FileFacts>| {
+            Some(File {
+                path: path.into(),
+                facts,
+                family: Family::of(source_kind(path)?),
+                package: owner_of(&self.packages, &by_directory, path),
+                test: is_test_path(path),
+                module: "".into(),
+                first_symbol: 0,
+            })
+        };
+        let mut files: Vec<File> = self
+            .files
+            .iter()
+            .filter(|(path, _)| !former.iter().any(|(changed, _)| *changed == path.as_str()))
+            .filter_map(|(path, cached)| file(path, Arc::clone(cached.facts.as_ref().ok()?)))
+            .collect();
+        if !former.is_empty() {
+            files.extend(former.iter().filter_map(|(path, facts)| file(path, Arc::clone(facts.as_ref()?))));
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        files
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -177,7 +221,68 @@ impl Index {
     /// The graph of the tree as it is on disk now. Only changed files are parsed again.
     pub fn refresh(&self, cancelled: &AtomicBool) -> Result<Arc<Snapshot>, IndexError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Walked { sources, manifests, mut coverage } = self.walk(cancelled);
+        self.parse_changes(&mut state, cancelled)?;
+        if let Some(current) = &state.current {
+            return Ok(Arc::clone(current));
+        }
+        let mut coverage = state.walked.clone();
+        for (path, cached) in &state.files {
+            match &cached.facts {
+                Ok(facts) if facts.parse_complete => {}
+                Ok(_) => coverage.partly_parsed.push(path.clone()),
+                Err(reason) => coverage.skipped.push((path.clone(), *reason)),
+            }
+        }
+        let graph =
+            link(state.sources(&[]), state.packages.clone(), None, cancelled).ok_or(IndexError::Cancelled)?;
+        let snapshot = Arc::new(Snapshot { graph, coverage, search: OnceLock::new() });
+        state.current = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    /// The tree as it is on disk now with edges for these names only, and the same before a
+    /// change when `former` holds the changed files as they were.
+    pub(crate) fn around(
+        &self,
+        names: &HashSet<String>,
+        former: Option<&[Former<'_>]>,
+        cancelled: &AtomicBool,
+    ) -> Result<(Graph, Option<Graph>), IndexError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.parse_changes(&mut state, cancelled)?;
+        let after = (state.sources(&[]), state.packages.clone());
+        let before = former.map(|former| (state.sources(former), state.packages.clone()));
+        // Linking needs no more than this, and other questions need not wait for it.
+        drop(state);
+        let linked = |(files, packages)| link(files, packages, Some(names), cancelled);
+        // Neither graph needs the other one.
+        let (after, before) = std::thread::scope(|scope| {
+            let before = before.map(|before| {
+                std::thread::Builder::new().stack_size(WORKER_STACK_BYTES).spawn_scoped(scope, || linked(before))
+            });
+            (linked(after), before.map(|thread| thread.ok().and_then(|thread| thread.join().ok()).flatten()))
+        });
+        let before = before.map(|before| before.ok_or(IndexError::Cancelled)).transpose()?;
+        Ok((after.ok_or(IndexError::Cancelled)?, before))
+    }
+
+    /// The tree of the last refresh with the former versions of some files, with edges for
+    /// these names only.
+    pub(crate) fn before(
+        &self,
+        names: &HashSet<String>,
+        former: &[Former<'_>],
+        cancelled: &AtomicBool,
+    ) -> Result<Graph, IndexError> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (files, packages) = (state.sources(former), state.packages.clone());
+        drop(state);
+        link(files, packages, Some(names), cancelled).ok_or(IndexError::Cancelled)
+    }
+
+    /// Bring the cached facts up to date. Afterwards `current` is there only if it still fits.
+    fn parse_changes(&self, state: &mut State, cancelled: &AtomicBool) -> Result<(), IndexError> {
+        let Walked { sources, manifests, coverage } = self.walk(cancelled);
         if cancelled.load(Ordering::Relaxed) {
             return Err(IndexError::Cancelled);
         }
@@ -189,12 +294,9 @@ impl Index {
             .iter()
             .filter(|(path, stamp)| state.files.get(*path).is_none_or(|cached| !cached.holds(stamp)))
             .collect();
-        if let Some(current) = &state.current
-            && !removed
-            && stale.is_empty()
-            && state.manifests == manifests
-        {
-            return Ok(Arc::clone(current));
+        let same_manifests = state.manifests == manifests;
+        if !removed && stale.is_empty() && same_manifests {
+            return Ok(());
         }
         let parsed = self.parse(&stale, cancelled);
         // From here on the cache is ahead of the last graph, even if this call stops early.
@@ -202,80 +304,16 @@ impl Index {
         // Keep what finished: a cancelled first index would otherwise start over.
         state.files.retain(|path, _| sources.contains_key(path));
         state.files.extend(parsed);
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(IndexError::Cancelled);
+        state.walked = coverage;
+        if !same_manifests {
+            let texts: Vec<(String, String)> = manifests
+                .keys()
+                .filter_map(|path| Some((path.clone(), std::fs::read_to_string(self.root.join(path)).ok()?)))
+                .collect();
+            state.packages = crate::packages::read(&texts);
+            state.manifests = manifests;
         }
-        let cached = &state.files;
-        let facts = sources.keys().filter_map(|path| Some((path.as_str(), cached.get(path)?.facts.clone())));
-        let graph = self.assemble(facts, &manifests, &mut coverage, cancelled)?;
-        let snapshot = Arc::new(Snapshot { graph, coverage, search: OnceLock::new() });
-        state.manifests = manifests;
-        state.current = Some(Arc::clone(&snapshot));
-        Ok(snapshot)
-    }
-
-    /// The graph of the last refresh with other versions of some files: `None` leaves a file out.
-    pub fn with_versions<'v>(
-        &self,
-        versions: impl Iterator<Item = (&'v str, Option<&'v str>)>,
-        cancelled: &AtomicBool,
-    ) -> Result<Graph, IndexError> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut facts: BTreeMap<&str, Result<Arc<FileFacts>, Skipped>> =
-            state.files.iter().map(|(path, cached)| (path.as_str(), cached.facts.clone())).collect();
-        for (path, text) in versions {
-            let version = text.and_then(|text| extract(path, text, Instant::now() + PARSE_LIMIT));
-            match version {
-                Some(version) => facts.insert(path, Ok(Arc::new(version))),
-                None => facts.remove(path),
-            };
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(IndexError::Cancelled);
-            }
-        }
-        self.assemble(facts.into_iter(), &state.manifests, &mut Coverage::default(), cancelled)
-    }
-
-    /// Link files, given in path order, into one graph.
-    fn assemble<'p>(
-        &self,
-        sources: impl Iterator<Item = (&'p str, Result<Arc<FileFacts>, Skipped>)>,
-        manifests: &BTreeMap<String, Stamp>,
-        coverage: &mut Coverage,
-        cancelled: &AtomicBool,
-    ) -> Result<Graph, IndexError> {
-        let texts: Vec<(String, String)> = manifests
-            .keys()
-            .filter_map(|path| Some((path.clone(), std::fs::read_to_string(self.root.join(path)).ok()?)))
-            .collect();
-        let packages = crate::packages::read(&texts);
-        let by_directory: HashMap<&str, u32> =
-            packages.iter().enumerate().map(|(index, package)| (package.directory.as_str(), index as u32)).collect();
-        let mut files = Vec::new();
-        for (path, facts) in sources {
-            let facts = match facts {
-                Ok(facts) => facts,
-                Err(reason) => {
-                    coverage.skipped.push((path.to_owned(), reason));
-                    continue;
-                }
-            };
-            let Some(language) = source_kind(path) else { continue };
-            if !facts.parse_complete {
-                coverage.partly_parsed.push(path.to_owned());
-            }
-            files.push(File {
-                path: path.into(),
-                facts,
-                family: Family::of(language),
-                package: owner_of(&packages, &by_directory, path),
-                test: is_test_path(path),
-                module: "".into(),
-                first_symbol: 0,
-            });
-        }
-        drop(by_directory);
-        link(files, packages, cancelled).ok_or(IndexError::Cancelled)
+        if cancelled.load(Ordering::Relaxed) { Err(IndexError::Cancelled) } else { Ok(()) }
     }
     fn walk(&self, cancelled: &AtomicBool) -> Walked {
         let found = Mutex::new((Vec::new(), BTreeSet::new(), 0_usize));
