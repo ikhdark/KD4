@@ -100,7 +100,7 @@ impl<'a> Attributes<'a> {
             attributes.contains(attribute)
                 && self.derives.iter().any(|derive| derives.contains(&derive.rsplit("::").next().unwrap_or(derive).trim()))
         });
-        self.has_macro || !self.read.iter().all(|attribute| is_read(attribute))
+        self.has_macro || !self.read.iter().all(is_read)
     }
 
     /// Add one attribute, given as its whole text.

@@ -53,7 +53,7 @@ pub(super) struct SourceLists {
 
 impl SourceLists {
     pub(super) fn take(receipt: &mut AgentReceipt) -> Self {
-        let counts = receipt.report_reads.as_ref().map(|reads| reads.counts());
+        let counts = receipt.report_reads.as_ref().map(codex_agent_task_store::ReportReads::counts);
         Self {
             handoff: receipt.handoff_source_manifest.take(),
             layouts: std::mem::take(&mut receipt.host_layouts),

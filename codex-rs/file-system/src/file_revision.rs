@@ -67,7 +67,7 @@ pub enum FileRangeChanged {
 
 impl FileRangeChanged {
     pub fn is_cause_of(error: &std::io::Error) -> bool {
-        error.get_ref().is_some_and(|source| source.is::<Self>())
+        error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
     }
 }
 

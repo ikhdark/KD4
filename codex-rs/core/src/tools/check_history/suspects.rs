@@ -57,7 +57,7 @@ impl Suspect {
         let (first, last) = self.edits.first().zip(self.edits.last())?;
         // Where the next edit found other content, somebody changed it without a record.
         let is_unbroken = self.edits.windows(2).all(|pair| pair[0].2 == pair[1].1);
-        (is_unbroken && self.edits.iter().all(|(own, ..)| *own)).then(|| (first.1.as_deref(), last.2.as_deref()))
+        (is_unbroken && self.edits.iter().all(|(own, ..)| *own)).then_some((first.1.as_deref(), last.2.as_deref()))
     }
 }
 
