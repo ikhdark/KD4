@@ -45,7 +45,8 @@ impl Session {
         abort_reason: &Option<TurnAbortReason>,
         stopped_agents: &[String],
     ) {
-        let history_marker = if matches!(
+        let reply_lost = abort_reason.is_none().then(|| turn_context.provider_interruption_facts()).flatten();
+        let history_marker = if reply_lost.is_some() || matches!(
             *abort_reason,
             Some(TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)
         ) {
@@ -59,15 +60,20 @@ impl Session {
                 )
             } else {
                 let running = self.services.unified_exec_manager.running_handles().await;
-                crate::context::TurnAborted::interrupted_guidance(
-                    history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
-                    &crate::session::turn_execution::bounded_path_list(stopped_agents),
-                )
+                match reply_lost {
+                    Some(facts) => {
+                        let guidance = crate::context::TurnAborted::reply_lost_guidance(
+                            history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
+                        );
+                        format!("{guidance}\n{facts}")
+                    }
+                    None => crate::context::TurnAborted::interrupted_guidance(
+                        history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
+                        &crate::session::turn_execution::bounded_path_list(stopped_agents),
+                    ),
+                }
             };
             Some(turn_boundary_history_marker(&guidance))
-        } else if abort_reason.is_none() {
-            turn_context.provider_interruption_guidance()
-                .map(|guidance| turn_boundary_history_marker(&guidance))
         } else {
             None
         };

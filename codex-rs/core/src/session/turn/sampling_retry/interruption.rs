@@ -83,21 +83,17 @@ pub(super) async fn record(
     sess.record_diagnostic(kind, evidence).await;
 }
 
-const INTERRUPTION_GUIDANCE: &str = "The provider stream ended before completion, not at the user's request. Outcome and usage are unknown; automatic replay stopped.
-Treat partial output as unfinished. On authorized continuation, check context:resume-state for current operations; the pending count is historical.
-Reuse recorded results and reconcile uncertain effects and live work with their owners before repeating anything.";
-
 impl TurnContext {
-    pub(crate) fn provider_interruption_guidance(&self) -> Option<String> {
+    /// Which request was lost and how far it came, for the marker in history.
+    pub(crate) fn provider_interruption_facts(&self) -> Option<String> {
         let interrupted = self.extension_data.get::<InterruptedStream>()?;
         // Only local identity and the observed stage enter the developer message.
-        let attempt = json!({
+        Some(json!({
+
             "sampling_request_id": interrupted.evidence["sampling_request_id"],
             "physical_attempt_id": interrupted.evidence["physical_attempt_id"],
             "progress": interrupted.progress,
-            "session_pending_calls_at_stop": interrupted.evidence["session_pending_calls_at_stop"],
-        });
-        Some(format!("{INTERRUPTION_GUIDANCE}\n{attempt}"))
+        }).to_string())
     }
 
     pub(crate) fn attach_provider_interruption(&self, timing: &mut TurnTiming) {

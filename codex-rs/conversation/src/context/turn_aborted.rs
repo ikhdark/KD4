@@ -17,6 +17,8 @@ const STILL_RUNNING: &str = " Still running: ";
 const STOPPED_AGENTS: &str = " Its agents were told to stop too and keep their work; followup_task continues one: ";
 const CHECK_EFFECTS: &str = " They may have taken effect: check before repeating them; read_file on context:resume-state has the full inventory.";
 const AFTER_INTERRUPTION: &str = " Follow the user's latest direction; this notice does not authorize resuming work the user stopped.";
+const REPLY_LOST: &str = "The provider stream ended before completion, not at the user's request. Outcome and usage are unknown; automatic replay stopped. Treat partial output as unfinished.";
+const RECONCILE_OPEN_WORK: &str = " Reuse recorded results and reconcile uncertain effects and live work with their owners before repeating anything.";
 const SHUT_DOWN: &str = "The previous turn ended because the session shut down, not because the user stopped it.";
 const APP_LOST: &str = "The app closed unexpectedly during the previous turn; the user did not stop it.";
 const EFFECTS_UNCERTAIN: &str = " Its processes and cells were ended with it, except remote or detached ones; unfinished work and cleanup may have taken effect in part. Check effects before repeating anything; read_file on context:resume-state has the inventory. Continue with the user's latest direction.";
@@ -33,16 +35,7 @@ impl TurnAborted {
         stopped_agents: &str,
     ) -> String {
         let mut guidance = String::from(INTERRUPTED);
-        let calls = unfinished_calls(history, current_turn_id, pending);
-        if calls.is_empty() && running.is_empty() {
-            guidance.push_str(NOTHING_IN_FLIGHT);
-        } else {
-            push_calls(&mut guidance, calls);
-            if !running.is_empty() {
-                guidance.push_str(STILL_RUNNING);
-                guidance.push_str(&serde_json::json!(running).to_string());
-                guidance.push('.');
-            }
+        if push_open_work(&mut guidance, unfinished_calls(history, current_turn_id, pending), running) {
             guidance.push_str(CHECK_EFFECTS);
         }
         if !stopped_agents.is_empty() {
@@ -51,22 +44,22 @@ impl TurnAborted {
             guidance.push('.');
         }
         guidance.push_str(AFTER_INTERRUPTION);
-        if let Some(plan) = plan {
-            let unresolved = plan
-                .plan
-                .iter()
-                .filter(|step| step.status != codex_protocol::plan_tool::StepStatus::Completed)
-                .count();
-            if unresolved > 0 {
-                use std::fmt::Write;
-                let next = plan.plan.iter().position(|step| step.status == codex_protocol::plan_tool::StepStatus::InProgress)
-                    .or_else(|| plan.plan.iter().position(|step| step.status != codex_protocol::plan_tool::StepStatus::Completed));
-                let _ = write!(guidance, "\nRetained checklist: {unresolved} unfinished step(s).");
-                if let Some(index) = next {
-                    let _ = write!(guidance, " Suspended at checklist row {} (one-based); retain other obligations.", index + 1);
-                }
-            }
-        }
+        push_checklist(&mut guidance, plan);
+        guidance
+    }
+
+    /// A turn that ended because the provider's reply was lost: the same facts as for a user stop.
+    pub fn reply_lost_guidance(
+        history: &[ResponseItem],
+        plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
+        current_turn_id: &str,
+        pending: &std::collections::BTreeSet<(String, String)>,
+        running: &[serde_json::Value],
+    ) -> String {
+        let mut guidance = String::from(REPLY_LOST);
+        push_open_work(&mut guidance, unfinished_calls(history, current_turn_id, pending), running);
+        guidance.push_str(RECONCILE_OPEN_WORK);
+        push_checklist(&mut guidance, plan);
         guidance
     }
 
@@ -118,6 +111,37 @@ const MAX_UNFINISHED_CALLS: usize = 32;
 
 fn shown_call_id(call_id: &str) -> String {
     codex_utils_string::truncate_middle_chars(call_id, 160)
+}
+
+/// Names what was in flight. False when nothing was.
+fn push_open_work(guidance: &mut String, calls: Vec<serde_json::Value>, running: &[serde_json::Value]) -> bool {
+    if calls.is_empty() && running.is_empty() {
+        guidance.push_str(NOTHING_IN_FLIGHT);
+        return false;
+    }
+    push_calls(guidance, calls);
+    if !running.is_empty() {
+        guidance.push_str(STILL_RUNNING);
+        guidance.push_str(&serde_json::json!(running).to_string());
+        guidance.push('.');
+    }
+    true
+}
+
+fn push_checklist(guidance: &mut String, plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>) {
+    use codex_protocol::plan_tool::StepStatus;
+    use std::fmt::Write;
+    let Some(plan) = plan else { return };
+    let unresolved = plan.plan.iter().filter(|step| step.status != StepStatus::Completed).count();
+    if unresolved == 0 {
+        return;
+    }
+    let next = plan.plan.iter().position(|step| step.status == StepStatus::InProgress)
+        .or_else(|| plan.plan.iter().position(|step| step.status != StepStatus::Completed));
+    let _ = write!(guidance, "\nRetained checklist: {unresolved} unfinished step(s).");
+    if let Some(index) = next {
+        let _ = write!(guidance, " Suspended at checklist row {} (one-based); retain other obligations.", index + 1);
+    }
 }
 
 fn push_calls(guidance: &mut String, calls: Vec<serde_json::Value>) {
