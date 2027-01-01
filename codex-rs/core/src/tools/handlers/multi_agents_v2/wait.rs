@@ -29,6 +29,7 @@ mod open_wait;
 mod owner_state;
 mod progress;
 mod progress_metrics;
+mod queued_targets;
 mod receipt_batch;
 mod receivers;
 mod report;

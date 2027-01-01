@@ -223,6 +223,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "attempt_id": task.current_attempt.attempt_id,
         "contract_recovery_json_pointers": ["/task/assignment", AMENDMENT],
         "bootstrap_recovery": result.bootstrap_recovery,
+        "independent_reviews": result.independent_reviews,
         "source_freshness": result.source_freshness.as_ref().map(|report| &report.counts),
         "assignment_kind": task.assignment.assignment_kind,
         "attempt_state": task.current_attempt.state,

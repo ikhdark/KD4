@@ -146,6 +146,7 @@ impl Handler {
             agents: agents.into_iter().map(ListedAgentView::from).collect(),
             typed_tasks,
             unresolved_descendants: coordinator.unavailable_descendants(),
+            queued_workers: super::spawn::unstarted::UnstartedSpawns::of(&session).queued(),
             revision: String::new(),
             unchanged: false,
             task_text_recovery: None,
@@ -246,6 +247,8 @@ pub(crate) struct ListAgentsResult {
     agents: Vec<ListedAgentView>,
     typed_tasks: Vec<JsonValue>,
     unresolved_descendants: Vec<(codex_protocol::ThreadId, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    queued_workers: Vec<super::spawn::unstarted::QueuedWorker>,
     revision: String,
     unchanged: bool,
     task_text_recovery: Option<String>,
@@ -270,7 +273,7 @@ impl ListAgentsResult {
         // still invalidate this fingerprint. This is never a freshness witness.
         let bytes = serde_json::to_vec(&json!([
             root, args.path_prefix, args.compact, args.status_only, self.agents, self.typed_tasks,
-            self.unresolved_descendants, self.task_text_recovery,
+            self.unresolved_descendants, self.task_text_recovery, self.queued_workers,
         ]))
         .map_err(|error| FunctionCallError::RespondToModel(format!("agent_team/list: snapshot serialization failed: {error}")))?;
         self.revision = hex::encode(sha2::Sha256::digest(bytes));
@@ -279,6 +282,7 @@ impl ListAgentsResult {
             self.agents.clear();
             self.typed_tasks.clear();
             self.unresolved_descendants.clear();
+            self.queued_workers.clear();
         }
         Ok(())
     }

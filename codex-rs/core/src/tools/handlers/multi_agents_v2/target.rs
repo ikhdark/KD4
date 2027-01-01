@@ -9,6 +9,10 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use std::sync::Arc;
 
+fn not_started_yet(path: &str) -> String {
+    format!("{path} is queued and has not started, so it cannot receive anything. Withdraw it with interrupt and spawn the changed assignment, or wait for it.")
+}
+
 pub(super) fn require_agent_path(
     path: Option<codex_protocol::AgentPath>,
 ) -> Result<codex_protocol::AgentPath, FunctionCallError> {
@@ -109,6 +113,15 @@ pub(super) async fn resolve_agent_target(
         return Ok(thread_id);
     }
 
+    if let Ok(path) = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root).resolve(target)
+        && super::spawn::unstarted::UnstartedSpawns::of(session).stage_of(path.as_str()).is_some()
+    {
+        return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
+            ToolFailureCode::Failed,
+            not_started_yet(path.as_str()),
+            "agent_target",
+        )));
+    }
     session
         .services
         .agent_control

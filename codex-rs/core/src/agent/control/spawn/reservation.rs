@@ -31,13 +31,15 @@ impl std::fmt::Debug for PreparedTypedSpawn {
 }
 
 /// Revalidated logical capacity consumed immediately before durable assignment creation.
-pub(crate) struct ConsumedTypedSpawn(pub(super) PreparedTypedSpawn);
+/// The worker's execution slot joins here, so that none is held during the reservation.
+pub(crate) struct ConsumedTypedSpawn(pub(super) PreparedTypedSpawn, pub(super) AgentExecutionGuard);
 
 impl PreparedTypedSpawn {
     fn consume(
         self,
         requested_source: &SessionSource,
         parent_thread_id: Option<ThreadId>,
+        execution_slot: AgentExecutionGuard,
     ) -> CodexResult<ConsumedTypedSpawn> {
         if !typed_spawn_sources_match(&self.session_source, requested_source) {
             return Err(CodexErr::InvalidRequest(
@@ -52,7 +54,7 @@ impl PreparedTypedSpawn {
                 "prepared typed spawn parent does not match the requested parent".to_string(),
             ));
         }
-        Ok(ConsumedTypedSpawn(self))
+        Ok(ConsumedTypedSpawn(self, execution_slot))
     }
 }
 
@@ -84,10 +86,6 @@ fn typed_spawn_sources_match(prepared: &SessionSource, requested: &SessionSource
 }
 
 impl AgentControl {
-    pub(crate) fn check_agent_path_free(&self, agent_path: &AgentPath) -> CodexResult<()> {
-        self.state.check_agent_path_free(agent_path)
-    }
-
     /// Reserves all bounded logical capacity needed by a typed spawn before any durable
     /// assignment is created.
     pub(crate) async fn prepare_typed_spawn(
@@ -119,7 +117,6 @@ impl AgentControl {
         }
         let state = self.upgrade()?;
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
-        self.check_spawn_execution_capacity()?;
         // V2 residency owns the configured resident limit. The registry token still reserves
         // identity/path state, but must not apply that same bound a second time.
         let mut reservation = self.state.reserve_spawn();
@@ -149,8 +146,9 @@ impl AgentControl {
         prepared: PreparedTypedSpawn,
         session_source: &SessionSource,
         parent_thread_id: Option<ThreadId>,
+        execution_slot: AgentExecutionGuard,
     ) -> CodexResult<ConsumedTypedSpawn> {
         let _manager = self.upgrade()?;
-        prepared.consume(session_source, parent_thread_id)
+        prepared.consume(session_source, parent_thread_id, execution_slot)
     }
 }

@@ -94,6 +94,18 @@ pub(in crate::builtin_specs::multi_agents_spec) fn list_agents_output_schema() -
                 "type": "array",
                 "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
             },
+            "queued_workers": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "task_name": { "type": "string" },
+                        "waiting_for": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["task_name", "waiting_for"],
+                    "additionalProperties": false
+                }
+            },
             "revision": { "type": "string" },
             "unchanged": { "type": "boolean" },
             "task_text_recovery": { "type": ["string", "null"] },

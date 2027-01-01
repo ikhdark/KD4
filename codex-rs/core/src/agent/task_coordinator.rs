@@ -290,6 +290,16 @@ impl AgentTaskCoordinator {
         Ok(task)
     }
 
+    /// What all reviewers of the same attempt say by now, when this task is one of its reviews.
+    pub(crate) async fn review_notice(&self, review: &AgentTask) -> Option<String> {
+        let relation = review.assignment.relation.filter(|relation| relation.is_review())?;
+        let target = relation.target();
+        let tally = self.store()?.review_tally(target).await.ok()??;
+        let worker = self.binding_for_assignment(target.assignment_id)
+            .map_or_else(|| target.assignment_id.to_string(), |binding| binding.agent_path);
+        Some(super::review_text::review_notice(&worker, &tally))
+    }
+
     pub(crate) fn root_actor(&self) -> StoreResult<TaskActor> {
         self.required_root_session_id().map(TaskActor::RootSession)
     }

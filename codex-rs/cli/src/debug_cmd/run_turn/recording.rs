@@ -128,13 +128,18 @@ pub(super) fn parse(text: &str, turn: Option<&str>) -> anyhow::Result<TurnSource
                 outputs.insert(call_id.to_string(), output);
             }
         }
-        steps.push_back(ModelStep { items: request.produced, usage: request.usage });
+        steps.push_back(ModelStep {
+            items: request.produced,
+            usage: request.usage,
+            delay: std::time::Duration::ZERO,
+        });
         appended.push_back(request.appended);
     }
     Ok(TurnSource {
         prompt: prompt.context("the recorded turn has no user text")?,
         model,
         steps,
+        workers: Default::default(),
         recording: Some(Recording {
             turn_id,
             cwd: PathBuf::from(cwd),

@@ -298,6 +298,7 @@ async fn delivered_paths(
     let mut paths = Paths::default();
     let inherited = turn.extension_data.get_or_init(Inherited::default);
     let mut followups = Vec::new();
+    let unstarted = crate::tools::handlers::multi_agents_v2::UnstartedSpawns::of(session);
     for (id, spawn) in lineage.candidate_delegations(&inherited.work.previous_tasks) {
         match spawn {
             Some(spawn) if spawn.sender_thread_id == sender => {
@@ -308,6 +309,8 @@ async fn delivered_paths(
                 }
             }
             Some(_) => paths.unavailable = true,
+            // A queued worker has changed nothing yet.
+            None if unstarted.holds_row(id) => {}
             None => followups.push(id),
         }
     }

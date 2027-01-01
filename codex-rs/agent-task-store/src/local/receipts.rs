@@ -280,6 +280,7 @@ fn append_criterion_id_group<'a>(
 
 const ABANDONED_RECEIPT_CLAIMS: &str = "abandoned receipts cannot claim criterion results or evidence";
 const COMPLETED_RECEIPT_NEEDS_PASSES: &str = "completed receipts require every criterion to pass";
+const COMPLETED_REVIEW_NEEDS_VERDICTS: &str = "a completed review needs passed or failed for every criterion";
 
 const REPORT_NEEDS_EVIDENCE: &str = "passed report_only criteria need nonblank evidence with the result and its inputs: ";
 const REPORT_NEEDS_READS: &str = "the host has not reconciled this read-only report with its source reads";
@@ -323,17 +324,19 @@ fn validate_criterion_results(
         && receipt
             .criterion_results
             .iter()
-            .any(|result| result.status != CriterionStatus::Passed)
+            .any(|result| !assignment.completes_with(result.status))
     {
+        let review = assignment.relation.is_some_and(|relation| relation.is_review());
         return Err(StoreError::CriterionResultsInvalid(
-            COMPLETED_RECEIPT_NEEDS_PASSES.to_string(),
+            if review { COMPLETED_REVIEW_NEEDS_VERDICTS } else { COMPLETED_RECEIPT_NEEDS_PASSES }.to_string(),
         ));
     }
     let reports = criteria.iter().filter(|row|
         row.evidence_policy.kind == crate::CriterionEvidenceRequirement::ReportOnly
     ).map(|row| row.id.as_str()).collect::<BTreeSet<_>>();
     for result in &receipt.criterion_results {
-        if result.status == CriterionStatus::Passed && reports.contains(result.criterion_id.as_str())
+        // A reviewer's dispute needs its evidence as much as any pass does.
+        if assignment.completes_with(result.status) && reports.contains(result.criterion_id.as_str())
             && result.evidence.as_deref().is_none_or(|text| text.trim().is_empty())
         {
             return Err(StoreError::CriterionResultsInvalid(format!(

@@ -145,6 +145,7 @@ pub struct AssignmentDraft {
     pub stop_condition: String,
     pub dependencies: Vec<AssignmentId>,
     pub prohibited_changes: Vec<crate::WriteProhibition<DeclaredScope>>,
+    pub relation: Option<crate::AssignmentRelation>,
 }
 
 const ACCEPTANCE_CRITERION_REQUIRED: &str = "at least one acceptance criterion is required";
@@ -200,6 +201,7 @@ impl AssignmentDraft {
             stop_condition: self.stop_condition,
             dependencies: self.dependencies,
             prohibited_changes: crate::write_contract::normalize_write_prohibitions(repo_root, &self.prohibited_changes)?,
+            relation: self.relation,
             workspace_id: String::new(),
             integration_plan: IntegrationPlan::SingleWriter,
             // Set by selective admission, which is the only place overlap is computed.
@@ -238,6 +240,9 @@ pub struct Assignment {
     /// admission. Benign for correctness, but it is the direct signal of duplicated
     /// repository discovery across agents, so it is retained for terminal usage metrics.
     pub benign_read_overlap_count: u32,
+    /// The other worker's attempt that this assignment builds on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<crate::AssignmentRelation>,
     /// Immutable canonical `TaskCapsuleV1` JSON attached before the child is launched.
     pub task_capsule: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -269,6 +274,16 @@ impl Assignment {
             return Err(StoreError::InvalidAssignment(contract_needs_too_many_inspections(needed)));
         }
         Ok(())
+    }
+
+    /// Whether a completed receipt may report this result for a criterion. A reviewer that
+    /// finds a criterion unmet has done its work; anyone else has to meet it.
+    pub(crate) fn completes_with(&self, status: crate::CriterionStatus) -> bool {
+        match status {
+            crate::CriterionStatus::Passed => true,
+            crate::CriterionStatus::Failed => self.relation.is_some_and(|relation| relation.is_review()),
+            crate::CriterionStatus::NotRun => false,
+        }
     }
 
     fn validate_kind_contract(&self) -> StoreResult<()> {
@@ -318,6 +333,8 @@ pub struct TaskCapsuleV1 {
     pub source_manifest: Option<crate::SourceManifest>,
     pub prohibited_changes: Vec<crate::WriteProhibition>,
     pub required_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<crate::AssignmentRelation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

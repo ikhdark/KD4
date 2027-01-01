@@ -11,6 +11,14 @@ fn agent_path_exists(path: &str) -> CodexErr {
 }
 
 impl AgentRegistry {
+    /// An early answer for a spawn that may start much later. Its reservation decides again.
+    pub(crate) fn require_free_agent_path(&self, path: &AgentPath) -> Result<()> {
+        if self.agent_id_for_path(path).is_some() {
+            return Err(agent_path_exists(path.as_str()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reserve_spawn(self: &Arc<Self>) -> SpawnReservation {
         SpawnReservation {
             state: Arc::clone(self),
@@ -220,18 +228,6 @@ impl AgentRegistry {
             let _ = metrics.counter("codex.multi_agent.nickname_pool_reset", /*inc*/ 1, &[]);
         }
         Some(agent_nickname)
-    }
-
-    /// An early refusal before a spawn has any effect. Only the reservation decides a race.
-    pub(crate) fn check_agent_path_free(&self, agent_path: &AgentPath) -> Result<()> {
-        let active_agents = self
-            .active_agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active_agents.agent_tree.contains_key(agent_path.as_str()) {
-            return Err(agent_path_exists(agent_path.as_str()));
-        }
-        Ok(())
     }
 
     fn reserve_agent_path(&self, agent_path: &AgentPath) -> Result<()> {

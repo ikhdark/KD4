@@ -4,6 +4,7 @@ use std::path::Path;
 
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::Assignment;
+use codex_agent_task_store::AssignmentRelation;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::RepoScope;
@@ -24,10 +25,23 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
     instructions: &mut String,
     assignment: &Assignment,
     attempt: &Attempt,
+    rival: bool,
 ) {
     let mut sections = vec![guidance::TYPED_RECEIPT_LIFECYCLE];
+    let reviews = assignment.relation.is_some_and(|relation| relation.is_review());
+    match assignment.relation {
+        Some(AssignmentRelation::TakesOver(_)) => sections.push(guidance::SUCCESSOR),
+        Some(AssignmentRelation::Reviews(_)) => sections.push(guidance::REVIEWER),
+        None => {}
+    }
+    if rival {
+        sections.push(guidance::RIVAL);
+    }
     if assignment.write_scope.is_empty() {
-        sections.extend([guidance::INVESTIGATOR, guidance::TYPED_READ_ONLY]);
+        if !reviews {
+            sections.push(guidance::INVESTIGATOR);
+        }
+        sections.push(guidance::TYPED_READ_ONLY);
     } else {
         sections.extend([guidance::IMPLEMENTER, guidance::TYPED_WRITABLE_VALIDATION]);
         if assignment.write_scope.iter().all(is_json_file) {

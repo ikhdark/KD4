@@ -18,6 +18,7 @@ use super::admission_metrics::emit_admission_rejection_metric;
 use super::arguments::TypedAssignmentArgs;
 use super::launch::await_spawn_read_only;
 use super::refusals::spawn_error_text;
+use super::refusals::typed_task_store_error;
 
 /// Durable admission normalizes the assignment again, but only after capacity
 /// reservation and task-store work. Run the same read-only normalization
@@ -68,4 +69,25 @@ pub(super) async fn refuse_correctable_assignment(
         return Err(argument_refusal(spawn_error_text(error), kind));
     }
     Ok(())
+}
+
+/// The store's own rules about the workers that an assignment names, asked before the one that
+/// is taken over is stopped. Admission applies them again.
+pub(super) async fn refuse_inadmissible_references(
+    session: &Arc<Session>,
+    assignment: &TypedAssignmentArgs,
+    assignment_kind: AssignmentKind,
+    admission_cwd: &AbsolutePathBuf,
+    cancellation_token: &CancellationToken,
+) -> Result<(), FunctionCallError> {
+    let coordinator = session.services.agent_control.task_coordinator();
+    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+        return Ok(()); // Admission reports it.
+    };
+    let cwd = admission_cwd.to_path_buf();
+    let repo_root = await_spawn_read_only(session, cancellation_token, move || get_git_repo_root(&cwd).unwrap_or(cwd))
+        .await?
+        .map_err(|error| FunctionCallError::RespondToModel(spawn_error_text(error)))?;
+    store.refuse_inadmissible_references(&repo_root, assignment.clone().into_draft(root, assignment_kind)).await
+        .map_err(typed_task_store_error)
 }

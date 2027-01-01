@@ -60,6 +60,13 @@ pub struct DeclaredScope {
     recursive: Option<bool>,
 }
 
+impl From<RepoScope> for DeclaredScope {
+    /// An admitted scope, for another assignment in the same repository.
+    fn from(scope: RepoScope) -> Self {
+        Self { path: scope.path, recursive: Some(scope.recursive) }
+    }
+}
+
 impl DeclaredScope {
     /// Only an existing file is known to have nothing below it. A folder, or a path that the
     /// worker is still to create, includes what lies below unless the author says otherwise.

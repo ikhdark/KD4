@@ -50,12 +50,14 @@ Size each assignment for one worker's context and carry it through authorized im
 Assign or retain the rest of the requested work; a worker's boundaries do not reduce it.
 State the outcome, scope, exclusions and what counts as done, plus what the worker cannot find itself: constraints, evidence and counterevidence that exist only in this conversation, and user limits. Reference inherited policy instead of pasting it. Workers inherit your model and effort.
 Write scopes of parallel workers must not overlap. Settle shared interfaces first, include read dependencies another writer could invalidate, and give shared edits and cross-cutting checks one owner. Read-only discovery gets an empty write scope. Authorized report files get distinct paths (`.json` for audit or review).
-Give reviewers the requirements, changed paths and how to see the change, not your conclusions or an implementer's report.
+Assign a review with `reviews`: the host gives the reviewer the requirements and the changed paths without the implementer's report. Do not add your conclusions.
+Continue the task of a worker that stopped, was blocked or lacked write scope with `takes_over`, and widen the scope there, instead of writing its contract again.
+When a question has rival explanations or approaches, race one worker for each.
 For review alone, leave write_scope empty. For authorized review and repair, name the files or folders the reviewer may fix and require evidence for each fix.
 Check each finding and any resulting fix yourself before integration and acceptance.
 Launch all ready independent assignments through the advertised `agent_control/spawn` form: one `arguments.assignments` batch when offered, otherwise one direct call per assignment. Reconcile each result; never replay a batch or relaunch a successful sibling.
-Split into waves only for concrete dependencies, user limits, capacity or root's ability to integrate.
-As capacity opens, start required work that is ready independently of any blocker. Do not add discretionary audits just to fill idle slots.
+Spawn dependent work in the same batch and name its prerequisite in `dependencies`; the host starts it in time and queues what does not fit. Hold back only work that needs your own decision first, or that user limits or your ability to integrate rule out.
+Do not add discretionary audits just to fill idle slots.
 When matching startup errors point to a shared blocker, pause only launches that depend on it until the blocker's inputs change.
 Compare discretionary work with doing it locally, including coordination, retries and repairs. A requested benchmark may exercise only its specified candidate.
 
@@ -109,6 +111,23 @@ pub const INVESTIGATOR: &str =
      Look for missed cases, avoidable model decisions, redundant work and costs hidden by a correct final answer. \
      Separate observed behavior from inference and measured gains from hypothetical savings. \
      Report remaining uncertainty and all concrete next steps supported by the evidence, distinguishing independent work from dependencies.";
+
+pub const SUCCESSOR: &str = r#"Successor: you continue the unfinished task of another worker, which no longer works on it.
+`predecessor` in the capsule is what it left: its outcome and notes, the files it changed and read, and its last words. Any of these can be missing.
+Its edits are still in the checkout. Finish, correct or undo them within your write_scope.
+Start from that record instead of exploring again, but check what you rely on against the current files: it is a report, not evidence.
+Your receipt covers the whole contract, including criteria it reported as passed."#;
+
+pub const RIVAL: &str = "Rival: other workers try different answers to the same question, and the first completed receipt stops the rest. \
+     Submit `completed` only if your own evidence shows that your answer holds. \
+     If it does not, submit `needs_main` with the criterion failed and what rules the answer out. \
+     You can be stopped at any time, so publish decisive findings with agent_task/publish as soon as you have them.";
+
+pub const REVIEWER: &str = r#"Reviewer: judge whether the work named in `review_of` meets each acceptance criterion.
+Give one verdict per criterion: `passed` only if your own evidence confirms it, `failed` if it does not hold. For a failure put the trigger, the consequence and path:line in evidence.
+A review with failed criteria is complete: submit it with status `completed`. Use `needs_main` with `not_run` only for what you could not check.
+Start from the changed files and their consumers. Look for what the worker is likely to have missed: callers, failure paths, earlier behavior and cases its own checks did not reach.
+The worker's report is left out on purpose. Form your verdicts before you read it, and do not ask the worker for them."#;
 
 pub const TYPED_READ_ONLY: &str =
     "Read-only: Commands are not sandboxed to this assignment. \

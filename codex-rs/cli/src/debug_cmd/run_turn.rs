@@ -11,6 +11,7 @@ mod scripted;
 mod session;
 mod source;
 mod tool_side;
+mod workers;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -54,7 +55,10 @@ pub(crate) struct DebugRunTurnCommand {
     /// request. An item is {"exec": "<Code Mode source>"}, {"wait": {}} for the cell that is
     /// still running, {"answer": "<final text>"}, {"say": "<progress text>"} or a raw
     /// Responses output item. An entry can also be
-    /// {"items": [...], "usage": {"input_tokens": 1, "output_tokens": 1}}.
+    /// {"items": [...], "usage": {"input_tokens": 1, "output_tokens": 1}, "delay_ms": 500}.
+    /// "workers": {"<task_name>": [[item, ...], ...]} answers the workers that the turn starts.
+    /// {{<call ID>#<JSON pointer>}} inserts a value from an earlier JSON result of the same
+    /// thread. Calls are call_<entry>_<item>, and call_<task_name>_<entry>_<item> in a worker.
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 

@@ -1,4 +1,5 @@
 use super::*;
+use super::spawn::unstarted::SpawnStage;
 use codex_tools::builtin_specs::create_interrupt_agent_tool_v2;
 use codex_protocol::error::CodexErr;
 use codex_tools::ToolSpec;
@@ -40,6 +41,17 @@ async fn handle_interrupt_agent(
     let turn = Arc::clone(&step_context.turn);
     let arguments = function_arguments(payload)?;
     let args: InterruptAgentArgs = parse_arguments(&arguments)?;
+    if !turn.session_source.is_non_root_agent()
+        && let Ok(path) = AgentPath::root().resolve(&args.target)
+        && let Some(stage) = UnstartedSpawns::of(&session).stage_of(path.as_str())
+    {
+        if UnstartedSpawns::of(&session).withdraw(path.as_str()) {
+            // It had no thread and no turn, so there is nothing else to stop.
+            return Ok(InterruptAgentResult { previous_status: AgentStatus::PendingInit });
+        }
+        // It is starting right now. Interrupt it as soon as it can be.
+        SpawnStage::settled(stage).await;
+    }
     let agent_id = resolve_agent_target(&session, &turn, &args.target).await?;
     let receiver_agent = session
         .services

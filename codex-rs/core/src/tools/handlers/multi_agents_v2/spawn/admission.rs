@@ -71,6 +71,7 @@ pub(super) async fn admit_assignment(
     args: SpawnAgentArgs,
     target: AdmissionTarget<'_>,
     reservation: SpawnReservation,
+    slot: crate::agent::control::AgentExecutionGuard,
     cancellation_token: &CancellationToken,
 ) -> Result<AdmittedSpawn, FunctionCallError> {
     // Declared before everything else: an early return then releases the launch
@@ -121,6 +122,7 @@ pub(super) async fn admit_assignment(
             prepared_typed_spawn,
             target.spawn_source,
             Some(session.thread_id),
+            slot,
         )
         .map_err(reservation_refusal)?;
     let (admitted, launch_lease) = match coordinator

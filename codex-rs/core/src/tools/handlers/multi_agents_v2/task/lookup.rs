@@ -96,7 +96,16 @@ pub(super) async fn handle_get_agent_task(
         .is_some_and(|binding| binding.assignment_id == assignment_id);
     coordinator
         .emit_terminal_metrics_from_snapshot(&task, &turn.session_telemetry);
+    let reviewed = codex_agent_task_store::AttemptRef {
+        assignment_id, attempt_id: task.current_attempt.attempt_id,
+    };
+    let independent_reviews = match coordinator.store() {
+        Some(store) => store.review_tally(reviewed).await
+            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?,
+        None => None,
+    };
     let mut result = GetAgentTaskResult {
+        independent_reviews,
         source_freshness: SourceFreshness::observe(&invocation, task.receipt.as_ref()).await,
         task,
         bootstrap_recovery: None,
@@ -168,6 +177,9 @@ struct GetAgentTaskArgs {
 #[derive(Debug, Serialize)]
 pub(super) struct GetAgentTaskResult {
     pub(super) task: AgentTask,
+    /// What reviewers say about the current attempt. Evidence for the root, not acceptance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) independent_reviews: Option<codex_agent_task_store::ReviewTally>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) source_freshness: Option<SourceFreshness>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -16,6 +16,7 @@ mod observations;
 mod partial_results;
 mod persisted_values;
 mod receipts;
+mod relations;
 mod source_inspection;
 mod source_writes;
 mod task_reads;

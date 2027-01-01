@@ -28,7 +28,7 @@ pub enum StoreError {
     InvalidTaskCapsule(String),
     #[error("attempt {0} already has a sealed receipt")]
     ReceiptAlreadySealed(AttemptId),
-    #[error("dependency validation failed: {blockers:?}")]
+    #[error("dependency validation failed: {}", blocker_details(blockers))]
     DependencyBlocked { blockers: Vec<DependencyBlocker> },
     #[error("only one immutable correction amendment is allowed for assignment {0}")]
     AmendmentLimitReached(AssignmentId),
@@ -124,3 +124,7 @@ pub(crate) fn sqlite_contention(error: &sqlx::Error) -> Option<(SqliteContention
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+fn blocker_details(blockers: &[DependencyBlocker]) -> String {
+    blockers.iter().map(|blocker| format!("{}: {}", blocker.assignment_id, blocker.detail)).collect::<Vec<_>>().join("; ")
+}

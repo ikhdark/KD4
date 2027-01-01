@@ -102,7 +102,6 @@ pub(super) struct Observed {
     requests: Vec<Value>,
     sampling_requests: usize,
     compactions: usize,
-    pub(super) worker_requests_refused: usize,
     call_order: Vec<String>,
     calls: BTreeMap<String, Call>,
     notices: Vec<Value>,
@@ -120,7 +119,6 @@ impl Observed {
             requests: Vec::new(),
             sampling_requests: 0,
             compactions: 0,
-            worker_requests_refused: 0,
             call_order: Vec::new(),
             calls: BTreeMap::new(),
             notices: Vec::new(),
@@ -247,6 +245,15 @@ impl Observed {
         self.warnings.push(self.normalizer.text(text));
     }
 
+    /// The requests alone, for a thread whose events the run does not follow.
+    pub(super) fn into_requests(self) -> Value {
+        json!({
+            "count": self.sampling_requests,
+            "compactions": self.compactions,
+            "items": self.requests,
+        })
+    }
+
     pub(super) fn into_document(self, facts: RunFacts) -> Value {
         let Self { normalizer, calls: mut by_id, .. } = self;
         let calls: Vec<Value> = self
@@ -302,9 +309,10 @@ impl Observed {
             "requests": {
                 "count": self.sampling_requests,
                 "compactions": self.compactions,
-                "worker_requests_refused": self.worker_requests_refused,
+                "worker_requests_refused": facts.worker_requests_refused,
                 "items": self.requests,
             },
+            "workers": facts.workers,
             "tools": {
                 "mode": match facts.tools {
                     ToolSource::Real => "real",
@@ -348,6 +356,8 @@ pub(super) struct RunFacts {
     pub(super) tools: ToolSource,
     pub(super) tool_log: ToolLog,
     pub(super) replies_unused: usize,
+    pub(super) workers: Value,
+    pub(super) worker_requests_refused: usize,
     pub(super) diagnostics: Vec<Value>,
     pub(super) final_answer: Option<String>,
     pub(super) stop_cause: Value,

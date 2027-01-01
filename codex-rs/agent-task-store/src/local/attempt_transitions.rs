@@ -40,6 +40,7 @@ impl LocalAgentTaskStore {
             .find(|gate| gate.kind == GateKind::Review)
             .map(|gate| gate.status);
         assignment.require_correctable(&current, review)?;
+        relations::require_no_successor_tx(&mut transaction, &assignment, &current).await?;
         amendment.source_manifest = if !assignment.write_scope.is_empty() {
             let root: String = sqlx::query_scalar("SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?")
                 .bind(assignment_id.to_string()).fetch_one(&mut *transaction).await?;

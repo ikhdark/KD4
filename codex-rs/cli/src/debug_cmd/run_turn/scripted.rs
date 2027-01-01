@@ -1,5 +1,7 @@
 //! Hands each model request to the run's own loop, which answers it after the events before it.
 
+use std::time::Duration;
+
 use codex_core::ScriptedModel;
 use codex_core::ScriptedReply;
 use codex_core::ScriptedReplyFuture;
@@ -11,10 +13,15 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+use super::document::item_text;
+use super::recording::is_tool_output;
 use super::source::ModelFacts;
+use super::source::ModelStep;
 use super::source::Usage;
 
 const RUN_ENDED: &str = "the offline run has ended";
+/// `{{<call ID>#<JSON pointer>}}` in a scripted reply stands for a value of an earlier result.
+const RESULT_REFERENCE: (&str, &str) = ("{{", "}}");
 /// Estimate for a reply without recorded or scripted usage.
 const BYTES_PER_TOKEN: usize = 4;
 
@@ -57,6 +64,52 @@ pub(super) fn compaction_reply(ordinal: usize, body: &Value) -> ScriptedReply {
             "encrypted_content": "offline run: no summary was written",
         })],
         usage: estimated_usage(body, &[]).wire(),
+    }
+}
+
+/// The reply of one script step, and how long the model takes before it sends it.
+pub(super) fn scripted_reply(step: ModelStep, body: &Value) -> (Duration, ScriptedReply) {
+    let ModelStep { mut items, usage, delay } = step;
+    items.iter_mut().for_each(|item| fill_references(item, body));
+    let usage = usage.unwrap_or_else(|| estimated_usage(body, &items)).wire();
+    (delay, ScriptedReply::Response { items, usage })
+}
+
+/// A script cannot know the identities that the run creates, such as an assignment ID.
+fn fill_references(value: &mut Value, body: &Value) {
+    match value {
+        Value::String(text) => {
+            let (open, close) = RESULT_REFERENCE;
+            let mut from = 0;
+            while let Some(start) = text[from..].find(open).map(|at| from + at) {
+                let Some(end) = text[start..].find(close).map(|at| start + at) else { return };
+                match result_value(&text[start + open.len()..end], body) {
+                    Some(found) => {
+                        text.replace_range(start..end + close.len(), &found);
+                        from = start + found.len();
+                    }
+                    None => from = start + open.len(),
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(|value| fill_references(value, body)),
+        Value::Object(fields) => {
+            fields.values_mut().for_each(|value| fill_references(value, body));
+        }
+        _ => {}
+    }
+}
+
+fn result_value(reference: &str, body: &Value) -> Option<String> {
+    let (call_id, pointer) = reference.split_once('#')?;
+    let output = body["input"]
+        .as_array()?
+        .iter()
+        .find(|item| is_tool_output(item) && item["call_id"] == call_id)?;
+    let result: Value = serde_json::from_str(&item_text(output)).ok()?;
+    match result.pointer(pointer)? {
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 

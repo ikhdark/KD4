@@ -62,6 +62,12 @@ pub(super) fn taken_task_name(error: codex_protocol::error::CodexErr) -> Functio
     }
 }
 
+pub(super) fn coverage_not_retained(error: std::io::Error) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!(
+        "agent_control/spawn: parent coverage could not be retained; no worker was started: {error}"
+    ))
+}
+
 const NO_ADMISSION: &str =
     "This request did not admit an assignment or start a worker. Do not duplicate existing work.";
 

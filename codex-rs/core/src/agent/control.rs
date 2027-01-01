@@ -59,6 +59,7 @@ fn is_thread_spawn(source: &SessionSource) -> bool {
 }
 
 mod execution;
+mod worker_traces;
 pub(crate) mod completion;
 mod shutdown;
 mod residency;

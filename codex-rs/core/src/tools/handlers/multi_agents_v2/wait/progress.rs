@@ -6,6 +6,7 @@ use codex_agent_task_store::WakeRead;
 
 use crate::FunctionCallError;
 
+use super::super::spawn::unstarted::UnstartedSpawns;
 use super::super::task_store_errors::task_store_context_error;
 use super::activity::WaitOutcome;
 use super::activity::read_wake_events;
@@ -83,7 +84,10 @@ async fn next_progress(
                 )
             })?;
         let (mut outcome, mut wake_read) = if current.updated_agents.is_empty() {
-            if let Some((owners, revision)) = reportable_owners(open, consumer, cursor).await? {
+            // A queued worker is pending work of this owner that has no assignment yet.
+            if UnstartedSpawns::of(open.session).is_empty()
+                && let Some((owners, revision)) = reportable_owners(open, consumer, cursor).await?
+            {
                 return Ok(Progress {
                     outcome: WaitOutcome::MaintenanceActivity,
                     wake_read: current,

@@ -18,6 +18,9 @@ use super::activity::deadline_elapsed;
 use super::activity::wait_until_deadline;
 use super::arguments::SelectedWait;
 use super::open_wait::OpenWait;
+use super::queued_targets::StartedTargets;
+use super::queued_targets::started_targets;
+use super::queued_targets::still_queued;
 use super::receipt_batch::ReceiptBatch;
 use super::receivers::observe_wait_enrichment;
 use super::result::STEERED_WAKE;
@@ -44,10 +47,20 @@ pub(super) async fn wait_for_selected_targets(
     call_id: &str,
 ) -> Result<WaitAgentResult, FunctionCallError> {
     let OpenWait { session, turn, cancellation_token, deadline, .. } = *open;
+    let started;
+    let mut left_out = Vec::new();
     let children;
     let threads;
     let selection = match selected {
         SelectedWait::New { targets, mode } => {
+            started = match started_targets(open, targets, mode).await? {
+                StartedTargets::Started { started, queued } => {
+                    left_out = queued;
+                    started
+                }
+                StartedTargets::Ended(result) => return Ok(*result),
+            };
+            let targets = started.as_slice();
             let resolved = tokio::select! {
                 biased;
                 _ = cancellation_token.cancelled() => Err(CompletionReason::Cancelled),
@@ -84,7 +97,7 @@ pub(super) async fn wait_for_selected_targets(
                 tokio::select! {
                     biased;
                     _ = open.input.steered() => STEERED_WAKE,
-                    wake = none_working(session, &threads) => wake,
+                    wake = none_working(session, || Some(threads.clone())) => wake,
                 }
             } => {
                 early_end = Some(wake);
@@ -125,17 +138,26 @@ pub(super) async fn wait_for_selected_targets(
     if let Some(wake) = early_end {
         result.message = wake.into();
     }
+    if !left_out.is_empty() {
+        result.message.push_str(&still_queued(&left_out));
+    }
     Ok(result)
 }
 
 /// Ends when nothing can complete the wait any more: no agent works, and one was stopped, lost
 /// its process or has an amended task that was never sent to it. Two looks in a row leave a
 /// follow-up that was just sent the time to start.
-async fn none_working(session: &crate::session::session::Session, threads: &[ThreadId]) -> &'static str {
+/// `None` from `awaited` means that something can still start by itself.
+pub(super) async fn none_working(
+    session: &crate::session::session::Session,
+    awaited: impl Fn() -> Option<Vec<ThreadId>>,
+) -> &'static str {
     let mut seen_before = false;
     loop {
-        let (mut working, mut stopped) = (false, false);
-        for thread in threads {
+        let awaited = awaited();
+        let (mut working, mut stopped) = (awaited.is_none(), false);
+        let threads = awaited.unwrap_or_default();
+        for thread in &threads {
             match session.services.agent_control.get_status(*thread).await {
                 AgentStatus::PendingInit | AgentStatus::Running => working = true,
                 AgentStatus::Interrupted => stopped = true,
@@ -144,7 +166,7 @@ async fn none_working(session: &crate::session::session::Session, threads: &[Thr
         }
         let wake = if working {
             None
-        } else if correction_unsent(session, threads).await {
+        } else if correction_unsent(session, &threads).await {
             Some(AMENDED_WAKE)
         } else {
             stopped.then_some(STOPPED_WAKE)

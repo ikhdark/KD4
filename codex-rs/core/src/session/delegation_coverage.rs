@@ -45,6 +45,9 @@ struct UnlaunchedDispatch {
 enum DispatchBoundary {
     // Auto-refuse on drop until an owner takes responsibility for rollback.
     Preparing { _commit: DurableHistoryCommitInFlight },
+    // A queued worker. Its row stays open and is refused on drop, but nothing may
+    // wait for a commit that can be minutes away.
+    Queued,
     // Only confirmed rollback may settle this row. Keep the parent's commit
     // barrier live until refusal registers its own writer or certainty is lost.
     LaunchOwned { _commit: DurableHistoryCommitInFlight },
@@ -89,6 +92,22 @@ impl PendingDelegation {
         }).await.map_err(std::io::Error::other)?
     }
 
+    /// Keeps the row open for a worker that starts later in this turn.
+    pub(crate) fn queue(&mut self) {
+        if matches!(self.boundary, DispatchBoundary::Preparing { .. }) {
+            self.boundary = DispatchBoundary::Queued;
+        }
+    }
+
+    /// Takes up the commit barrier again, now that the queued worker is about to start.
+    pub(crate) fn resume(&mut self) {
+        if matches!(self.boundary, DispatchBoundary::Queued)
+            && let Some(owner) = &self.owner
+        {
+            self.boundary = DispatchBoundary::Preparing { _commit: owner.session.retain_tool_dispatch_commit() };
+        }
+    }
+
     pub(crate) fn transfer_to_launch(&mut self) {
         self.boundary = match std::mem::replace(&mut self.boundary, DispatchBoundary::Mailbox) {
             DispatchBoundary::Preparing { _commit } => DispatchBoundary::LaunchOwned { _commit },
@@ -113,7 +132,7 @@ impl Drop for PendingDelegation {
     fn drop(&mut self) {
         // A cancellation supervisor may drop the waiter while the retained
         // plan publication or launch preparation is still running.
-        if matches!(self.boundary, DispatchBoundary::Preparing { .. })
+        if matches!(self.boundary, DispatchBoundary::Preparing { .. } | DispatchBoundary::Queued)
             && let Some(owner) = self.owner.take()
         {
             drop(owner.settle());
@@ -405,6 +424,32 @@ impl Session {
             if let Err(error) = writer.await {
                 warn!(target: "codex_core::session", %error, "delegation settlement owner failed");
             }
+        }
+    }
+
+    /// Close the delivery row of a worker whose work the host handed to another one or ended
+    /// itself. The reason names who answers for the work now; it accepts nothing.
+    pub(crate) async fn settle_replaced_delegation(
+        self: &Arc<Self>,
+        assignment_id: codex_agent_task_store::AssignmentId,
+        reason: String,
+    ) {
+        let session = Arc::clone(self);
+        let commit = self.retain_tool_dispatch_commit();
+        let writer = self.terminal_tasks.spawn(async move {
+            let _commit = commit;
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let _history = session.history_commit_guard().await?;
+            let bindings = store.open_spawn_bindings(&session.thread_id.to_string()).await;
+            for binding in bindings.into_values().filter(|binding| binding.assignment_id == assignment_id) {
+                let staged = store.stage_completed_spawn(&binding, &reason).await?;
+                session.publish_delegation_coverage(staged, None).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        if let Err(error) = writer.await.map_err(std::io::Error::other).and_then(|result| result) {
+            warn!(target: "codex_core::session", %error, %assignment_id, "replaced delegation coverage could not be settled");
         }
     }
 

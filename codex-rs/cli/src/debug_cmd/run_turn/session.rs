@@ -50,14 +50,15 @@ use super::scripted::PendingRequest;
 use super::scripted::QueuedModel;
 use super::scripted::catalog_entry;
 use super::scripted::compaction_reply;
-use super::scripted::estimated_usage;
 use super::scripted::is_compaction;
+use super::scripted::scripted_reply;
 use super::source::ModelStep;
 use super::source::Recording;
 use super::source::TurnSource;
 use super::source::WAIT_TOOL;
 use super::tool_side::RecordedAnswers;
 use super::tool_side::ToolSide;
+use super::workers::WorkerScripts;
 
 /// How long an ended turn may take to settle before the document is printed without it.
 const SETTLE_LIMIT: Duration = Duration::from_secs(8);
@@ -69,7 +70,6 @@ const SLOW_COMMAND_NOTICE: &str = "<slow_command>";
 const STORED_PLAN_STATE: &str = "<codex_plan_state";
 /// As in an ordinary headless session.
 const DEFAULT_APPROVAL_POLICY: &str = "never";
-const WORKER_REFUSAL: &str = "the offline run has replies for the main thread only";
 
 pub(super) async fn run(
     command: DebugRunTurnCommand,
@@ -96,6 +96,8 @@ pub(super) async fn run(
     }
     let normalizer = Normalizer::new(&folders)?;
     let sides = [normalizer.separate(), normalizer.separate()];
+    let worker_normalizer = normalizer.separate();
+    let workers = WorkerScripts::new(std::mem::take(&mut source.workers));
     let observed = Observed::new(normalizer);
 
     let recorded_answers = match (&mut source.recording, tools) {
@@ -129,6 +131,8 @@ pub(super) async fn run(
         thread_id: started.thread_id,
         source,
         observed,
+        workers,
+        worker_normalizer,
         sides,
         added: Vec::new(),
         running_cell: None,
@@ -137,7 +141,7 @@ pub(super) async fn run(
         end: None,
         completed: None,
     };
-    let result = turn.drive(requests, deadline).await;
+    let result = turn.drive(&manager, requests, deadline).await;
     let rollout = thread.rollout_path();
     // A submission-loop exit alone does not settle terminal or persistence producers.
     let shutdown = manager.shutdown_all_threads_bounded(SETTLE_LIMIT).await;
@@ -273,6 +277,8 @@ struct TurnRun {
     thread_id: ThreadId,
     source: TurnSource,
     observed: Observed,
+    workers: WorkerScripts,
+    worker_normalizer: Normalizer,
     /// The recorded and the built side of the comparison.
     sides: [Normalizer; 2],
     /// What the turn added to its history since the last answered request.
@@ -290,6 +296,7 @@ impl TurnRun {
     /// Events come first, so that a request is judged with all history before it.
     async fn drive(
         &mut self,
+        manager: &ThreadManager,
         mut requests: mpsc::UnboundedReceiver<PendingRequest>,
         mut deadline: Instant,
     ) -> anyhow::Result<()> {
@@ -314,7 +321,7 @@ impl TurnRun {
                         return Ok(());
                     }
                 }
-                Some(request) = requests.recv() => self.answer(request),
+                Some(request) = requests.recv() => self.answer(manager, request).await,
             }
             if !ending && self.end.is_some() {
                 deadline = Instant::now() + SETTLE_LIMIT;
@@ -389,47 +396,61 @@ impl TurnRun {
         Ok(false)
     }
 
-    fn answer(&mut self, request: PendingRequest) {
+    async fn answer(&mut self, manager: &ThreadManager, request: PendingRequest) {
         let PendingRequest { thread_id, body, reply } = request;
-        // A closed receiver means that the turn gave the request up. Its next event says why.
-        let _ = reply.send(if thread_id != self.thread_id {
-            self.observed.worker_requests_refused += 1;
-            ScriptedReply::Refused { message: WORKER_REFUSAL.to_string() }
+        let step = if thread_id != self.thread_id {
+            self.workers.next(manager, &self.worker_normalizer, thread_id, &body).await
         } else {
             self.next_reply(&body)
-        });
+        };
+        // A closed receiver means that the turn gave the request up. Its next event says why.
+        match step {
+            Ok(step) => {
+                let (delay, answer) = scripted_reply(step, &body);
+                if delay.is_zero() {
+                    let _ = reply.send(answer);
+                } else {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = reply.send(answer);
+                    });
+                }
+            }
+            Err(ended) => {
+                let _ = reply.send(ended);
+            }
+        }
     }
 
-    fn next_reply(&mut self, body: &Value) -> ScriptedReply {
+    fn next_reply(&mut self, body: &Value) -> Result<ModelStep, ScriptedReply> {
         if let Some((_, detail)) = &self.end {
-            return ScriptedReply::Refused { message: detail.clone() };
+            return Err(ScriptedReply::Refused { message: detail.clone() });
         }
         if is_compaction(body) {
             self.observed.request(RequestKind::Compaction, body);
-            return compaction_reply(self.observed.sampling_requests(), body);
+            return Err(compaction_reply(self.observed.sampling_requests(), body));
         }
         let index = self.observed.sampling_requests();
         self.observed.request(RequestKind::Sampling, body);
         let added = std::mem::take(&mut self.added);
         if index > 0 && !self.matches_recording(index, &added) {
-            return self.refuse(
+            return Err(self.refuse(
                 EndState::Diverged,
                 format!("request {index} does not match the recording; see /recording/first_difference"),
-            );
+            ));
         }
         self.matched += 1;
         match self.source.steps.pop_front() {
-            Some(ModelStep { mut items, usage }) => {
+            Some(mut step) => {
                 if let Some(cell) = &self.running_cell {
-                    items.iter_mut().for_each(|item| name_running_cell(item, cell));
+                    step.items.iter_mut().for_each(|item| name_running_cell(item, cell));
                 }
-                let usage = usage.unwrap_or_else(|| estimated_usage(body, &items)).wire();
-                ScriptedReply::Response { items, usage }
+                Ok(step)
             }
-            None => self.refuse(
+            None => Err(self.refuse(
                 EndState::ScriptExhausted,
                 format!("the turn sent request {index}, but the source has only {index} replies"),
-            ),
+            )),
         }
     }
 
@@ -537,6 +558,7 @@ impl TurnRun {
             }
             None => (None, Value::Null, Value::Null),
         };
+        let (workers, worker_requests_refused) = self.workers.into_document();
         let document = self.observed.into_document(RunFacts {
             end,
             detail,
@@ -544,6 +566,8 @@ impl TurnRun {
             tools,
             tool_log,
             replies_unused: self.source.steps.len(),
+            workers,
+            worker_requests_refused,
             diagnostics,
             final_answer,
             stop_cause,

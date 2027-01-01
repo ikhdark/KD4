@@ -58,6 +58,7 @@ pub(super) async fn construct_and_attach_task_capsule(
         source_manifest,
         prohibited_changes: assignment.prohibited_changes.clone(),
         required_evidence: assignment.required_evidence.clone(),
+        relation: assignment.relation,
     };
     let original = serde_json::to_string(&capsule)?;
     let mut projected = project_payload(original.clone());
@@ -155,6 +156,14 @@ pub(super) fn capsule_with_launch_pins(
 fn launch_if_fits(launch: String) -> Option<String> {
     let rendered = TaskCapsuleFragment::new(launch.clone()).render();
     ModelContextBudget::default().try_take(&rendered).then_some(launch)
+}
+
+/// The first version that fits beside the contract. Nothing of the contract gives way to it.
+pub(super) fn with_related_work(payload: String, name: &str, versions: &[serde_json::Value]) -> String {
+    let fitting = versions.iter().find_map(|version| {
+        launch_if_fits(format!(r#"{},"{name}":{version}}}"#, payload.strip_suffix('}')?))
+    });
+    fitting.unwrap_or(payload)
 }
 
 /// These are the store's same-workspace advisories, not dependency edges.

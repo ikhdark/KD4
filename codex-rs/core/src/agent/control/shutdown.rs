@@ -55,6 +55,15 @@ async fn observe_shutdown(
 }
 
 impl AgentControl {
+    /// Ends the commands that a stopped worker left running. Nobody can use them any more.
+    pub(crate) async fn end_worker_processes(&self, worker: ThreadId) {
+        let Ok(state) = self.upgrade() else { return };
+        let Ok(thread) = state.get_thread(worker).await else { return };
+        if let Err(error) = thread.codex.session.close_unified_exec_processes().await {
+            warn!(%worker, %error, "could not end every process of a stopped worker");
+        }
+    }
+
     fn start_live_agent_shutdown(
         &self,
         state: &Arc<ThreadManagerState>,

@@ -90,7 +90,7 @@ impl AgentControl {
         payload: String,
         mut binding: AgentTaskBindingDraft,
         mut options: SpawnAgentOptions,
-        ConsumedTypedSpawn(consumed): ConsumedTypedSpawn,
+        ConsumedTypedSpawn(consumed, execution_slot): ConsumedTypedSpawn,
         mut coverage: PendingDelegation,
     ) -> Result<ThreadId, TypedSpawnFailure> {
         let state = self.upgrade()?;
@@ -225,7 +225,6 @@ impl AgentControl {
             new_thread.thread_id,
             &new_thread.thread,
             |lease| {
-                let execution_guard = self.reserve_execution_capacity(&notification_source)?;
                 #[expect(
                     clippy::expect_used,
                     reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
@@ -240,11 +239,11 @@ impl AgentControl {
                 if let Some(slot) = pending_cleanup.capacity.residency_slot.take() {
                     slot.commit(lease, new_thread.thread_id, &new_thread.thread);
                 }
-                CodexResult::Ok(execution_guard)
+                CodexResult::Ok(())
             },
         ).await;
-        let execution_guard = match published {
-            Some(Ok(guard)) => guard,
+        match published {
+            Some(Ok(())) => {}
             Some(Err(err)) => return Err(pending_cleanup.rollback(err).await),
             None => {
                 // The old generation may have been replaced under the same
@@ -268,7 +267,7 @@ impl AgentControl {
         // Initial UserInput has no mailbox ACK: successful enqueue and return
         // share a poll. Keep refusal custody across every pre-enqueue await.
         if let Err(error) = new_thread.thread
-            .submit_with_preacquired_execution_guard(input.into(), execution_guard).await
+            .submit_with_preacquired_execution_guard(input.into(), Some(execution_slot)).await
         {
             return Err(pending_cleanup.rollback(error).await);
         }

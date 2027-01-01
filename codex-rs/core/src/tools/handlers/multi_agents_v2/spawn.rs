@@ -6,6 +6,7 @@ use crate::agent::next_thread_spawn_depth;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use codex_tools::builtin_specs::create_spawn_agent_tool_v2;
 use codex_agent_task_store::AgentTaskBindingDraft;
+use codex_agent_task_store::AssignmentId;
 use codex_protocol::AgentPath;
 use codex_protocol::error::CodexErr;
 use codex_protocol::tool_failure::ToolDispatchState;
@@ -20,15 +21,20 @@ mod admission_probe;
 mod arguments;
 mod batch;
 mod capsule;
-mod dependency_wait;
+mod contract;
+mod handoff;
 mod launch;
+mod prerequisites;
+mod race;
 mod refusals;
 mod reservation;
 mod result;
 mod rollback;
 pub(in crate::tools::handlers) mod session_source;
+mod staging;
 mod started;
 pub(in crate::tools::handlers) mod startup_preflight;
+pub(crate) mod unstarted;
 mod worker_instructions;
 mod working_directory;
 
@@ -40,14 +46,28 @@ use admission::AdmissionTarget;
 use admission::AdmittedSpawn;
 use admission::admit_assignment;
 use admission_probe::refuse_correctable_assignment;
+use admission_probe::refuse_inadmissible_references;
 use launch::await_spawn_or_cancel;
 use launch::spawn_cancelled;
-use crate::tools::handlers::multi_agents_v2::spawn::dependency_wait::wait_for_live_spawn_dependency;
-
 use crate::tools::handlers::multi_agents_v2::spawn::worker_instructions::append_worker_instructions;
 pub(crate) use result::SpawnAgentResult;
-use arguments::SpawnAgentArgs;
+use arguments::SpawnRequest;
+use contract::CompletedSpawn;
+use prerequisites::Prerequisites;
+use prerequisites::ResolvedReferences;
+use race::Entrant;
+use race::refuse_unfit_race;
+use race::watch_race;
+use staging::PendingSpawn;
+use staging::QueuedSpawn;
+use staging::Slot;
+use staging::SpawnOutcome;
+use staging::start_or_queue;
+use unstarted::SpawnStage;
+use unstarted::SpawnTicket;
+use unstarted::UnstartedSpawns;
 use refusals::admitted_launch_failure;
+use refusals::coverage_not_retained;
 use refusals::pre_effect_capability_refusal;
 use refusals::pre_effect_settings_refusal;
 use refusals::taken_task_name;
@@ -89,14 +109,19 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 }
 
-async fn handle_spawn_agent(
+/// Starts a worker whose prerequisites have ended. A queued worker brings the coverage that it
+/// was given when it was queued; whatever is left of it afterwards belongs to no worker.
+async fn launch_worker(
     invocation: &ToolInvocation,
-    args: SpawnAgentArgs,
+    request: SpawnRequest,
+    references: ResolvedReferences,
     index: Option<usize>,
-) -> Result<SpawnAgentResult, FunctionCallError> {
-    let mut coverage = None;
-    let result = spawn_agent_with_coverage(invocation, args, index, &mut coverage).await;
-    if let Some(unlaunched) = coverage
+    slot: Slot,
+    ticket: &SpawnTicket,
+    coverage: &mut Option<crate::session::PendingDelegation>,
+) -> Result<(SpawnAgentResult, AssignmentId), FunctionCallError> {
+    let result = spawn_agent_with_coverage(invocation, request, references, index, slot, ticket, coverage).await;
+    if let Some(unlaunched) = coverage.take()
         && let Err(error) = unlaunched.refused().await
     {
         tracing::warn!(%error, "failed to settle delegation coverage for an unlaunched spawn");
@@ -104,37 +129,27 @@ async fn handle_spawn_agent(
     result
 }
 
+/// Timing joins to the outer tool call. Plan rows, rollback and activity
+/// need distinct, stable dispatch identities even when one sibling fails.
+fn dispatch_id(call_id: &str, index: Option<usize>) -> String {
+    index.map_or_else(|| call_id.to_string(), |index| format!("{call_id}:spawn:{index}"))
+}
+
 async fn spawn_agent_with_coverage(
     invocation: &ToolInvocation,
-    args: SpawnAgentArgs,
+    request: SpawnRequest,
+    references: ResolvedReferences,
     index: Option<usize>,
+    slot: Slot,
+    ticket: &SpawnTicket,
     coverage: &mut Option<crate::session::PendingDelegation>,
-) -> Result<SpawnAgentResult, FunctionCallError> {
+) -> Result<(SpawnAgentResult, AssignmentId), FunctionCallError> {
     let session = Arc::clone(&invocation.session);
     let step_context = Arc::clone(&invocation.step_context);
     let cancellation_token = invocation.cancellation_token.clone();
     let turn = Arc::clone(&step_context.turn);
-    // Timing joins to the outer tool call. Plan rows, rollback and activity
-    // need distinct, stable dispatch identities even when one sibling fails.
     let call_id = &invocation.call_id;
-    let dispatch_id = index.map_or_else(|| call_id.clone(), |i| format!("{call_id}:spawn:{i}"));
-    // Reject the canonical lexical domain before configuration, environment
-    // observation or task-store startup can run.
-    let requested_path = AgentPath::root()
-        .join(&args.task_name)
-        .map_err(|error| argument_refusal(error, SPAWN_TASK_NAME))?;
-    args.validate_generic()?;
-    if turn.session_source.is_non_root_agent() {
-        return Err(pre_effect_capability_refusal(
-            "agent_control/spawn: only the root actor may admit a new worker",
-        ));
-    }
-    // The usual name conflict is known here, before a dependency wait, retained
-    // coverage or housekeeping. The reservation still decides concurrent claims.
-    session.services.agent_control.check_agent_path_free(&requested_path)
-        .map_err(taken_task_name)?;
-    // Both admission stages validate the same scope-derived contract.
-    let assignment_kind = args.assignment.kind();
+    let dispatch_id = dispatch_id(call_id, index);
     let session_source = turn.session_source.clone();
     let child_depth = next_thread_spawn_depth(&session_source);
     let mut config = build_agent_spawn_config_for_step(&step_context)?;
@@ -154,6 +169,11 @@ async fn spawn_agent_with_coverage(
     if cancellation_token.is_cancelled() {
         return Err(spawn_cancelled());
     }
+    let rival = request.rival;
+    let CompletedSpawn { args, related } =
+        contract::complete(&session, request, references, primary.native_cwd()).await?;
+    // Both admission stages validate the same scope-derived contract.
+    let assignment_kind = args.assignment.kind();
     let admission_cwd = admit_working_directory(&args, &mut config, &primary).await?;
     refuse_correctable_assignment(
         &session, &turn, &args.assignment, assignment_kind, &admission_cwd, &cancellation_token,
@@ -162,12 +182,6 @@ async fn spawn_agent_with_coverage(
     worker_startup_preflight(&session, &turn, &config, &primary, &cancellation_token)
         .await
         .map_err(pre_effect_settings_refusal)?;
-
-    if !turn.session_source.is_non_root_agent()
-        && let [dependency] = args.assignment.dependencies.as_slice()
-    {
-        wait_for_live_spawn_dependency(&session, &admission_cwd, *dependency, &cancellation_token).await?;
-    }
 
     let spawn_source = thread_spawn_source(
         session.thread_id,
@@ -181,19 +195,30 @@ async fn spawn_agent_with_coverage(
         )
     })?;
 
-    let mut retained = session
-        .retain_delegation_coverage(&turn, &dispatch_id)
-        .await
-        .map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "agent_control/spawn: parent coverage could not be retained; no worker was started: {error}"
-            ))
-        })?;
-    let coverage_id = std::mem::take(&mut retained.id);
-    *coverage = Some(retained);
+
+    if coverage.is_none() {
+        *coverage = Some(session.retain_delegation_coverage(&turn, &dispatch_id).await.map_err(coverage_not_retained)?);
+    }
+    let coverage_id = coverage.as_ref().map(|coverage| coverage.id.clone()).unwrap_or_default();
 
     let reservation = reserve_spawn(&session, &turn, call_id, &spawn_source, assignment_kind).await?;
-    let task_name = args.task_name.clone();
+    // Stopping the other worker cannot be undone, so everything that could refuse its successor
+    // comes first.
+    if let Some(related) = &related {
+        refuse_inadmissible_references(&session, &args.assignment, assignment_kind, &admission_cwd, &cancellation_token).await?;
+        related.stop_predecessor(&session, &turn, new_agent_path.as_str(), &cancellation_token).await?;
+    }
+    let slot = match slot {
+        Slot::Held(slot) => slot,
+        Slot::AfterPredecessor => tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(spawn_cancelled()),
+            slot = session.services.agent_control.wait_for_worker_slot() => slot,
+        },
+    };
+    if !ticket.begin_launch() {
+        return Err(spawn_cancelled());
+    }    let task_name = args.task_name.clone();
     let AdmittedSpawn {
         reservation_metric: mut typed_reservation_metric,
         consumed: consumed_typed_spawn,
@@ -213,13 +238,22 @@ async fn spawn_agent_with_coverage(
             assignment_kind,
         },
         reservation,
+        slot,
         &cancellation_token,
     ).await?;
     let launch_payload = capsule::with_overlap_warnings(launch_payload, &overlap_warnings);
+    let launch_payload = match &related {
+        Some(related) => {
+            let (name, versions) = related.for_new_worker(&session).await;
+            capsule::with_related_work(launch_payload, name, &versions)
+        }
+        None => launch_payload,
+    };
     append_worker_instructions(
         config.developer_instructions.get_or_insert_default(),
         &assignment,
         &attempt,
+        rival,
     );
     let options = SpawnAgentOptions {
         parent_turn_id: Some(turn.sub_id.clone()),
@@ -293,19 +327,25 @@ async fn spawn_agent_with_coverage(
         dispatch_id,
         coverage_id: &coverage_id,
     }).await;
+    if let Some(related) = &related
+        && let codex_agent_task_store::AssignmentRelation::TakesOver(target) = related.relation
+    {
+        session.settle_replaced_delegation(target.assignment_id, handoff::taken_over_by(new_agent_path.as_str())).await;
+    }
     let task_name = String::from(new_agent_path);
-    let assignment_id = assignment.assignment_id.to_string();
+    let admitted = assignment.assignment_id;
+    let assignment_id = admitted.to_string();
     let attempt_id = attempt.attempt_id.to_string();
     let integration_plan = assignment.integration_plan;
 
-    Ok(SpawnAgentResult {
+    Ok((SpawnAgentResult {
         task_name,
         assignment_id,
         attempt_id,
         integration_plan,
         overlap_warnings,
         coverage_id,
-    })
+    }, admitted))
 }
 
 impl CoreToolRuntime for Handler {

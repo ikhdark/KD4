@@ -42,9 +42,8 @@ pub(super) struct SpawnReservation {
     pub(super) metric: TypedSpawnReservationMetric,
 }
 
-/// Reject known execution saturation, then reserve registry identity and V2
-/// residency before durable assignment preparation. Acquire the execution
-/// permit only when the prepared runtime is about to receive initial input.
+/// Reserve registry identity and V2 residency before durable assignment
+/// preparation.
 pub(super) async fn reserve_spawn(
     session: &Session,
     turn: &TurnContext,

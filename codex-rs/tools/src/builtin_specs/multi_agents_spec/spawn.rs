@@ -21,11 +21,14 @@ const SPAWN_AGENT_COMMON: &str = concat!(
     "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
     "Write each criterion as an observable result and ask for raw evidence and exact inputs. ",
     "Reported results do not replace verification at the affected consumer.\n",
+    "A worker that has to wait for its dependencies or for a free slot is queued, and the host starts it. ",
+    "So spawn dependent work together with what it depends on, and do not count slots. ",
+    "Do not spawn a queued worker again: wait can target it, interrupt withdraws it, and a message reports it if it cannot start. It is dropped if this turn ends first.\n",
     r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"fix","text":"<observable result>"}]}}}"#,
 );
 const SPAWN_AGENT_BATCH: &str = concat!(
     "\nFor several workers pass arguments.assignments, an array of these argument objects without the operation wrapper. ",
-    "Results come in input order as spawned with result, or failed with tool_failure. ",
+    "Results come in input order as spawned or queued with result, or failed with tool_failure. ",
     "A refusal does not undo its siblings: never replay the batch or relaunch a success, and reconcile an uncertain attempt before a retry.\n",
 );
 const SPAWN_AGENT_SINGLE: &str = concat!(
@@ -42,6 +45,8 @@ const SPAWN_TASK_NAME: &str =
     "Task name for the new agent. Use lowercase letters, digits, and underscores; `root` is reserved.";
 const SPAWN_ASSIGNMENTS: &str =
     "Independent ready spawns, each with its own task_name and assignment. Use distinct task names.";
+const SPAWN_RACE: &str =
+    "True when the assignments are rival answers to one question: the first worker to complete stops the others. Rivals that edit files need a cwd each.";
 const SPAWN_CWD: &str =
     "Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the parent's cwd. This does not add workspace roots or broaden inherited permissions.";
 
@@ -81,7 +86,7 @@ fn spawn_agent_input_schema_v2(single_assignment_only: bool) -> JsonSchema {
         return single;
     }
     let batch = JsonSchema::object(
-        BTreeMap::from([(
+        BTreeMap::from([("race".into(), JsonSchema::boolean(Some(SPAWN_RACE.into()))), (
             "assignments".into(),
             JsonSchema {
                 min_items: Some(1),
@@ -181,6 +186,24 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
         "required": ["task_name", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"],
         "additionalProperties": false
     });
+    let queued = json!({
+        "type": "object",
+        "properties": {
+            "status": {"const": "queued"},
+            "result": {
+                "type": "object",
+                "properties": {
+                    "task_name": {"type": "string"},
+                    "waiting_for": {"type": "array", "items": {"type": "string"}},
+                    "coverage_id": {"type": "string"}
+                },
+                "required": ["task_name", "waiting_for", "coverage_id"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["status", "result"],
+        "additionalProperties": false
+    });
     json!({
         "type": "object",
         "oneOf": [
@@ -202,6 +225,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                                     "required": ["status", "result"],
                                     "additionalProperties": false
                                 },
+                                {"$ref": "#/oneOf/2"},
                                 {
                                     "type": "object",
                                     "properties": {
@@ -218,7 +242,8 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                 },
                 "required": ["results"],
                 "additionalProperties": false
-            }
+            },
+            queued
         ]
     })
 }

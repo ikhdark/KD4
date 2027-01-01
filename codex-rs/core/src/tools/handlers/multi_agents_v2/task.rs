@@ -29,6 +29,7 @@ use spec::string_array_schema;
 use spec::submit_agent_receipt_spec;
 use spec::waive_agent_gate_spec;
 use abandonment::handle_abandon_agent_task;
+pub(super) use abandonment::stop_and_abandon;
 use amendment::handle_amend_agent_task;
 use gates::handle_set_agent_gate;
 use gates::handle_waive_agent_gate;

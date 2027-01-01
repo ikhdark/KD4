@@ -42,6 +42,7 @@ pub(crate) use message_tool::FollowupTaskHandler;
 pub(crate) use message_tool::SendMessageHandler;
 pub(crate) use message_tool::ancestor_refusal;
 pub(crate) use spawn::Handler as SpawnAgentHandler;
+pub(crate) use spawn::unstarted::UnstartedSpawns;
 pub(crate) use task::AbandonAgentTaskHandler;
 pub(crate) use task::AmendAgentTaskHandler;
 pub(crate) use task::GetAgentPartialResultHandler;

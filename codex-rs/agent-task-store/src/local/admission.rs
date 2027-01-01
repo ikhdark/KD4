@@ -3,6 +3,7 @@ mod scope_overlap;
 mod workspace_rows;
 
 use super::*;
+use super::relations::{TargetState, validate_relation_tx};
 use scope_overlap::selective_admission_tx;
 use workspace_rows::ensure_task_workspace_tx;
 
@@ -86,6 +87,11 @@ impl LocalAgentTaskStore {
                 return Err(error);
             }
         };
+        if let Err(error) = validate_relation_tx(&mut transaction, &assignment, TargetState::Ended).await {
+            // Like a dependency refusal: certified only after the rollback.
+            transaction.rollback().await?;
+            return Err(error);
+        }
         if !eager {
             ensure_task_workspace_tx(&mut transaction, repository).await
                 .map_err(source_promotion_error)?;

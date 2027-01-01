@@ -1,9 +1,11 @@
 //! What drives a run: the input, the model's replies and the facts of the recorded turn.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use codex_protocol::models::FunctionCallOutputPayload;
@@ -25,6 +27,8 @@ pub(super) struct TurnSource {
     pub(super) prompt: String,
     pub(super) model: ModelFacts,
     pub(super) steps: VecDeque<ModelStep>,
+    /// Replies for worker threads by task name. A recording has none.
+    pub(super) workers: BTreeMap<String, VecDeque<ModelStep>>,
     /// Set when the source is a recording.
     pub(super) recording: Option<Recording>,
 }
@@ -39,6 +43,8 @@ pub(super) struct ModelFacts {
 pub(super) struct ModelStep {
     pub(super) items: Vec<Value>,
     pub(super) usage: Option<Usage>,
+    /// How long the model takes before it sends this reply.
+    pub(super) delay: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -100,6 +106,8 @@ struct Script {
     prompt: String,
     responses: VecDeque<ScriptedStep>,
     #[serde(default)]
+    workers: BTreeMap<String, VecDeque<ScriptedStep>>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     context_window: Option<i64>,
@@ -112,26 +120,24 @@ struct Script {
 #[serde(untagged)]
 enum ScriptedStep {
     Items(Vec<Value>),
-    WithUsage { items: Vec<Value>, usage: Usage },
+    Detailed {
+        items: Vec<Value>,
+        #[serde(default)]
+        usage: Option<Usage>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
 }
 
 fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
     let script: Script = serde_json::from_str(text)?;
-    let steps = script
-        .responses
+    let steps = expand_steps(script.responses, "")?;
+    let workers = script
+        .workers
         .into_iter()
-        .enumerate()
-        .map(|(step, response)| {
-            let (items, usage) = match response {
-                ScriptedStep::Items(items) => (items, None),
-                ScriptedStep::WithUsage { items, usage } => (items, Some(usage)),
-            };
-            let items = items
-                .into_iter()
-                .enumerate()
-                .map(|(index, item)| expand_item(item, step, index))
-                .collect::<anyhow::Result<_>>()?;
-            Ok(ModelStep { items, usage })
+        .map(|(name, replies)| {
+            let steps = expand_steps(replies, &format!("{name}_"))?;
+            Ok((name, steps))
         })
         .collect::<anyhow::Result<_>>()?;
     Ok(TurnSource {
@@ -143,20 +149,43 @@ fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
             model_messages: script.model_messages,
         },
         steps,
+        workers,
         recording: None,
     })
 }
 
-fn expand_item(item: Value, step: usize, index: usize) -> anyhow::Result<Value> {
-    let place = format!("responses/{step}/{index}");
+/// `thread` keeps the identities of different threads apart. It is empty for the main one.
+fn expand_steps(
+    responses: VecDeque<ScriptedStep>,
+    thread: &str,
+) -> anyhow::Result<VecDeque<ModelStep>> {
+    responses
+        .into_iter()
+        .enumerate()
+        .map(|(step, response)| {
+            let (items, usage, delay_ms) = match response {
+                ScriptedStep::Items(items) => (items, None, 0),
+                ScriptedStep::Detailed { items, usage, delay_ms } => (items, usage, delay_ms),
+            };
+            let items = items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| expand_item(item, thread, step, index))
+                .collect::<anyhow::Result<_>>()?;
+            Ok(ModelStep { items, usage, delay: Duration::from_millis(delay_ms) })
+        })
+        .collect()
+}
+fn expand_item(item: Value, thread: &str, step: usize, index: usize) -> anyhow::Result<Value> {
+    let place = format!("{thread}responses/{step}/{index}");
     let Value::Object(mut item) = item else {
         anyhow::bail!("{place} is not an object");
     };
     if item.contains_key("type") {
         let kind = item["type"].as_str().unwrap_or_default().to_string();
-        item.entry("id").or_insert_with(|| json!(format!("item_{step}_{index}")));
+        item.entry("id").or_insert_with(|| json!(format!("item_{thread}{step}_{index}")));
         if matches!(kind.as_str(), "function_call" | "custom_tool_call") {
-            item.entry("call_id").or_insert_with(|| json!(format!("call_{step}_{index}")));
+            item.entry("call_id").or_insert_with(|| json!(format!("call_{thread}{step}_{index}")));
         }
         return Ok(Value::Object(item));
     }
@@ -164,14 +193,14 @@ fn expand_item(item: Value, step: usize, index: usize) -> anyhow::Result<Value> 
     match shorthand {
         Some((key, Value::String(text))) if key == "exec" => Ok(json!({
             "type": "custom_tool_call",
-            "id": format!("item_{step}_{index}"),
-            "call_id": format!("call_{step}_{index}"),
+            "id": format!("item_{thread}{step}_{index}"),
+            "call_id": format!("call_{thread}{step}_{index}"),
             "name": "exec",
             "input": text,
         })),
         Some((key, Value::String(text))) if key == "answer" || key == "say" => Ok(json!({
             "type": "message",
-            "id": format!("msg_{step}_{index}"),
+            "id": format!("msg_{thread}{step}_{index}"),
             "role": "assistant",
             "phase": if key == "answer" { "final_answer" } else { "commentary" },
             "content": [{"type": "output_text", "text": text}],
@@ -179,8 +208,8 @@ fn expand_item(item: Value, step: usize, index: usize) -> anyhow::Result<Value> 
         // The run adds the ID of the running cell, which no script can know.
         Some((key, Value::Object(arguments))) if key == WAIT_TOOL => Ok(json!({
             "type": "function_call",
-            "id": format!("item_{step}_{index}"),
-            "call_id": format!("call_{step}_{index}"),
+            "id": format!("item_{thread}{step}_{index}"),
+            "call_id": format!("call_{thread}{step}_{index}"),
             "name": WAIT_TOOL,
             "arguments": Value::Object(arguments).to_string(),
         })),

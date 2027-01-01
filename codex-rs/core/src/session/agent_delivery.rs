@@ -146,6 +146,13 @@ impl Session {
                     }
                     protected_host_summary =
                         crate::agent::status::completion_diagnostics_from_task(&task);
+                    if let Some(notice) = task_coordinator.review_notice(&task).await {
+                        protected_host_summary = Some(match protected_host_summary {
+                            Some(summary) if summary != crate::agent::status::NO_COMPLETION_DIAGNOSTICS =>
+                                format!("{summary}\n{notice}"),
+                            _ => notice,
+                        });
+                    }
                     let mut projected_from = None;
                     if let Some((durable_status, durable_handoff)) =
                         agent_status_and_handoff_from_task(&task, Some((binding.attempt_id, &status)))

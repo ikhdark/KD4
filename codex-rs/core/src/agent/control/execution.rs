@@ -84,15 +84,15 @@ impl AgentControl {
         self.reserve_execution_capacity(&thread.session_source)
     }
 
-    /// Reject known execution saturation early without tying up an active slot
-    /// during spawn preparation. Initial submission still acquires a real permit.
-    pub(super) fn check_spawn_execution_capacity(&self) -> CodexResult<()> {
-        if self.agent_execution_limiter.permits().available_permits() == 0 {
-            return Err(CodexErr::AgentLimitReached {
-                max_threads: self.agent_execution_limiter.max_threads(),
-            });
-        }
-        Ok(())
+    /// The slot a new worker will run in. It is held from before admission, so that a worker
+    /// that was admitted can always start.
+    pub(crate) fn try_reserve_worker_slot(&self) -> Option<AgentExecutionGuard> {
+        self.agent_execution_limiter.try_guard().ok()
+    }
+
+    /// Waits in the same FIFO queue as agents that hold accepted work.
+    pub(crate) async fn wait_for_worker_slot(&self) -> AgentExecutionGuard {
+        self.agent_execution_limiter.guard().await
     }
 
     pub(crate) fn reserve_execution_capacity(
@@ -134,17 +134,7 @@ impl AgentControl {
         if !super::is_thread_spawn(session_source) {
             return None;
         }
-        #[expect(
-            clippy::expect_used,
-            reason = "the limiter owns its semaphore privately and never closes it"
-        )]
-        let permit = self
-            .agent_execution_limiter
-            .permits()
-            .acquire_owned()
-            .await
-            .expect("execution semaphore is never closed");
-        Some(AgentExecutionGuard { _permit: permit })
+        Some(self.agent_execution_limiter.guard().await)
     }
 
     pub(crate) fn execution_permit_cleanup(
@@ -203,6 +193,15 @@ impl AgentExecutionLimiter {
                 self.max_threads().min(Semaphore::MAX_PERMITS),
             ))
         }))
+    }
+
+    async fn guard(&self) -> AgentExecutionGuard {
+        #[expect(
+            clippy::expect_used,
+            reason = "the limiter owns its semaphore privately and never closes it"
+        )]
+        let permit = self.permits().acquire_owned().await.expect("execution semaphore is never closed");
+        AgentExecutionGuard { _permit: permit }
     }
 
     fn try_guard(&self) -> CodexResult<AgentExecutionGuard> {

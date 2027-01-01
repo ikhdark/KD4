@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use codex_agent_task_store::AgentReceipt;
+use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_protocol::ThreadId;
 
@@ -27,6 +28,18 @@ pub(super) async fn handle_abandon_agent_task(
     let assignment_id = parse_assignment_id(ABANDON_AGENT_TASK_TOOL, &args.assignment_id)?;
     let expected_attempt_id = args.expected_attempt_id.as_deref().map(AttemptId::parse)
         .transpose().map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
+    let receipt = stop_and_abandon(&session, &turn, assignment_id, expected_attempt_id, args.reason).await?;
+    Ok(boxed_tool_output(AbandonAgentTaskResult { receipt }))
+}
+
+/// Seals the attempt as abandoned, then interrupts its worker. The turn can end a little later.
+pub(in crate::tools::handlers::multi_agents_v2) async fn stop_and_abandon(
+    session: &Arc<crate::session::session::Session>,
+    turn: &crate::session::turn_context::TurnContext,
+    assignment_id: AssignmentId,
+    expected_attempt_id: Option<AttemptId>,
+    reason: String,
+) -> Result<AgentReceipt, FunctionCallError> {
     let coordinator = session.services.agent_control.task_coordinator();
     require_typed_store(coordinator, ABANDON_AGENT_TASK_TOOL)?;
     let receipt = coordinator
@@ -36,7 +49,7 @@ pub(super) async fn handle_abandon_agent_task(
                 .map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?,
             assignment_id,
             expected_attempt_id,
-            args.reason,
+            reason,
         )
         .await
         .map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
@@ -91,7 +104,7 @@ pub(super) async fn handle_abandon_agent_task(
                 .await;
         }
     }
-    Ok(boxed_tool_output(AbandonAgentTaskResult { receipt }))
+    Ok(receipt)
 }
 
 #[derive(Debug, Deserialize)]

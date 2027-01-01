@@ -23,7 +23,14 @@ const ASSIGNMENT_READ_SCOPE: &str =
 const ASSIGNMENT_WRITE_SCOPE: &str =
     "Every path the worker may edit. It cannot expand permissions. Only throwaway files under .local/scratch/<assignment_id>/ are implicit; scope shared scratch deliverables explicitly.";
 const PROHIBITED_CHANGES: &str = "Paths inside write_scope that this worker must not change.";
-const DEPENDENCIES: &str = "Prerequisite assignment UUIDs with admissible completed receipts, never inferred from overlaps.";
+const DEPENDENCIES: &str = "Workers by task_name, also of this call, or assignment UUIDs that must complete first. \
+    The host starts this worker after them, or reports why it did not. Never inferred from overlaps.";
+const TAKES_OVER: &str = "Worker or assignment whose unfinished work this one continues, instead of restating its contract. \
+    A running worker is stopped first. Omitted fields except dependencies are inherited; supplied ones replace them. \
+    The host hands over its report, notes, changed and read files.";
+const REVIEWS: &str = "Worker or assignment that this one judges independently once it has ended. \
+    The host supplies its criteria and changed files and leaves out its report; objective only adds a focus. \
+    Verdicts of several reviewers are counted per criterion.";
 
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema {
@@ -36,7 +43,7 @@ pub fn criterion_evidence_policy_schema() -> JsonSchema {
 }
 
 fn assignment_scope_constraints() -> Vec<JsonSchema> {
-    [true, false].into_iter().map(|writable| {
+    let complete = [true, false].into_iter().map(|writable| {
         let mut properties = BTreeMap::from([(
             "write_scope".into(),
             JsonSchema {
@@ -52,9 +59,14 @@ fn assignment_scope_constraints() -> Vec<JsonSchema> {
             });
         }
         let deciding = if writable { "write_scope" } else { "read_scope" };
-        JsonSchema::object(properties, Some(vec![deciding.into()]), None)
-    })
-    .collect()
+        let required = ["objective", "acceptance_criteria", "write_scope"].into_iter()
+            .chain((!writable).then_some(deciding)).map(Into::into).collect();
+        JsonSchema::object(properties, Some(required), None)
+    });
+    // The host completes a contract that builds on another worker's.
+    let related = ["takes_over", "reviews"].into_iter()
+        .map(|relation| JsonSchema::object(BTreeMap::new(), Some(vec![relation.into()]), None));
+    complete.chain(related).collect()
 }
 
 pub(super) fn typed_assignment_schema() -> JsonSchema {
@@ -91,7 +103,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
         ("scopes".into(), nonempty_scopes),
     ]), Some(vec!["kind".into(), "scopes".into()]), Some(false.into()));
     JsonSchema {
-        one_of: Some(assignment_scope_constraints()),
+        any_of: Some(assignment_scope_constraints()),
         description: Some(ASSIGNMENT.into()),
         ..JsonSchema::object(BTreeMap::from([
             ("objective".into(), nonblank_text_schema()),
@@ -107,7 +119,9 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
             ("stop_condition".into(), JsonSchema { description: Some(STOP_CONDITION.into()), ..nonblank_text_schema() }),
             ("prohibited_changes".into(), JsonSchema::array(paths, Some(PROHIBITED_CHANGES.into()))),
             ("dependencies".into(), JsonSchema::array(JsonSchema::string(None), Some(DEPENDENCIES.into()))),
-        ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "write_scope".into()]), Some(false.into()))
+            ("takes_over".into(), JsonSchema::string(Some(TAKES_OVER.into()))),
+            ("reviews".into(), JsonSchema::string(Some(REVIEWS.into()))),
+        ]), None, Some(false.into()))
     }
 }
 

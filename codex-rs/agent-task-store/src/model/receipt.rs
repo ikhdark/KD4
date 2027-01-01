@@ -207,7 +207,7 @@ impl AgentReceipt {
             && self.criterion_results.len() == criteria.len()
             && criteria.iter().all(|criterion| {
                 self.criterion_results.iter().any(|result| {
-                    result.criterion_id == criterion.id && result.status == CriterionStatus::Passed
+                    result.criterion_id == criterion.id && assignment.completes_with(result.status)
                 })
             })
     }
