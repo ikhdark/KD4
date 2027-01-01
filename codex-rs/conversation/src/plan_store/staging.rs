@@ -6,11 +6,9 @@ mod step_revisions;
 use crate::plan_store::removed_steps::account_for_removed_steps;
 use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
-use super::PlanLineage;
 use super::later_messages::is_closed;
 use super::PlanStepArg;
 use super::PlanStore;
-use super::PlanStoreUpdate;
 use super::PlanToolArgs;
 use super::PlanUpdateEffect;
 use super::StagedPlanUpdate;
@@ -47,7 +45,6 @@ impl PlanStore {
             set: statuses,
             inventory,
             mut withdrawn,
-            _resolve: _,
             mut scope_inputs,
             anchor_work_input: _,
             ..

@@ -42,7 +42,6 @@ pub struct RemainingRequirements<'a> {
 pub(super) struct RemainingRow<'a> {
     pub(super) id: &'a str,
     pub(super) text: &'a str,
-    pub(super) status: Option<StepStatus>,
     pub(super) operation: RemainingOperation,
 }
 
@@ -114,11 +113,6 @@ impl PlanLineage {
         self.step_identities.get(&id).cloned().unwrap_or(id)
     }
 
-    /// Whether a step's status or requirements changed after the step was added.
-    pub(super) fn step_changed(&self, step_id: &str) -> bool {
-        self.step_revisions.contains_key(step_id)
-    }
-
     /// Nontrivial scope not already carried by display rows or accepted inputs.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
         self.unrepresented_requirements(plan)
@@ -162,7 +156,6 @@ impl PlanLineage {
             Some(RemainingRow {
                 id,
                 text: &requirement.text,
-                status: Some(requirement.status),
                 operation: RemainingOperation {
                     next_operation,
                     unfinished_descendants: descendants.map_or(0, |steps| steps.unfinished),
@@ -171,7 +164,6 @@ impl PlanLineage {
         }).chain(self.lineage_gap.then_some(RemainingRow {
             id: PLAN_LINEAGE_GAP_ID,
             text: PLAN_LINEAGE_GAP_TEXT,
-            status: None,
             operation: RemainingOperation {
                 next_operation: NextOperation::RecoverHistory,
                 unfinished_descendants: 0,
@@ -473,9 +465,10 @@ impl RestoredPlanLineage {
     pub fn with_gap(plan: Option<&UpdatePlanArgs>) -> Self {
         let mut lineage = PlanLineage::default().reconcile_restored(plan);
         lineage.lineage_gap = true;
-        let later_messages = LaterMessages {
-            earlier_unknown: plan.is_some_and(|plan| !is_closed(plan, Some(&lineage))),
-            ..Default::default()
+        let later_messages = if plan.is_some_and(|plan| !is_closed(plan, Some(&lineage))) {
+            LaterMessages::default().incomplete()
+        } else {
+            LaterMessages::default()
         };
         Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default(), later_messages }
     }

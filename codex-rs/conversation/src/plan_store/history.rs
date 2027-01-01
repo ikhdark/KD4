@@ -388,7 +388,7 @@ impl PlanHistoryReplay {
             None => {
                 let mut restored = RestoredPlanLineage::with_gap(plan.as_ref());
                 if restored.later_messages.earlier_unknown {
-                    restored.later_messages = LaterMessages { earlier_unknown: true, ..later_messages };
+                    restored.later_messages = later_messages.incomplete();
                 }
                 restored
             }

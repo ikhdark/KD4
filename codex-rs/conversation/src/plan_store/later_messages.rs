@@ -73,6 +73,11 @@ impl LaterMessages {
         });
     }
 
+    /// Some that came before these may be missing.
+    pub(super) fn incomplete(self) -> Self {
+        Self { earlier_unknown: true, ..self }
+    }
+
     pub(super) fn steered(&self) -> bool {
         self.steered
     }
