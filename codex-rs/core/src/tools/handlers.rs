@@ -7,6 +7,8 @@ mod checksum_file;
 pub(crate) mod code_graph;
 mod structured_query;
 pub(crate) use structured_query::StructuredQueryHandler;
+mod rust_graph;
+pub(crate) use rust_graph::RustGraphHandler;
 pub(crate) mod verification;
 mod dynamic;
 pub(crate) mod extension_tools;

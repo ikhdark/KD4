@@ -1,0 +1,18 @@
+[package]
+name = "codex-source-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+glob = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }

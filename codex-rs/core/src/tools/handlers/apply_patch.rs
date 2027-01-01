@@ -455,7 +455,13 @@ impl ApplyPatchHandler {
                         changes,
                         exec_approval_requirement: apply.exec_approval_requirement,
                     };
-                    run_owned_patch(req, refusal_ctx, Some(tracker), events, reconciliation, preview).await
+                    let (edited, cancellation) = (req.file_paths.clone(), req.cancellation_token.clone());
+                    crate::tools::source_graph::prepare(&edited);
+                    let mut output = run_owned_patch(req, refusal_ctx, Some(tracker), events, reconciliation, preview).await?;
+                    if output.success {
+                        output.diagnostics.extend(crate::tools::source_graph::after_patch(session.as_ref(), &edited, &cancellation).await);
+                    }
+                    Ok(output)
                 }
                 Err(parse_error) => {
                     if !failure_was_reused

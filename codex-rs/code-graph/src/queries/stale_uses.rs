@@ -87,6 +87,12 @@ pub fn stale_uses(
     Ok(find(&before, &after.graph, &compared))
 }
 
+/// A patch receipt also lists the Rust names that nothing declares any more. That check does not know
+/// types, so the uses of a removed method or field are only found here.
+fn is_reported_as_undeclared(path: &str, kind: SymbolKind) -> bool {
+    path.ends_with(".rs") && !matches!(kind, SymbolKind::Method | SymbolKind::Field)
+}
+
 pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Compared)]) -> Vec<StaleUses> {
     let linked = Linked::new(after);
     let touched: HashSet<&str> = compared.iter().map(|(file, _)| file.path.as_str()).collect();
@@ -94,6 +100,7 @@ pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Co
     for (file, compared) in compared {
         for change in compared.changes.iter().filter(|change| can_break(change)) {
             let stale = match change.kind {
+                ChangeKind::Removed if is_reported_as_undeclared(&file.path, change.symbol_kind) => None,
                 ChangeKind::Removed => compared
                     .former(before, &file.path, change.local)
                     .and_then(|sym| removed(before, after, sym, change, &linked)),

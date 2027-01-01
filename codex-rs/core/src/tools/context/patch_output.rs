@@ -331,7 +331,7 @@ impl ApplyPatchToolOutput {
                 Some(
                     kind @ ("trailing_whitespace" | "space_before_tab" | "conflict_marker"
                     | "syntax_regression" | "syntax_check_skipped" | "javascript_fragment_syntax"
-                    | "reedit_preflight"),
+                    | "reedit_preflight" | crate::tools::source_graph::UNRESOLVED_NAMES),
                 ) => {
                     *counts.entry(kind).or_default() += 1;
                     if sample.len() < 8 && sample_bytes < 2048 {

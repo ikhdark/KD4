@@ -112,11 +112,12 @@ pub(crate) async fn reconcile(
     // Any optional excerpt work shares the original sweep deadline.
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut samples = Vec::new();
-    let (runs, mut shell) = tokio::join!(
+    let (runs, mut shell, unresolved) = tokio::join!(
         settle_ended(session, &step.turn, step.environments.primary()),
         shell_changes(&step.turn, deadline, &mut samples),
+        crate::tools::source_graph::take_notice(session),
     );
-    let mut notices = Vec::new();
+    let mut notices = Vec::from_iter(unresolved);
     if !runs.missed.is_empty() {
         let (notice, delivered) = pack(runs.missed, Origin::DuringRun(step), deadline, &mut samples).await;
         // Don't discard shell observations for omitted entries, or confuse

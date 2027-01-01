@@ -1432,6 +1432,7 @@ dependencies = [
  "codex-rollout",
  "codex-runtime-config",
  "codex-shell-command",
+ "codex-source-graph",
  "codex-state",
  "codex-terminal-detection",
  "codex-thread-store",
@@ -2125,6 +2126,17 @@ dependencies = [
  "url",
  "which 8.0.7",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "codex-source-graph"
+version = "0.0.0"
+dependencies = [
+ "glob",
+ "serde",
+ "toml",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]
