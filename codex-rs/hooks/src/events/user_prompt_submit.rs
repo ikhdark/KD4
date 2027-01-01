@@ -36,7 +36,7 @@ pub struct UserPromptSubmitRequest {
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(handlers, gate, HookEventName::UserPromptSubmit, &[])
 }
@@ -45,7 +45,7 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: UserPromptSubmitRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> ContextInjectingHookOutcome {
     let matched = dispatcher::handlers_to_run(handlers, gate, HookEventName::UserPromptSubmit, &[]);
     if matched.is_empty() {

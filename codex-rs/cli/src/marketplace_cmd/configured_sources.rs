@@ -149,7 +149,7 @@ pub(super) fn configured_marketplace_snapshot_issues_with(
             issues.push(ConfiguredMarketplaceSnapshotIssue {
                 marketplace_name: configured_name.clone(),
                 path: PathBuf::from("<invalid config>"),
-                message: err.to_string(),
+                message: err,
             });
             continue;
         }

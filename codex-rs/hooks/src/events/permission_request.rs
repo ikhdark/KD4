@@ -64,7 +64,7 @@ pub struct PermissionRequestOutcome {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PermissionRequestRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
     let matched = dispatcher::matching_handlers_for_matcher_inputs(
@@ -79,7 +79,7 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: PermissionRequestRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> PermissionRequestOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
     let matched = dispatcher::handlers_to_run(

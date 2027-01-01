@@ -95,7 +95,7 @@ pub(crate) fn plan(
 }
 
 pub(crate) fn preview(plan: &PostToolUsePlan, request: &PostToolUseRequest) -> Vec<HookRunSummary> {
-    common::preview_tool_handlers(plan.matched_handlers(), &RunGate::default(), &request.tool_use_id)
+    common::preview_tool_handlers(plan.matched_handlers(), RunGate::default(), &request.tool_use_id)
 }
 
 pub(crate) async fn run(
@@ -103,7 +103,7 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: PostToolUseRequest,
 ) -> PostToolUseOutcome {
-    let matched = dispatcher::admitted(plan.matched_handlers(), &RunGate::default());
+    let matched = dispatcher::admitted(plan.matched_handlers(), RunGate::default());
     if matched.is_empty() {
         return outcome_without_execution(Vec::new());
     }

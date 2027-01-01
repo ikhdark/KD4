@@ -332,7 +332,7 @@ fn enforce_retention_scan_locked_blocking(
                 };
                 total_bytes = updated_total;
             }
-            paths.push((path.clone(), bytes, protected));
+            paths.push((path, bytes, protected));
         }
     }
     paths.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
@@ -424,7 +424,7 @@ fn enforce_global_retention_scan_locked_blocking(
                         usage.thread_bytes = usage.thread_bytes.checked_add(bytes)?;
                     }
                 }
-                paths.push((modified, path.clone(), bytes, protected));
+                paths.push((modified, path, bytes, protected));
             }
         }
     }

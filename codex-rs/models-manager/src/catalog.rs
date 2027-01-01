@@ -56,7 +56,7 @@ fn normalize_model_catalog_with_rejections(models: Vec<ModelInfo>) -> Normalized
                 %error,
                 "quarantining invalid model capabilities"
             );
-            by_slug.insert(model.slug.clone(), None);
+            by_slug.insert(model.slug, None);
             continue;
         }
         match by_slug.entry(model.slug.clone()) {

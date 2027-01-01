@@ -247,22 +247,25 @@ impl StdioDelivery {
         }
     }
 
-    fn try_reserve_remote_essential(
+    fn try_reserve_essential(
         &self,
         remote_preview: bool,
         message: &OutgoingMessage,
         size: usize,
         error: tokio::sync::TryAcquireError,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if remote_preview
-            && matches!(error, tokio::sync::TryAcquireError::NoPermits)
-            && is_essential(message)
-        {
+        if !matches!(error, tokio::sync::TryAcquireError::NoPermits) || !is_essential(message) {
+            return None;
+        }
+        let reserve = Arc::clone(&self.frame_reserve);
+        if remote_preview {
             // Charge the whole node, including when the primary budget
             // covered its payload but not the bookkeeping minimum.
-            Arc::clone(&self.frame_reserve)
-                .try_acquire_many_owned(size.max(STDIO_STAGED_MESSAGE_BYTES) as u32)
-                .ok()
+            reserve.try_acquire_many_owned(size.max(STDIO_STAGED_MESSAGE_BYTES) as u32).ok()
+        } else if self.waiting_frame.available_permits() > 0 {
+            // A local connection has one place beyond its budget. A frame that already
+            // waits for it comes first.
+            reserve.try_acquire_owned().ok()
         } else {
             None
         }
@@ -389,7 +392,7 @@ impl StdioDelivery {
                 Ok(credit) => (credit, false),
                 Err(error) => {
                     let Some(credit) =
-                        self.try_reserve_remote_essential(remote_preview, &message.message, size, error)
+                        self.try_reserve_essential(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,
@@ -435,7 +438,7 @@ impl StdioDelivery {
                 Ok(overhead) => credit.merge(overhead),
                 Err(error) => {
                     let Some(reserve) =
-                        self.try_reserve_remote_essential(remote_preview, &message.message, size, error)
+                        self.try_reserve_essential(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,

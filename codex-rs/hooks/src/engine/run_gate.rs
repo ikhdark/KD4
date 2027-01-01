@@ -36,7 +36,7 @@ impl<'a> RunGate<'a> {
         Self { terminal_mcp_servers: Some(mcp_servers) }
     }
 
-    pub(crate) fn admits(&self, handler: &ConfiguredHandler) -> bool {
+    pub(crate) fn admits(self, handler: &ConfiguredHandler) -> bool {
         handler.admitted()
             && self
                 .terminal_mcp_servers

@@ -25,7 +25,7 @@ pub(crate) struct ParsedHandler<T> {
 
 pub(crate) fn preview_handlers(
     handlers: &[ConfiguredHandler],
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
     event_name: HookEventName,
     matcher_inputs: &[&str],
 ) -> Vec<HookRunSummary> {
@@ -36,7 +36,7 @@ pub(crate) fn preview_handlers(
 /// Apply the same admission rules to live matches and a plan's pinned selection.
 pub(crate) fn preview_selected<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> impl Iterator<Item = HookRunSummary> {
     matched
         .filter(move |handler| gate.admits(handler))
@@ -45,7 +45,7 @@ pub(crate) fn preview_selected<'a>(
 
 pub(crate) fn handlers_to_run<'a>(
     handlers: &'a [ConfiguredHandler],
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
     event_name: HookEventName,
     matcher_inputs: &[&str],
 ) -> Vec<&'a ConfiguredHandler> {
@@ -55,7 +55,7 @@ pub(crate) fn handlers_to_run<'a>(
 
 pub(crate) fn admitted<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<&'a ConfiguredHandler> {
     matched.filter(|handler| gate.admits(handler)).collect()
 }

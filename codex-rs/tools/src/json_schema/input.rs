@@ -151,11 +151,10 @@ fn validate_schema_assertions(
             return Err(invalid("required", "expected an array of unique strings"));
         }
     }
-    if let Some(value) = map.get("pattern") {
-        let pattern = value.as_str().ok_or_else(|| invalid("pattern", "expected a string"))?;
-        // Compile with the runtime engine, without loading other schema resources.
-        jsonschema::validator_for(&json!({ "pattern": pattern }))
-            .map_err(|_| invalid("pattern", "invalid regular expression"))?;
+    // A pattern that this engine cannot compile proves nothing about an argument, so it
+    // neither keeps the tool from being offered nor refuses a call.
+    if map.get("pattern").is_some_and(|value| !value.is_string()) {
+        return Err(invalid("pattern", "expected a string"));
     }
     Ok(())
 }

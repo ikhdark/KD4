@@ -309,7 +309,7 @@ pub(super) fn inventory(
                     census.ignored.insert(normalized);
                     continue;
                 }
-                census.directories.insert(normalized.clone());
+                census.directories.insert(normalized);
                 if path.bytes().filter(|byte| *byte == b'/').count() >= DEPTH_LIMIT {
                     notes.gap(
                         &path,

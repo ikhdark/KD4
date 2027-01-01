@@ -21,7 +21,7 @@ pub(super) async fn find(session: &Session, request: &AssignmentRequest, own: &F
     if request.takes_over.is_some() || request.reviews.is_some() {
         return None;
     }
-    let criteria = request.acceptance_criteria.iter().flatten().map(|row| row.id()).collect::<BTreeSet<_>>();
+    let criteria = request.acceptance_criteria.iter().flatten().map(super::super::criteria::CriterionArgs::id).collect::<BTreeSet<_>>();
     let coordinator = session.services.agent_control.task_coordinator();
     let store = coordinator.store()?;
     let mut bindings = coordinator.bindings_for_recovery();

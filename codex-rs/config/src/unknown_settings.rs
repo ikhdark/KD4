@@ -175,17 +175,22 @@ fn nearest(name: &str, known: &[String]) -> Option<String> {
         .map(|(_, candidate)| candidate.clone())
 }
 
+/// Two neighbouring letters in the wrong order count as one mistake.
 fn edit_distance(left: &str, right: &str) -> usize {
-    let right = right.chars().collect::<Vec<_>>();
+    let (left, right) = (left.chars().collect::<Vec<_>>(), right.chars().collect::<Vec<_>>());
+    let mut before = vec![0; right.len() + 1];
     let mut previous = (0..=right.len()).collect::<Vec<_>>();
-    for (row, left_char) in left.chars().enumerate() {
+    for row in 0..left.len() {
         let mut current = vec![row + 1; right.len() + 1];
-        for (column, right_char) in right.iter().enumerate() {
-            let substitution = previous[column] + usize::from(left_char != *right_char);
-            current[column + 1] =
-                substitution.min(previous[column + 1] + 1).min(current[column] + 1);
+        for column in 0..right.len() {
+            let substitution = previous[column] + usize::from(left[row] != right[column]);
+            let mut distance = substitution.min(previous[column + 1] + 1).min(current[column] + 1);
+            if row > 0 && column > 0 && left[row] == right[column - 1] && left[row - 1] == right[column] {
+                distance = distance.min(before[column - 1] + 1);
+            }
+            current[column + 1] = distance;
         }
-        previous = current;
+        before = std::mem::replace(&mut previous, current);
     }
     previous[right.len()]
 }

@@ -144,12 +144,10 @@ impl CodeModeService {
         failure
     }
 
-    fn continuation_saturation(&self, cell_id: &CellId, metrics: &CodeModePacketMetrics) -> Option<(usize, usize)> {
-        let retained = self.dispatch_broker.pending_continuation_count(cell_id);
-        let reserved = metrics.pending_calls.values().filter(|call| call.continuation_reserved).count();
-        (reserved >= delegate::MAX_RUNNING_CALLS_PER_CELL
-            || reserved.saturating_add(retained) >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL)
-            .then_some((reserved.saturating_add(retained), retained))
+    /// The calls that still run, and the receipts that wait for the next packet.
+    fn running_and_retained(&self, cell_id: &CellId, metrics: &CodeModePacketMetrics) -> (usize, usize) {
+        let running = metrics.pending_calls.values().filter(|call| call.continuation_reserved).count();
+        (running, self.dispatch_broker.pending_continuation_count(cell_id))
     }
 
     /// Only wait when settling already dispatched work can release room.
@@ -157,8 +155,10 @@ impl CodeModeService {
     pub(super) fn launch_backpressured(&self, cell_id: &CellId) -> bool {
         let admission = self.lock_packets();
         let Some(metrics) = admission.cells.get(cell_id.as_str()) else { return false };
-        let receipts = self.continuation_saturation(cell_id, metrics)
-            .is_some_and(|(_, retained)| retained < delegate::MAX_PENDING_CONTINUATIONS_PER_CELL);
+        let (running, retained) = self.running_and_retained(cell_id, metrics);
+        let receipts = retained < delegate::MAX_PENDING_CONTINUATIONS_PER_CELL
+            && (running >= delegate::MAX_RUNNING_CALLS_PER_CELL
+                || running.saturating_add(retained) >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL);
         // A running call is charged its worst case, which settling reduces to what it takes.
         let metadata = metrics.recovery_metadata_bytes.saturating_add(LARGEST_USUAL_CALL_RECORD_BYTES)
             > MAX_PACKET_RECOVERY_METADATA_BYTES;
@@ -225,7 +225,11 @@ impl CodeModeService {
         // Each in-flight callback can produce at most one owner-drained
         // continuation, including arrivals that finish before the next yield.
         // Reserve headroom before dispatch; a recorded receipt is never dropped.
-        if let Some((pending, _)) = self.continuation_saturation(cell_id, metrics) {
+        // How many run at once is the launch queue's business: several launches can pass it
+        // before the first of them arrives here.
+        let (running, retained) = self.running_and_retained(cell_id, metrics);
+        let pending = running.saturating_add(retained);
+        if pending >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL {
             return Err(Self::packet_admission_refusal(
                 AdmissionRefusal::CellContinuationCapacity,
                 CONTINUATION_CAPACITY,

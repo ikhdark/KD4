@@ -20,7 +20,7 @@ fn cloud_config_bundle_load_error(err: &std::io::Error) -> Option<&CloudConfigBu
 
 pub(super) fn config_was_overtaken(err: &std::io::Error) -> bool {
     err.get_ref()
-        .is_some_and(|source| source.is::<crate::config_manager::ConfigGenerationChanged>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::config_manager::ConfigGenerationChanged>)
 }
 
 fn config_load_error(err: &std::io::Error) -> JSONRPCErrorError {

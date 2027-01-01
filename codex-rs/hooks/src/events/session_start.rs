@@ -80,7 +80,7 @@ impl StartHookTarget {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &SessionStartRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(
         handlers,
@@ -95,7 +95,7 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: SessionStartRequest,
     turn_id: Option<String>,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> ContextInjectingHookOutcome {
     let matched = dispatcher::handlers_to_run(
         handlers,

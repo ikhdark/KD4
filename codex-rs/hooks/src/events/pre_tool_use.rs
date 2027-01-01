@@ -65,7 +65,7 @@ struct PreToolUseHandlerData {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PreToolUseRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
     let matched = dispatcher::matching_handlers_for_matcher_inputs(
@@ -97,7 +97,7 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     mut request: PreToolUseRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
     tool_history: impl FnOnce() -> Vec<String>,
 ) -> PreToolUseOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);

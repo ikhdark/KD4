@@ -347,7 +347,7 @@ async fn spawn_agent_with_coverage(
         integration_plan,
         overlap_warnings,
         coverage_id,
-        takes_over: related.as_ref().and_then(|related| related.predecessor()),
+        takes_over: related.as_ref().and_then(handoff::RelatedWork::predecessor),
         already_started: false,
     }, admitted))
 }

@@ -35,7 +35,7 @@ pub struct InterruptOutcome {
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(handlers, gate, HookEventName::Interrupt, &[])
 }
@@ -44,7 +44,7 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: InterruptRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> InterruptOutcome {
     let matched = dispatcher::handlers_to_run(handlers, gate, HookEventName::Interrupt, &[]);
     if matched.is_empty() {

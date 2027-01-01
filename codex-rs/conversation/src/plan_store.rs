@@ -85,6 +85,11 @@ struct PlanState {
     rows: std::sync::Arc<()>,
     /// Earlier revisions with the same rows at the same positions.
     same_rows: std::collections::VecDeque<String>,
+    /// What the sampling step whose call wrote out exactly these rows had read. It knows their
+    /// positions without reading them back.
+    rows_author: Option<std::sync::Arc<()>>,
+    /// The same for an update that is being staged.
+    staged_author: Option<std::sync::Arc<()>>,
 }
 
 /// Scripts change one checklist a few times before they read it again.
@@ -114,9 +119,11 @@ impl PlanState {
             (Some(before), Some(now)) => same_steps(&before.plan, now.plan.iter().map(|item| &item.step)),
             _ => false,
         };
+        let author = self.staged_author.take();
         if !kept {
             self.rows = Arc::new(());
             self.same_rows.clear();
+            self.rows_author = author;
         } else if before.revision() != self.revision() {
             self.same_rows.push_back(before.revision().to_owned());
             if self.same_rows.len() > REMEMBERED_REVISIONS {

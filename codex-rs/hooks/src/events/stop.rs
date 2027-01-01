@@ -84,7 +84,7 @@ struct StopHandlerData {
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &StopRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_handlers(
         handlers,
@@ -98,7 +98,7 @@ pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
     request: StopRequest,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
 ) -> StopOutcome {
     let matched = dispatcher::handlers_to_run(
         handlers,

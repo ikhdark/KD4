@@ -32,7 +32,7 @@ pub(super) async fn repeat_if_overtaken<T, F: Future<Output = std::io::Result<T>
 }
 
 pub(crate) fn is_generation_change(err: &std::io::Error) -> bool {
-    err.get_ref().is_some_and(|source| source.is::<ConfigGenerationChanged>())
+    err.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<ConfigGenerationChanged>)
 }
 
 #[derive(Clone)]

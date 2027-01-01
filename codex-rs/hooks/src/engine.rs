@@ -233,18 +233,18 @@ impl ClaudeHooksEngine {
     }
 
     pub(crate) fn preview_session_start(&self, request: &SessionStartRequest) -> Vec<HookRunSummary> {
-        crate::events::session_start::preview(&self.handlers, request, &RunGate::default())
+        crate::events::session_start::preview(&self.handlers, request, RunGate::default())
     }
 
     pub(crate) fn preview_pre_tool_use(&self, request: &PreToolUseRequest) -> Vec<HookRunSummary> {
-        crate::events::pre_tool_use::preview(&self.handlers, request, &RunGate::default())
+        crate::events::pre_tool_use::preview(&self.handlers, request, RunGate::default())
     }
 
     pub(crate) fn preview_permission_request(
         &self,
         request: &PermissionRequestRequest,
     ) -> Vec<HookRunSummary> {
-        crate::events::permission_request::preview(&self.handlers, request, &RunGate::default())
+        crate::events::permission_request::preview(&self.handlers, request, RunGate::default())
     }
 
     pub(crate) fn plan_post_tool_use(
@@ -269,7 +269,7 @@ impl ClaudeHooksEngine {
         turn_id: Option<String>,
     ) -> ContextInjectingHookOutcome {
         crate::events::session_start::run(
-            &self.handlers, &self.shell, request, turn_id, &RunGate::default(),
+            &self.handlers, &self.shell, request, turn_id, RunGate::default(),
         ).await
     }
 
@@ -279,7 +279,7 @@ impl ClaudeHooksEngine {
         tool_history: impl FnOnce() -> Vec<String>,
     ) -> PreToolUseOutcome {
         crate::events::pre_tool_use::run(
-            &self.handlers, &self.shell, request, &RunGate::default(), tool_history,
+            &self.handlers, &self.shell, request, RunGate::default(), tool_history,
         ).await
     }
 
@@ -288,7 +288,7 @@ impl ClaudeHooksEngine {
         request: PermissionRequestRequest,
     ) -> PermissionRequestOutcome {
         crate::events::permission_request::run(
-            &self.handlers, &self.shell, request, &RunGate::default(),
+            &self.handlers, &self.shell, request, RunGate::default(),
         ).await
     }
 
@@ -301,26 +301,26 @@ impl ClaudeHooksEngine {
     }
 
     pub(crate) fn preview_pre_compact(&self, request: &PreCompactRequest) -> Vec<HookRunSummary> {
-        CompactRequest::Pre(request).preview(&self.handlers, &RunGate::default())
+        CompactRequest::Pre(request).preview(&self.handlers, RunGate::default())
     }
 
     pub(crate) async fn run_pre_compact(&self, request: PreCompactRequest) -> StatelessHookOutcome {
-        CompactRequest::Pre(&request).run(&self.handlers, &self.shell, &RunGate::default()).await
+        CompactRequest::Pre(&request).run(&self.handlers, &self.shell, RunGate::default()).await
     }
 
     pub(crate) fn preview_post_compact(&self, request: &PostCompactRequest) -> Vec<HookRunSummary> {
-        CompactRequest::Post(request).preview(&self.handlers, &RunGate::default())
+        CompactRequest::Post(request).preview(&self.handlers, RunGate::default())
     }
 
     pub(crate) async fn run_post_compact(
         &self,
         request: PostCompactRequest,
     ) -> StatelessHookOutcome {
-        CompactRequest::Post(&request).run(&self.handlers, &self.shell, &RunGate::default()).await
+        CompactRequest::Post(&request).run(&self.handlers, &self.shell, RunGate::default()).await
     }
 
     pub(crate) fn preview_user_prompt_submit(&self) -> Vec<HookRunSummary> {
-        crate::events::user_prompt_submit::preview(&self.handlers, &RunGate::default())
+        crate::events::user_prompt_submit::preview(&self.handlers, RunGate::default())
     }
 
     pub(crate) async fn run_user_prompt_submit(
@@ -328,7 +328,7 @@ impl ClaudeHooksEngine {
         request: UserPromptSubmitRequest,
     ) -> ContextInjectingHookOutcome {
         crate::events::user_prompt_submit::run(
-            &self.handlers, &self.shell, request, &RunGate::default(),
+            &self.handlers, &self.shell, request, RunGate::default(),
         ).await
     }
 
@@ -337,7 +337,7 @@ impl ClaudeHooksEngine {
         request: &StopRequest,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<HookRunSummary> {
-        crate::events::stop::preview(&self.handlers, request, &RunGate::terminal(dispatched_mcp_servers))
+        crate::events::stop::preview(&self.handlers, request, RunGate::terminal(dispatched_mcp_servers))
     }
 
     pub(crate) async fn run_stop(
@@ -346,14 +346,14 @@ impl ClaudeHooksEngine {
         dispatched_mcp_servers: &HashSet<String>,
     ) -> StopOutcome {
         let gate = RunGate::terminal(dispatched_mcp_servers);
-        crate::events::stop::run(&self.handlers, &self.shell, request, &gate).await
+        crate::events::stop::run(&self.handlers, &self.shell, request, gate).await
     }
 
     pub(crate) fn preview_interrupt(
         &self,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<HookRunSummary> {
-        crate::events::interrupt::preview(&self.handlers, &RunGate::terminal(dispatched_mcp_servers))
+        crate::events::interrupt::preview(&self.handlers, RunGate::terminal(dispatched_mcp_servers))
     }
 
     pub(crate) async fn run_interrupt(
@@ -362,6 +362,6 @@ impl ClaudeHooksEngine {
         dispatched_mcp_servers: &HashSet<String>,
     ) -> InterruptOutcome {
         let gate = RunGate::terminal(dispatched_mcp_servers);
-        crate::events::interrupt::run(&self.handlers, &self.shell, request, &gate).await
+        crate::events::interrupt::run(&self.handlers, &self.shell, request, gate).await
     }
 }

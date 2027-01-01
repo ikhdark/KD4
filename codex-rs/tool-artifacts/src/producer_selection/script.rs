@@ -193,7 +193,7 @@ pub(super) fn select_with_size(
                 serialized <= alone
             };
             let mut omitted = aggregate_omitted_result(
-                selector.clone(),
+                selector,
                 &selected,
                 Vec::new(),
                 &metadata,

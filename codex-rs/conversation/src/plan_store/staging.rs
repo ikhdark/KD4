@@ -6,6 +6,7 @@ mod step_revisions;
 use crate::plan_store::removed_steps::account_for_removed_steps;
 use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
+use super::same_steps;
 use super::later_messages::is_closed;
 use super::PlanStepArg;
 use super::PlanStore;
@@ -49,7 +50,12 @@ impl PlanStore {
             anchor_work_input: _,
             ..
         } = args;
-        let rows_are_known = sampling_revision.is_some_and(|sampled| Arc::ptr_eq(&sampled.rows, &guard.rows))
+        let read = sampling_revision.map(|sampled| sampled.rows);
+        let written_out = plan.as_ref().filter(|_| add.is_none())
+            .map(|rows| rows.iter().map(|row| row.step.clone()).collect::<Vec<_>>());
+        let rows_are_known = read.as_ref().is_some_and(|read| {
+            Arc::ptr_eq(read, &guard.rows) || guard.rows_author.as_ref().is_some_and(|author| Arc::ptr_eq(read, author))
+        })
             || expected_revision.is_some_and(|revision| guard.has_rows_of(&revision));
         if guard.plan.is_none() && plan.is_none() && add.is_none() && inventory.is_none() {
             return Err(NO_PLAN_YET.into());
@@ -181,6 +187,9 @@ impl PlanStore {
         }
         current.lineage = lineage;
         let mut update = Self::commit(&mut current, next);
+        current.staged_author = read.filter(|_| {
+            written_out.is_some_and(|steps| same_steps(&update.current.plan, steps.iter()))
+        });
         // Inventory is a separate action and cannot change checklist statuses.
         // A block changes what a step can do, not which steps there are.
         if lineage_changed && update.effect.is_no_progress() {

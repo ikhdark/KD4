@@ -279,7 +279,7 @@ pub(crate) fn rg_module_operand(
         let requested = if path.extension().is_none() {
             missing.join("mod.rs")
         } else {
-            missing.clone()
+            missing
         };
         let owner = resolve_rust_module(&requested, cwd)?;
         if owner.reexport.is_some() || !budget.has_capacity() {

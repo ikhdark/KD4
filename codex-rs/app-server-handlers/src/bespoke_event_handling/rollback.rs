@@ -68,8 +68,7 @@ fn thread_rollback_response_from_stored_thread(
     crate::request_processors::apply_live_subagent_model(&mut thread, config_snapshot);
     thread.session_id = session_id;
     let projected = match history {
-        Some(history) => populate_thread_turns_from_history(&mut thread, &history.items)
-            .map_err(|error| error.to_string()),
+        Some(history) => populate_thread_turns_from_history(&mut thread, &history.items),
         None => Err(format!("thread {thread_id} did not include persisted history")),
     };
     if let Err(error) = projected {

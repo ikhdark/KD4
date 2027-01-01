@@ -86,7 +86,7 @@ pub(super) async fn refuse_external_tools(
     assignment: &AssignmentRequest,
 ) -> Result<(), FunctionCallError> {
     let text = assignment.objective.iter().map(String::as_str)
-        .chain(assignment.acceptance_criteria.iter().flatten().map(|criterion| criterion.text()))
+        .chain(assignment.acceptance_criteria.iter().flatten().map(super::super::criteria::CriterionArgs::text))
         .collect::<Vec<_>>().join("\n");
     if !text.contains("__") {
         return Ok(());

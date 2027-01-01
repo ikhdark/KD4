@@ -2282,7 +2282,6 @@ dependencies = [
  "codex-utils-string",
  "hex",
  "jsonptr",
- "jsonschema",
  "rmcp",
  "serde",
  "serde_json",

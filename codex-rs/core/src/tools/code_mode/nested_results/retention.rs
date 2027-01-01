@@ -72,6 +72,9 @@ async fn store_canonical_result(
     Some((id, canonical.sha256.clone(), canonical.exact_bytes))
 }
 
+/// Output up to this size stands in the summary, so that nobody has to read it again.
+const SUMMARIZED_OUTPUT_BYTES: usize = 1024;
+
 /// Move a bulky settled result out of a retained packet, not out of custody.
 pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut JsonValue) {
     use crate::tools::command_output_artifact::ToolOutputArtifactId;
@@ -153,6 +156,11 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         )
     {
         summary = printed;
+    }
+    if entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
+        && let Some(output) = result["output"].as_str().filter(|output| output.len() <= SUMMARIZED_OUTPUT_BYTES)
+    {
+        summary.insert("output".into(), output.into());
     }
     if entry["tool_name"] == "apply_patch" {
         summary.insert("do_not_replay".into(), true.into());

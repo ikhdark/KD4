@@ -30,7 +30,7 @@ pub(crate) fn hook_completed_for_tool_use(
 
 pub(in crate::events) fn preview_tool_handlers<'a>(
     matched: impl Iterator<Item = &'a ConfiguredHandler>,
-    gate: &RunGate<'_>,
+    gate: RunGate<'_>,
     run_id_suffix: &str,
 ) -> Vec<HookRunSummary> {
     dispatcher::preview_selected(matched, gate)

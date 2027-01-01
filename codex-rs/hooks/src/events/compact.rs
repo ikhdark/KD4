@@ -57,7 +57,7 @@ impl CompactRequest<'_> {
     pub(crate) fn preview(
         &self,
         handlers: &[ConfiguredHandler],
-        gate: &RunGate<'_>,
+        gate: RunGate<'_>,
     ) -> Vec<HookRunSummary> {
         let (event, triggers) = self.selector();
         dispatcher::preview_handlers(handlers, gate, event, &triggers)
@@ -67,7 +67,7 @@ impl CompactRequest<'_> {
         self,
         handlers: &[ConfiguredHandler],
         shell: &CommandShell,
-        gate: &RunGate<'_>,
+        gate: RunGate<'_>,
     ) -> StatelessHookOutcome {
         let (event, triggers) = self.selector();
         let matched = dispatcher::handlers_to_run(handlers, gate, event, &triggers);
