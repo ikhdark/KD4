@@ -2,9 +2,9 @@
 
 mod diff_output;
 mod endpoints;
+mod untracked;
 mod windows_argv;
 
-use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -12,11 +12,8 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::diff_source::DiffSourceRanges;
-use crate::diff_source::DiffSourceRequest;
 use crate::filter_config::disabled_filter_config;
-use crate::git_path::relative_git_path;
-use crate::git_path::repository_root;
+use crate::git_path::RepositoryPlace;
 use crate::operations::GitCommandControl;
 use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command_with;
@@ -28,31 +25,37 @@ use diff_output::covers_file;
 use diff_output::parse_diff;
 use diff_output::project_after_renames;
 use diff_output::unmatched_paths;
+use endpoints::Endpoints;
 use endpoints::resolve_endpoints;
 use windows_argv::check_inspection_argv;
 use windows_argv::windows_argument_units;
 
-const STALE_DIFF_COORDINATES: &str = "stale_diff_coordinates: captured diff identity no longer matches; obtain new hunks before retrieving source";
 const FILTER_POLICY: &str = "external_diff_and_textconv_disabled; configured_clean_and_process_filters_disabled; git_builtin_normalization";
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 2 * 1024;
-pub const MAX_PATCH_BYTES: usize = 128 * 1024;
+/// Also what a request without a limit gets: a script holds the patch, and prints what it needs.
+pub const MAX_PATCH_BYTES: usize = 1024 * 1024;
 pub const MAX_INSPECTION_ENTRIES: usize = 1000;
 pub const MAX_DIFF_PATHS: usize = 64;
-pub const DEFAULT_DIFF_PATCH_BYTES: usize = 16 * 1024;
-pub const DEFAULT_DIFF_FILES: usize = 50;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffComparison {
+    /// A commit with everything in the working tree: staged, unstaged and untracked.
+    All,
     Staged,
     Unstaged,
     Revisions,
 }
 
 impl DiffComparison {
-    pub const ALL: [Self; 3] = [Self::Staged, Self::Unstaged, Self::Revisions];
+    pub const ALL: [Self; 4] = [Self::All, Self::Staged, Self::Unstaged, Self::Revisions];
+
+    /// The comparison reads working files, so Git refreshes the index that it is given.
+    fn reads_working_tree(self) -> bool {
+        matches!(self, Self::All | Self::Unstaged)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -130,6 +133,9 @@ pub struct DiffInspection {
     pub git_args: Vec<String>,
     pub filter_policy: &'static str,
     pub untracked_included: bool,
+    /// Untracked files that the comparison left out: too large, or too many.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub untracked_omitted: Vec<String>,
     pub coherent_snapshot_verified: bool,
     pub total_files: usize,
     pub files: Vec<DiffFile>,
@@ -147,9 +153,7 @@ pub struct DiffInspection {
     pub capture_kind: Option<&'static str>,
     pub warnings: String,
     pub diff_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_ranges: Option<DiffSourceRanges>,
-    /// Present only when the caller explicitly selects the sole merge base.
+    /// Present when the comparison starts at the sole merge base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_base_selection: Option<MergeBaseSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,9 +169,8 @@ pub struct MergeBaseSelection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffRequest {
-    comparison: DiffComparison,
-    #[serde(default)]
-    use_merge_base: bool,
+    comparison: Option<DiffComparison>,
+    use_merge_base: Option<bool>,
     #[serde(default)]
     select_after_renames: bool,
     base: Option<String>,
@@ -176,49 +179,39 @@ pub struct DiffRequest {
     paths: Vec<String>,
     max_patch_bytes: Option<usize>,
     max_files: Option<usize>,
-    source_ranges: Option<DiffSourceRequest>,
 }
 
 impl DiffRequest {
     /// Only the changed paths, as many as one capture holds. `base` is compared with `HEAD`.
     pub(crate) fn listing(comparison: DiffComparison, base: Option<String>) -> Self {
         Self {
-            comparison,
-            use_merge_base: false,
+            comparison: Some(comparison),
+            use_merge_base: Some(false),
             select_after_renames: false,
             head: base.is_some().then(|| "HEAD".to_owned()),
             base,
             paths: Vec::new(),
             max_patch_bytes: Some(0),
             max_files: Some(MAX_INSPECTION_ENTRIES),
-            source_ranges: None,
         }
-    }
-
-    pub fn patch_limit(&self) -> usize {
-        self.max_patch_bytes.unwrap_or(if self.source_ranges.is_some() {
-            0
-        } else {
-            DEFAULT_DIFF_PATCH_BYTES
-        })
     }
 }
 
 pub async fn inspect_diff(cwd: PathBuf, request: DiffRequest) -> Result<DiffInspection, String> {
     spawn_git_read(move |control| {
-        let root = repository_root(&cwd, control)?;
-        capture_diff(&root, request, control)
+        capture_diff(&RepositoryPlace::of(&cwd, control)?, request, control)
     })
     .await
 }
 
 fn capture_diff(
-    root: &Path,
+    place: &RepositoryPlace,
     request: DiffRequest,
     control: &GitCommandControl,
 ) -> Result<DiffInspection, String> {
-    let max_patch_bytes = request.patch_limit();
-    let max_files = request.max_files.unwrap_or(DEFAULT_DIFF_FILES);
+    let root = place.root.as_path();
+    let max_patch_bytes = request.max_patch_bytes.unwrap_or(MAX_PATCH_BYTES);
+    let max_files = request.max_files.unwrap_or(MAX_INSPECTION_ENTRIES);
     let DiffRequest {
         comparison,
         use_merge_base,
@@ -226,33 +219,30 @@ fn capture_diff(
         base,
         head,
         paths,
-        source_ranges,
         ..
     } = request;
-    let metadata_only = max_patch_bytes == 0 && source_ranges.is_none();
-    if let Some(source) = &source_ranges {
-        source.validate()?;
-    }
+    let metadata_only = max_patch_bytes == 0;
     if max_patch_bytes > MAX_PATCH_BYTES
         || !(1..=MAX_INSPECTION_ENTRIES).contains(&max_files)
         || paths.len() > MAX_DIFF_PATHS
     {
-        return Err("diff limits: patch 0..131072 bytes, files 1..1000, at most 64 paths".into());
+        return Err(format!("diff limits: patch 0..{MAX_PATCH_BYTES} bytes, files 1..{MAX_INSPECTION_ENTRIES}, at most {MAX_DIFF_PATHS} paths"));
     }
-    let paths = paths.iter().map(|path| relative_git_path(path)).collect::<Result<Vec<_>, _>>()?;
+    let mut paths = paths.iter().map(|path| place.path(path)).collect::<Result<Vec<_>, _>>()?;
+    if paths.iter().any(String::is_empty) {
+        // The root covers every other path.
+        paths.clear();
+    }
+    let Endpoints { comparison, from, to, merge_base: merge_base_selection } =
+        resolve_endpoints(root, control, comparison, use_merge_base, base, head)?;
     if select_after_renames && (comparison != DiffComparison::Revisions || paths.is_empty()) {
         return Err("post-rename path selection requires revisions and one or more paths".into());
     }
-    if use_merge_base && comparison != DiffComparison::Revisions {
-        return Err("merge-base comparison requires two revisions".into());
-    }
-    let (from, to, merge_base_selection) =
-        resolve_endpoints(root, control, comparison, use_merge_base, base, head)?;
     let mut args = vec!["--literal-pathspecs".to_string()];
     // --no-textconv does not disable clean/process filters. Override every
     // configured driver through Git's own config interface, without running it.
     // Built-in EOL/encoding normalization remains Git's, not a raw-byte claim.
-    let filters = if comparison == DiffComparison::Unstaged {
+    let filters = if comparison.reads_working_tree() {
         // The private index copy below is rewritten whole, never as a split
         // index whose shared files would be written into the repository.
         // safecrlf only adds per-file EOL warnings; the diff is unchanged.
@@ -293,17 +283,12 @@ fn capture_diff(
     );
     // --unified by itself enables the patch output format.
     if !metadata_only {
-        args.push(format!(
-            "--unified={}",
-            source_ranges
-                .as_ref()
-                .map_or(3, |source| source.context_lines)
-        ));
+        args.push("--unified=3".into());
     }
     // Dirty-submodule checks run status inside each submodule, where its own
-    // clean filters would execute; unstaged reads compare submodule commits only.
+    // clean filters would execute; working-tree reads compare submodule commits only.
     args.push(
-        if comparison == DiffComparison::Unstaged {
+        if comparison.reads_working_tree() {
             "--ignore-submodules=dirty"
         } else {
             "--ignore-submodules=none"
@@ -320,6 +305,8 @@ fn capture_diff(
             }
         }
         DiffComparison::Unstaged => {}
+        // Before the first commit this is the empty tree.
+        DiffComparison::All => args.push(from.commit_oid.clone().or_else(|| from.tree_oid.clone()).ok_or("missing base identity")?),
         DiffComparison::Revisions => {
             args.push(from.commit_oid.clone().ok_or("missing base identity")?);
             args.push(to.commit_oid.clone().ok_or("missing head identity")?);
@@ -332,13 +319,17 @@ fn capture_diff(
     let git_args = args.iter().map(String::as_str).collect::<Vec<_>>();
     check_inspection_argv(&git_args)?;
     // Porcelain diff writes refreshed stat data back to the index it read,
-    // even with GIT_OPTIONAL_LOCKS=0, so unstaged reads use a private copy.
-    let private_index = if comparison == DiffComparison::Unstaged {
+    // even with GIT_OPTIONAL_LOCKS=0, so working-tree reads use a private copy.
+    let private_index = if comparison.reads_working_tree() {
         Some(private_index_copy(root, control)?)
     } else {
         None
     };
     let index = private_index.as_ref().map(|(_, path)| path.as_path());
+    let untracked_omitted = match index {
+        Some(index) if comparison == DiffComparison::All => untracked::list_in_index(root, index, &paths, control)?,
+        _ => Vec::new(),
+    };
     let output = read_git_command_with(root, &git_args, index, &filters, CAPTURE_LIMIT, control)?;
     if !output.status.success() {
         return Err(format!(
@@ -358,14 +349,11 @@ fn capture_diff(
             patch = projected_patch.as_slice();
         }
     }
-    // Bind coordinates to the complete captured diff, not a truncated patch,
-    // mutable ref name, file length or mtime. A later guarded call must use the
-    // same context/path selection. Source text is projected from this very
-    // capture, so no second worktree read can attach stale hunk coordinates.
+    // Identify the complete captured diff, not a truncated patch, mutable ref
+    // name, file length or mtime.
     let mut identity = Sha256::new();
     if metadata_only {
         // Reserve a prefix outside the normal encoding of any root length.
-        // Metadata identities cannot be used as a complete diff guard.
         identity.update(u64::MAX.to_le_bytes());
         identity.update(b"git-diff-metadata-v1");
     }
@@ -387,17 +375,6 @@ fn capture_diff(
         }
     }
     let diff_sha256 = hex::encode(identity.finalize());
-    if source_ranges
-        .as_ref()
-        .and_then(|source| source.if_diff_sha256.as_ref())
-        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&diff_sha256))
-    {
-        return Err(STALE_DIFF_COORDINATES.into());
-    }
-    let source_ranges = source_ranges
-        .as_ref()
-        .map(|source| crate::diff_source::resolve(&files, patch, source, max_files))
-        .transpose()?;
     let unmatched_paths = unmatched_paths(root, [&from, &to], index, &paths, &files, control)?;
     let total_files = files.len();
     let additions = files.iter().filter_map(|file| file.additions).sum();
@@ -414,7 +391,8 @@ fn capture_diff(
         unmatched_paths,
         git_args: args,
         filter_policy: FILTER_POLICY,
-        untracked_included: false,
+        untracked_included: comparison == DiffComparison::All && untracked_omitted.is_empty(),
+        untracked_omitted,
         coherent_snapshot_verified: comparison == DiffComparison::Revisions,
         total_files,
         files,
@@ -430,7 +408,6 @@ fn capture_diff(
         capture_kind: metadata_only.then_some("metadata_only"),
         warnings: bounded_warnings(&output.stderr),
         diff_sha256,
-        source_ranges,
         merge_base_selection,
         path_selection: select_after_renames.then_some("post_rename"),
     })

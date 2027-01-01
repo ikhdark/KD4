@@ -111,6 +111,56 @@ pub(super) fn covers_file(path: &str, file: &DiffFile) -> bool {
     covers(path, &file.old_path) || covers(path, &file.new_path)
 }
 
+type FileBlocks<'a> = (&'a [u8], Option<&'a [u8]>);
+
+/// Match the ordered Git blocks to their raw file transitions without
+/// regenerating or narrowing a diff. A raw T entry consumes its two blocks.
+fn patch_file_blocks<'a>(
+    files: &[DiffFile],
+    patch: &'a [u8],
+) -> Result<Vec<FileBlocks<'a>>, String> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in patch.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if !patch.is_empty() && starts.first() != Some(&0) {
+        return Err("missing Git patch block header".into());
+    }
+    starts.push(patch.len());
+    let mut blocks = starts.windows(2).map(|pair| &patch[pair[0]..pair[1]]);
+    let mode_matches = |block: &[u8], prefix: &[u8], mode: &str| {
+        block
+            .split(|byte| *byte == b'\n')
+            .nth(1)
+            .and_then(|line| line.strip_prefix(prefix))
+            == Some(mode.as_bytes())
+    };
+    let mut grouped = Vec::new();
+    for file in files {
+        let first = blocks.next().ok_or("missing Git patch block for raw file")?;
+        let second = if super::DiffStatus::parse(&file.status) == super::DiffStatus::TypeChange {
+            let added = blocks.next().ok_or("missing Git type change addition block")?;
+            if !mode_matches(first, b"deleted file mode ", &file.old_mode)
+                || !mode_matches(added, b"new file mode ", &file.new_mode)
+            {
+                return Err("Git raw/patch type change mode mismatch".into());
+            }
+            Some(added)
+        } else {
+            None
+        };
+        grouped.push((first, second));
+    }
+    if blocks.next().is_some() {
+        return Err("unexpected Git patch block without a raw file record".into());
+    }
+    Ok(grouped)
+}
+
 /// Keep the exact patch blocks attached to their ordered raw record. Never
 /// rerun rename detection on a narrower set of candidates.
 pub(super) fn project_after_renames(
@@ -118,7 +168,7 @@ pub(super) fn project_after_renames(
     patch: &[u8],
     paths: &[String],
 ) -> Result<(Vec<DiffFile>, Vec<u8>), String> {
-    let blocks = crate::diff_source::patch_file_blocks(&files, patch)?;
+    let blocks = patch_file_blocks(&files, patch)?;
     let mut selected = Vec::new();
     let mut exact_patch = Vec::new();
     for (file, (first, second)) in files.into_iter().zip(blocks) {

@@ -40,7 +40,7 @@ const GIT_BLAME_DESCRIPTION: &str = concat!(
     "This does not read source text for review coverage: use read_file (with the returned commit_oid for committed source) and prioritize missing source reads over blame.",
 );
 const GIT_BLAME_PATH_DESCRIPTION: &str =
-    "Repository-root-relative path; no traversal or absolute paths.";
+    "File path.";
 const GIT_BLAME_START_DESCRIPTION: &str = "First line, inclusive, one-based.";
 const GIT_BLAME_END_DESCRIPTION: &str = "Last line, inclusive.";
 const GIT_BLAME_RANGES_DESCRIPTION: &str = "1-64 line ranges whose commit history to return.";

@@ -12,23 +12,108 @@ use crate::operations::read::read_git_command;
 use crate::operations::read::spawn_git_read;
 use crate::operations::read::strip_git_line_ending;
 
+const INVALID_GIT_PATH: &str = "the path names no file or folder of the repository";
+const OUTSIDE_REPOSITORY: &str = "the path lies outside the repository";
+
 /// The top folder of the repository that contains `cwd`.
 pub(crate) fn repository_root(cwd: &Path, control: &GitCommandControl) -> Result<PathBuf, String> {
     let root = read_git(cwd, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
     Ok(PathBuf::from(strip_git_line_ending(&root)))
 }
 
-pub fn relative_git_path(path: &str) -> Result<String, String> {
-    let path = path.replace('\\', "/");
-    if path.is_empty()
-        || path.contains(['\0', ':', '\n', '\r'])
-        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-    {
-        return Err("Git path must be repository-root-relative, without empty, . or .. components".into());
-    }
-    Ok(path)
+/// Where a folder lies in its repository, for the path forms that callers write.
+pub(crate) struct RepositoryPlace {
+    pub(crate) root: PathBuf,
+    cwd: PathBuf,
+    /// The folder relative to the root, with a final `/`; empty at the root.
+    prefix: String,
 }
 
+impl RepositoryPlace {
+    pub(crate) fn of(cwd: &Path, control: &GitCommandControl) -> Result<Self, String> {
+        let place = read_git(cwd, &["rev-parse", "--show-toplevel", "--show-prefix"], 64 * 1024, control)?;
+        let mut lines = place.split('\n').map(|line| line.trim_end_matches('\r'));
+        let root = lines.next().filter(|root| !root.is_empty()).ok_or("Git named no repository root")?;
+        let prefix = lines.next().unwrap_or_default().to_owned();
+        Ok(Self { root: PathBuf::from(root), cwd: cwd.to_path_buf(), prefix })
+    }
+
+    /// The path relative to the root; empty for the root itself. An absolute path and one that
+    /// starts with `.` or `..` have one meaning. Any other counts from the root, and from the
+    /// folder if only that exists.
+    pub(crate) fn path(&self, path: &str) -> Result<String, String> {
+        let written = path.replace('\\', "/");
+        let from_cwd = |rest: &str| components(&format!("{}{rest}", self.prefix));
+        if Path::new(&written).is_absolute() {
+            return if let Some(rest) = below(&self.root, &written) {
+                components(&rest)
+            } else if let Some(rest) = below(&self.cwd, &written) {
+                from_cwd(&rest)
+            } else {
+                Err(format!("{OUTSIDE_REPOSITORY}: {path}"))
+            };
+        }
+        if written.is_empty() {
+            return Err(INVALID_GIT_PATH.into());
+        }
+        if matches!(written.split('/').next(), Some("." | "..")) {
+            return from_cwd(&written);
+        }
+        let from_root = components(&written)?;
+        if !self.prefix.is_empty() && !self.exists(&from_root) {
+            let nested = from_cwd(&written)?;
+            if self.exists(&nested) {
+                return Ok(nested);
+            }
+        }
+        Ok(from_root)
+    }
+
+    /// As `path`, but the root itself is refused.
+    pub(crate) fn file(&self, path: &str) -> Result<String, String> {
+        self.path(path).and_then(|path| if path.is_empty() { Err(INVALID_GIT_PATH.into()) } else { Ok(path) })
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.root.join(path)).is_ok()
+    }
+}
+
+/// `path` without the folder before it, if it lies below. Windows compares names without case.
+fn below(folder: &Path, path: &str) -> Option<String> {
+    let folder = folder.to_string_lossy().replace('\\', "/");
+    let path = path.trim_start_matches("//?/");
+    let mut names = path.split('/').filter(|name| !name.is_empty());
+    let mut folder = folder.trim_start_matches("//?/").split('/').filter(|name| !name.is_empty());
+    folder
+        .all(|name| names.next().is_some_and(|other| other.to_lowercase() == name.to_lowercase()))
+        .then(|| names.collect::<Vec<_>>().join("/"))
+}
+
+/// Resolves `.` and `..` by name and drops empty components, such as after a final `/`.
+fn components(path: &str) -> Result<String, String> {
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop().ok_or(OUTSIDE_REPOSITORY)?;
+            }
+            name if name.contains(['\0', ':', '\n', '\r']) => return Err(INVALID_GIT_PATH.into()),
+            name => names.push(name),
+        }
+    }
+    Ok(names.join("/"))
+}
+
+/// Each path relative to the root of the repository that contains `cwd`.
+pub async fn repository_file_paths(cwd: PathBuf, paths: Vec<String>) -> Result<Vec<String>, String> {
+    spawn_git_read(move |control| {
+        let place = RepositoryPlace::of(&cwd, control)?;
+        paths.iter().map(|path| place.file(path)).collect()
+    })
+    .await
+}
 /// Resolve Git's effective core.ignoreCase using the bounded local read
 /// owner. Unset means false; an invalid value is not an unset value.
 pub async fn repository_ignore_case(root: PathBuf) -> Result<bool, String> {

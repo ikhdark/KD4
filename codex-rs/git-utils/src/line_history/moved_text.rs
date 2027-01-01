@@ -174,7 +174,7 @@ impl Baseline {
     /// Keep usable matches even when a record could not be decoded.
     fn places(&self, probes: &[&[u8]]) -> Result<(Places, bool), String> {
         let output = match read_git_command_with_input(
-            &self.root,
+            &self.place.root,
             &["grep", "-z", "-n", "-I", "-F", "--no-color", "--full-name", "--no-recurse-submodules",
                 "--no-column", "--no-heading", "--no-break", "-f", "-", &self.commit, "--"],
             None,

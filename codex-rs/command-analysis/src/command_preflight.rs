@@ -18,6 +18,7 @@ pub use crate::managed_cargo_lane::is_cargo_program;
 
 mod cargo_registry;
 pub(crate) mod formatter;
+mod git_log_lines;
 mod git_status;
 mod issue;
 mod lints;
@@ -171,6 +172,12 @@ pub async fn preflight_invocation_in_environment(
         {
             outcome = repaired;
         }
+    }
+    if outcome.model_notice().is_none()
+        && outcome.invocation == *invocation
+        && let Some(mapped) = git_log_lines::map_working_lines(invocation, command, cwd).await
+    {
+        return Ok(mapped);
     }
     Ok(outcome)
 }

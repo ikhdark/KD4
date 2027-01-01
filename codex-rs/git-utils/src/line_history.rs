@@ -1,7 +1,7 @@
 //! Owns the batched line-history answer: which commits touched each requested line range.
 
 mod line_log;
-mod mapping;
+pub(crate) mod mapping;
 mod moved_text;
 
 use std::collections::BTreeMap;
@@ -15,8 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::git_path::relative_git_path;
-use crate::git_path::repository_root;
+use crate::git_path::RepositoryPlace;
 use crate::operations::GitCommandControl;
 use crate::operations::read::read_git;
 use crate::operations::read::read_git_command;
@@ -182,7 +181,7 @@ pub async fn line_history(
 }
 
 struct Baseline {
-    root: PathBuf,
+    place: RepositoryPlace,
     commit: String,
     /// Regular files at the commit by path; None for another kind of entry.
     entries: BTreeMap<String, Option<String>>,
@@ -198,23 +197,24 @@ fn capture(
     control: &GitCommandControl,
 ) -> Result<(), String> {
     let LineHistoryRequest { ranges, commits: mut chosen, max_patch_bytes } = request;
-    let root = repository_root(cwd, control)?;
+    let place = RepositoryPlace::of(cwd, control)?;
+    let root = &place.root;
     result.repository_root = Some(root.clone());
-    let commit = resolve_read_revision(&root, BASELINE_REVISION, control)?;
+    let commit = resolve_read_revision(root, BASELINE_REVISION, control)?;
     result.commit_oid = Some(commit.clone());
     result.shallow =
-        read_git(&root, &["rev-parse", "--is-shallow-repository"], 1024, control)?.trim() == "true";
+        read_git(root, &["rev-parse", "--is-shallow-repository"], 1024, control)?.trim() == "true";
     let mut paths = ranges
         .iter()
-        .filter_map(|range| relative_git_path(&range.path).ok())
+        .filter_map(|range| place.file(&range.path).ok())
         .collect::<Vec<_>>();
     paths.sort_unstable();
     paths.dedup();
     let baseline = Baseline {
-        entries: baseline_entries(&root, &commit, &paths, control)?,
-        converted: converted_paths(&root, &paths, control)?,
+        entries: baseline_entries(root, &commit, &paths, control)?,
+        converted: converted_paths(root, &paths, control)?,
         control: control.ending_before(ROW_DEADLINE_MARGIN),
-        root,
+        place,
         commit,
     };
     let files = paths
@@ -320,7 +320,9 @@ impl Baseline {
         files: &FileSlots<'_>,
     ) -> Result<(), (LineHistoryStatus, String)> {
         let unavailable = |reason: String| (LineHistoryStatus::Unavailable, reason);
-        let path = relative_git_path(&row.path)
+        let path = self
+            .place
+            .file(&row.path)
             .map_err(|reason| (LineHistoryStatus::InvalidRequest, reason))?;
         row.tracked = Some(self.entries.contains_key(&path));
         let file = files
@@ -352,7 +354,7 @@ impl Baseline {
             row.commits_complete = true;
             return Ok(());
         }
-        let log = line_log::read(&self.root, &self.commit, &spans, &self.control)
+        let log = line_log::read(&self.place.root, &self.commit, &spans, &self.control)
             .map_err(unavailable)?;
         if log.commits.is_empty() {
             return Err(unavailable(NO_COMMITS.into()));
@@ -380,7 +382,7 @@ impl Baseline {
 
     /// The working file, or None when the path does not exist.
     fn working_bytes(&self, path: &str, tracked: bool) -> Result<Option<Vec<u8>>, String> {
-        match std::fs::symlink_metadata(self.root.join(path)) {
+        match std::fs::symlink_metadata(self.place.root.join(path)) {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -395,16 +397,16 @@ impl Baseline {
             return Err(ATTRIBUTES_PREVENT_ATTRIBUTION.into());
         }
         if !tracked {
-            require_owned_untracked_path(&self.root, path, &self.control)?;
+            require_owned_untracked_path(&self.place.root, path, &self.control)?;
         }
-        let bytes = read_working_file(&self.root, path, MAX_FILE_BYTES)?
+        let bytes = read_working_file(&self.place.root, path, MAX_FILE_BYTES)?
             .ok_or(FILE_TOO_LARGE)?;
         text(bytes).map(Some)
     }
 
     fn blob(&self, oid: &str) -> Result<Vec<u8>, String> {
         let output = read_git_command(
-            &self.root,
+            &self.place.root,
             &["cat-file", "blob", oid],
             MAX_FILE_BYTES,
             &self.control,

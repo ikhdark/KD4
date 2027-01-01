@@ -62,8 +62,8 @@ pub(super) fn attach_command_failure_advisory(
 }
 
 const LINES_COUNT_AT_COMMIT: &str = concat!(
-    "git log -L counts lines at the starting commit (default HEAD), not in the working tree. ",
-    "Map local edits to committed lines; newly written lines have no history of their own.",
+    "git log -L counts lines at the starting commit, and this range ends after its last line. ",
+    "Numbers of the working tree are mapped only without a revision and with every -L as start,end:path.",
 );
 const LINES_START_AT_ONE: &str = "git log -L counts lines from 1. Repeat the check with a start of 1 or more.";
 const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD.";

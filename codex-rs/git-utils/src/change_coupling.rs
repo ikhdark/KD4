@@ -9,7 +9,6 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::git_path::relative_git_path;
 use crate::git_path::repository_root;
 use crate::operations::read::read_git_lossy;
 use crate::operations::read::spawn_git_read;
@@ -41,7 +40,7 @@ pub struct Coupling {
     pub partners: Vec<Partner>,
 }
 
-/// One answer per path, in order. Paths are relative to the repository. History before a rename does
+/// One answer per path, in order. Paths are relative to the repository, with `/`. History before a rename does
 /// not count.
 pub async fn change_coupling(cwd: PathBuf, paths: Vec<String>) -> Result<Vec<Coupling>, String> {
     if paths.is_empty() || paths.len() > MAX_COUPLING_PATHS {
@@ -49,7 +48,6 @@ pub async fn change_coupling(cwd: PathBuf, paths: Vec<String>) -> Result<Vec<Cou
     }
     spawn_git_read(move |control| {
         let root = repository_root(&cwd, control)?;
-        let paths = paths.iter().map(|path| relative_git_path(path)).collect::<Result<Vec<_>, _>>()?;
         // Each record starts with \x01; --full-diff lists the whole commit, not only these paths.
         let mut args = vec![
             "--literal-pathspecs", "log", "--no-merges", "--no-renames", "--full-diff", "--name-only", "-z",
