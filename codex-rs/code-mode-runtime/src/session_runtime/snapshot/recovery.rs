@@ -46,7 +46,7 @@ fn restore_stored_value(
     let value = serde_json::from_str(value.get()).map_err(|error| {
         format!("named-state snapshot value {key:?} is invalid; no cell started: {error}")
     })?;
-    Ok(StoredValue::new(key, value).with_presentation(presentation))
+    Ok(StoredValue::from_json(key, &value).with_presentation(&value, presentation))
 }
 
 fn restore_checkpoint_values(
@@ -127,6 +127,10 @@ fn load_journal(journal: &[u8]) -> Result<LoadedJournal, String> {
         {
             return Err("invalid journal receipt ordering or identity".into());
         }
+        // Only a delta identifies its writer. A v9 checkpoint predates producer metadata.
+        const MAX_CELL_ID_BYTES: usize = 36 + 1 + 20; // Hyphenated UUID, slash, u64.
+        let producer = (!writes.is_empty() && record.cell_id.len() <= MAX_CELL_ID_BYTES)
+            .then(|| Arc::<str>::from(record.cell_id.as_str()));
         cells.insert(record.cell_id, record.event);
         let retained = record.completed_cell_order.iter().collect::<HashSet<_>>();
         if retained.len() != record.completed_cell_order.len()
@@ -139,7 +143,8 @@ fn load_journal(journal: &[u8]) -> Result<LoadedJournal, String> {
             for (key, change) in writes {
                 match change {
                     StateChange::Set { value, presentation } => {
-                        let stored = restore_stored_value(&key, &value, presentation)?;
+                        let mut stored = restore_stored_value(&key, &value, presentation)?;
+                        stored.producer_cell = producer.clone();
                         values.insert(key, stored);
                     }
                     StateChange::Delete => {
@@ -176,8 +181,13 @@ impl DurableState {
             .write(true)
             .open(path.with_extension("lock"))
             .map_err(|error| error.to_string())?;
-        fs2::FileExt::try_lock_exclusive(&lease).map_err(|error| {
-            format!("named-state snapshot is owned by another runtime: {error}")
+        lease.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                "named-state snapshot is owned by another runtime".to_string()
+            }
+            std::fs::TryLockError::Error(error) => {
+                format!("failed to lock named-state snapshot: {error}")
+            }
         })?;
         if parent
             .file_name()

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use codex_app_server_protocol_types::ServerNotification;
-use codex_app_server_protocol_projection::ThreadHistoryBuilder;
+use codex_app_server_protocol_projection::build_turns_from_rollout_items_with_position_observer;
 use codex_app_server_protocol_types::ThreadTokenUsage;
 use codex_app_server_protocol_types::ThreadTokenUsageUpdatedNotification;
 use codex_app_server_protocol_types::Turn;
@@ -58,7 +58,7 @@ pub(super) async fn send_thread_token_usage_update_to_connection(
 #[derive(PartialEq, Eq)]
 struct TokenUsageTurnOwner {
     id: String,
-    position: Option<usize>,
+    position: usize,
 }
 
 pub(super) struct TokenUsageReplaySnapshot {
@@ -74,13 +74,13 @@ pub(super) struct TokenUsageReplay {
 }
 
 impl TokenUsageReplay {
-    fn observe_rollout_item(&mut self, builder: &ThreadHistoryBuilder, item: &RolloutItem) {
+    fn observe_rollout_item(&mut self, active: Option<(&str, usize)>, item: &RolloutItem) {
         if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = item
             && let Some(info) = &event.info
         {
-            let owner = builder.active_turn_id().map(|id| TokenUsageTurnOwner {
-                id: id.to_string(),
-                position: builder.active_turn_position(),
+            let owner = active.map(|(id, position)| TokenUsageTurnOwner {
+                id: id.to_owned(),
+                position,
             });
             if let Some((previous, value)) = self.snapshots.last_mut()
                 && previous == &owner
@@ -92,12 +92,9 @@ impl TokenUsageReplay {
         }
     }
 
-    fn prune_rolled_back_owners(&mut self, builder: &ThreadHistoryBuilder) {
-        let last = builder.active_turn_position();
+    fn prune_rolled_back_owners(&mut self, last: Option<usize>) {
         self.snapshots.retain(|(owner, _)| {
-            owner.as_ref().is_some_and(|owner| {
-                owner.position.is_some_and(|position| last.is_some_and(|last| position <= last))
-            })
+            owner.as_ref().zip(last).is_some_and(|(owner, last)| owner.position <= last)
         });
     }
 
@@ -112,7 +109,7 @@ impl TokenUsageReplay {
 
 impl TokenUsageTurnOwner {
     fn resolve(self, turns: &[Turn]) -> Option<String> {
-        let positional_turn = self.position.and_then(|position| turns.get(position));
+        let positional_turn = turns.get(self.position);
         if positional_turn.is_some_and(|turn| turn.id == self.id) {
             return Some(self.id);
         }
@@ -150,16 +147,16 @@ fn project_usage(
     view: codex_app_server_protocol_types::TurnItemsView,
 ) -> (Vec<Turn>, TokenUsageReplay) {
     let mut token_usage_replay = TokenUsageReplay::default();
-    let turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
+    let turns = build_turns_from_rollout_items_with_position_observer(
         rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
         view,
-        |builder, item, applied| {
+        |active, item, applied| {
             if !applied {
-                token_usage_replay.observe_rollout_item(builder, item);
+                token_usage_replay.observe_rollout_item(active, item);
             } else if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
                 // A removed turn's position may be reused by a later turn.
                 // Prune before reuse, retaining only attributable survivors.
-                token_usage_replay.prune_rolled_back_owners(builder);
+                token_usage_replay.prune_rolled_back_owners(active.map(|(_, position)| position));
             }
         },
     );

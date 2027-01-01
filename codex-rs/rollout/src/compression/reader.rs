@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncBufReadExt;
 
+use crate::history_gap::Failure;
+use crate::history_gap::HistoryGap;
+use crate::history_gap::Reference;
 use crate::payload_artifact::HydratedRecord;
 use crate::wire::RolloutWireFormat;
 use crate::wire::decode_rollout_line;
@@ -52,7 +55,6 @@ pub struct RolloutLineReader {
     source_only: bool,
     exclude_context_replay: bool,
     enroll_payloads: bool,
-    unresolved_payloads: usize,
     payload_versions: Option<
         std::collections::BTreeMap<PathBuf, crate::payload_artifact::PayloadDependencyVersion>,
     >,
@@ -67,6 +69,17 @@ enum RolloutLineReaderInner {
 }
 
 type RawRecord = (Vec<u8>, bool);
+
+pub(crate) struct Record {
+    pub(crate) reference: Option<Reference>,
+    pub(crate) body: Result<HydratedRecord, Failure>,
+}
+
+impl Record {
+    fn inline(line: String) -> Self {
+        Self { reference: None, body: Ok(HydratedRecord::Text(line)) }
+    }
+}
 
 struct BlockingRolloutLineReader {
     // The decoder only has to be Send. Exclusive get_mut access avoids locking
@@ -236,16 +249,24 @@ impl RolloutLineReader {
         self.enroll_payloads = true;
     }
 
-    pub(crate) fn unresolved_payloads(&self) -> usize {
-        self.unresolved_payloads
+    pub(crate) fn history_gap(
+        &self,
+        record: usize,
+        reference: Option<Reference>,
+        failure: Failure,
+    ) -> Option<HistoryGap> {
+        let (source_revision, index_records_read) = self.source_revision.as_ref()?.observed();
+        Some(HistoryGap { record, reference, failure, source_revision, index_records_read })
     }
 
     /// Reads the next JSONL record from the rollout.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        match self.next_record_inner(false, None).await? {
-            Some(HydratedRecord::Text(line)) => Ok(Some(line)),
+        match self.next_record_inner(false, None, None).await?.map(|record| record.body) {
+            Some(Ok(HydratedRecord::Text(line))) => Ok(Some(line)),
             None => Ok(None),
-            Some(HydratedRecord::Parsed(_)) => unreachable!("text-only rollout reader"),
+            Some(Ok(HydratedRecord::Parsed(_))) => unreachable!("text-only rollout reader"),
+            // Legacy text-only consumers count a non-JSON slot and continue.
+            Some(Err(_)) => Ok(Some("invalid rollout payload record".to_owned())),
         }
     }
 
@@ -253,15 +274,17 @@ impl RolloutLineReader {
         &mut self,
         decode_value: bool,
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
-    ) -> io::Result<Option<HydratedRecord>> {
-        self.next_record_inner(decode_value, timing).await
+        ordinal: usize,
+    ) -> io::Result<Option<Record>> {
+        self.next_record_inner(decode_value, timing, Some(ordinal)).await
     }
 
     async fn next_record_inner(
         &mut self,
         decode_value: bool,
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
-    ) -> io::Result<Option<HydratedRecord>> {
+        ordinal: Option<usize>,
+    ) -> io::Result<Option<Record>> {
         let line = match &mut self.inner {
             RolloutLineReaderInner::Plain { reader, partial } => next_plain_raw_record(reader, partial)
                 .await
@@ -276,25 +299,35 @@ impl RolloutLineReader {
         }
         if let Some(revision) = self.source_revision.as_mut() { revision.push(&line, terminated); }
         if self.source_only {
-            return Ok(Some(HydratedRecord::Text(line)));
+            return Ok(Some(Record::inline(line)));
         }
-        self.wire_format.observe_line(&line)?;
+        self.wire_format.observe_line(&line).map_err(|error| {
+            if let Some(record) = ordinal {
+                let reference = Reference::from_line(&line);
+                let failure = crate::history_gap::Cause::InvalidVersion.into();
+                if let Some(gap) = self.history_gap(record, reference, failure) {
+                    return io::Error::new(error.kind(), format!("{error}; {gap}"));
+                }
+            }
+            error
+        })?;
         if !crate::payload_artifact::may_be_reference(&line) {
-            return Ok(Some(HydratedRecord::Text(line)));
+            return Ok(Some(Record::inline(line)));
         }
         let replay = (self.exclude_context_replay || self.enroll_payloads)
             && crate::payload_artifact::is_context_replay_reference(&line);
         if self.exclude_context_replay && replay {
             // Return the small reference for the operational decoder to account
             // for its record slot without opening or retaining the diagnostic blob.
-            return Ok(Some(HydratedRecord::Text(line)));
+            return Ok(Some(Record::inline(line)));
         }
         let path = self.path.clone();
         let enroll = self.enroll_payloads;
         let capture_versions = self.payload_versions.is_some();
         let payload_sync_owner = enroll.then(|| crate::payload_artifact::PayloadSyncOwner::new(&path));
         let measure_payload = timing.is_some();
-        let (dependencies, result, contribution) = tokio::task::spawn_blocking(move || {
+        let (dependencies, record, contribution) = tokio::task::spawn_blocking(move || {
+            let mut reference = None;
             let started = (replay && measure_payload).then(std::time::Instant::now);
             let dependencies = if capture_versions {
                 crate::payload_artifact::named_payload_version(&path, &line)
@@ -308,7 +341,7 @@ impl RolloutLineReader {
                 // present at its recorded size and enroll it for the durable barrier
                 // without reading, hashing or parsing it. A missing or wrong-size body
                 // stays an unresolved payload; full diagnostic readers still verify it.
-                crate::payload_artifact::enroll_replay_reference(&path, &line)
+                crate::payload_artifact::enroll_replay_reference(&path, &line, &mut reference)
                     .map(|()| HydratedRecord::Text(line))
             } else {
                 crate::payload_artifact::hydrate_record(
@@ -317,6 +350,7 @@ impl RolloutLineReader {
                     enroll,
                     decode_value,
                     contribution.as_mut(),
+                    &mut reference,
                 )
             };
             drop(payload_sync_owner);
@@ -325,7 +359,8 @@ impl RolloutLineReader {
                 timing.replay_size_checked += 1;
                 timing.enroll += started.elapsed();
             }
-            (dependencies, result, contribution)
+            let body = result.map_err(|error| Failure::from_io(&error));
+            (dependencies, Record { reference, body }, contribution)
         })
         .await
         .map_err(io::Error::other)?;
@@ -337,16 +372,10 @@ impl RolloutLineReader {
                 version.record(versions);
             }
         }
-        match result {
-            Ok(line) => Ok(Some(line)),
-            Err(error) => {
-                self.unresolved_payloads = self.unresolved_payloads.saturating_add(1);
-                tracing::warn!(target: super::LOG_TARGET, path = %self.path.display(), %error, "skipping unreadable rollout payload");
-                // Keep the record slot, like damaged UTF-8/JSON: consumers continue
-                // and the recorder counts the malformed record.
-                Ok(Some(HydratedRecord::Text("invalid rollout payload record".to_owned())))
-            }
+        if let Err(failure) = &record.body {
+            tracing::warn!(target: super::LOG_TARGET, path = %self.path.display(), %failure, "skipping unreadable rollout payload");
         }
+        Ok(Some(record))
     }
 }
 
@@ -419,7 +448,6 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         source_only: false,
         exclude_context_replay: false,
         enroll_payloads: false,
-        unresolved_payloads: 0,
         payload_versions: None,
         inner,
     })

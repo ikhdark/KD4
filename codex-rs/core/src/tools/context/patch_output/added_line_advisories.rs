@@ -15,8 +15,7 @@ pub(super) fn scan_added_lines(
         ),
     >,
 ) {
-    let syntax_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    let mut syntax_budget_reported = false;
+    let mut syntax = codex_tool_artifacts::source::code_sections::SyntaxAdvisories::default();
     for (path, (before_path, before, after, display_diff)) in syntax_changes {
         let diff =
             display_diff.unwrap_or_else(|| similar::TextDiff::from_lines(before, after));
@@ -54,14 +53,12 @@ pub(super) fn scan_added_lines(
                 }
             }
         }
-        if let Some(warning) = codex_tool_artifacts::source::code_sections::syntax_regression(
+        if let Some(warning) = syntax.compare(
             &before_path.to_string_lossy(),
             &path.to_string_lossy(),
-            before,
-            after,
-            syntax_deadline,
-            &mut syntax_budget_reported,
-        ) {
+            Some(before),
+            Some(after),
+        ).diagnostic {
             diagnostics.push(warning);
         }
     }

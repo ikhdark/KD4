@@ -217,26 +217,27 @@ pub(super) fn read(directory: &Path, blocks: &[Block], bytes: u64) -> io::Result
     let mut context = zstd::zstd_safe::DCtx::try_create()
         .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
     for (hash, stored, raw) in blocks {
-        read_object(
-            &directory.join(format!("{hash}.{SUFFIX}")),
-            *stored as u64,
-            &mut encoded,
-        )?;
-        if digest(&encoded) != *hash {
-            return Err(io::Error::other("rollout replay block checksum mismatch"));
-        }
-        let start = body.len();
-        // Match Decoder::new's input boundaries: a whole contiguous frame
-        // can select zstd's single-pass path instead of its window check.
-        let reader = io::BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), encoded.as_slice());
-        let mut decoder = zstd::stream::read::Decoder::with_context(reader, &mut context);
-        decoder.window_log_max(24)?;
-        decoder.take(*raw as u64 + 1).read_to_end(&mut body)?;
-        if body.len() - start != *raw {
-            return Err(io::Error::other(
-                "rollout replay block decoded length mismatch",
-            ));
-        }
+        (|| {
+            read_object(
+                &directory.join(format!("{hash}.{SUFFIX}")),
+                *stored as u64,
+                &mut encoded,
+            )?;
+            if digest(&encoded) != *hash {
+                return Err(io::Error::other(Cause::ChecksumMismatch));
+            }
+            let start = body.len();
+            // Match Decoder::new's input boundaries: a whole contiguous frame
+            // can select zstd's single-pass path instead of its window check.
+            let reader = io::BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), encoded.as_slice());
+            let mut decoder = zstd::stream::read::Decoder::with_context(reader, &mut context);
+            decoder.window_log_max(24)?;
+            decoder.take(*raw as u64 + 1).read_to_end(&mut body)?;
+            if body.len() - start != *raw {
+                return Err(io::Error::other(Cause::LengthMismatch));
+            }
+            Ok(())
+        })().map_err(|error| crate::history_gap::Failure::in_chunk(error, hash, *stored as u64))?;
     }
     Ok(body)
 }

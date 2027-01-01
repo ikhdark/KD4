@@ -70,6 +70,53 @@ pub struct DeclaredChange {
 pub struct ReportReads {
     pub files: usize,
     pub whole_files: usize,
+    // Legacy receipts have counts only. Missing references are never fresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<ReportSource>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct ReportSource {
+    uri: String,
+    source_sha256: String,
+    whole_file: bool,
+    /// One-based inclusive line intervals, independent of source encoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<(usize, usize)>,
+}
+
+impl ReportReads {
+    /// Bound the locator list independently of the actual coverage obligation.
+    /// All sources must pass reconciliation even when their locators do not fit.
+    pub fn from_verified(
+        files: impl IntoIterator<Item = (String, String, bool, Vec<(usize, usize)>)>,
+    ) -> Self {
+        const MAX_SOURCES: usize = 128;
+        let mut remaining = 64 * 1024_usize - 2;
+        let mut reads = Self::default();
+        for (uri, source_sha256, whole_file, lines) in files {
+            reads.files += 1;
+            reads.whole_files += usize::from(whole_file);
+            let source = ReportSource { uri, source_sha256, whole_file, lines };
+            if reads.sources.len() < MAX_SOURCES
+                && let Ok(bytes) = serde_json::to_vec(&source)
+                && let Some(left) = remaining.checked_sub(bytes.len() + 1)
+            {
+                remaining = left;
+                reads.sources.push(source);
+            }
+        }
+        reads
+    }
+
+    pub fn sources(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.sources.iter().map(|source| (source.uri.as_str(), source.source_sha256.as_str()))
+    }
+
+    /// The same without the list, which can be larger than the rest of the receipt.
+    pub fn counts(&self) -> Self {
+        Self { files: self.files, whole_files: self.whole_files, ..Self::default() }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -84,10 +131,6 @@ pub struct ReceiptDraft {
     pub blockers: Vec<String>,
     pub risks: Vec<String>,
     pub next_action: Option<String>,
-    /// Host ledger, never model input: repository paths this attempt's own
-    /// patches wrote. `None` when the host cannot vouch for a complete ledger.
-    #[serde(skip)]
-    pub host_written_paths: Option<Vec<String>>,
     /// Populated only from the bound worker's tracker, never from receipt arguments.
     #[serde(skip)]
     pub host_layouts: HostLayouts,
@@ -128,6 +171,17 @@ impl ReceiptDraft {
 }
 
 impl AgentReceipt {
+    /// A root-selected quotation identifies an individual finding even in an
+    /// older free-text receipt. It locates a claim, never a verdict on it.
+    pub fn has_finding(&self, criterion_id: &str, finding: &str) -> bool {
+        if finding.trim().is_empty() || finding.len() > 2048 {
+            return false;
+        }
+        self.criterion_results.iter().find(|row| row.criterion_id == criterion_id)
+            .and_then(|row| row.evidence.as_deref())
+            .is_some_and(|text| text.find(finding).is_some_and(|start| text.rfind(finding) == Some(start)))
+    }
+
     /// The caller supplies the current attempt of the assignment.
     pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
         self.assignment_id == assignment.assignment_id

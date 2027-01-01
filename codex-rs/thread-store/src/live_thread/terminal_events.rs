@@ -50,7 +50,7 @@ pub(super) struct TerminalEventData {
     seen_input_owners: HashSet<String>,
     fresh_input_owners: HashSet<String>,
     inputs_trusted: bool,
-    source_complete: bool,
+    source_error: Option<std::io::Error>,
 }
 
 impl TerminalEventData {
@@ -61,7 +61,7 @@ impl TerminalEventData {
             seen_input_owners: HashSet::new(),
             fresh_input_owners: HashSet::new(),
             inputs_trusted: true,
-            source_complete: true,
+            source_error: None,
         }
     }
 
@@ -72,16 +72,18 @@ impl TerminalEventData {
     }
 
     fn terminal_event(&self, turn_id: &str) -> ThreadStoreResult<Option<Arc<EventMsg>>> {
-        if !self.source_complete {
+        if let Some(error) = &self.source_error {
             return Err(ThreadStoreError::Internal {
-                message: "rollout history has known reconstruction gaps; terminal custody is unknown".to_string(),
+                message: format!("terminal custody is unknown: {error}"),
             });
         }
         Ok(self.by_turn_id.get(turn_id).cloned())
     }
 
     fn observe_items(&mut self, items: &[RolloutItem]) {
-        self.source_complete &= ensure_rollout_source_integrity(items).is_ok();
+        if let Err(error) = ensure_rollout_source_integrity(items) {
+            self.source_error = Some(error);
+        }
         for item in items {
             let RolloutItem::EventMsg(event) = item else {
                 continue;
@@ -214,7 +216,7 @@ impl LiveThread {
         let Some(data) = index.trusted_data() else {
             return Ok(None);
         };
-        if !data.source_complete {
+        if data.source_error.is_some() {
             return Ok(None);
         }
         let recorded = data.input_turn_ids.contains(turn_id);
@@ -296,7 +298,7 @@ impl LiveThread {
                 .terminal_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if index.trusted_data().is_some_and(|data| data.source_complete) {
+            if index.trusted_data().is_some_and(|data| data.source_error.is_none()) {
                 return;
             }
             index.revision

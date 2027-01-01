@@ -12,6 +12,7 @@ use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
+use codex_code_mode_protocol::host::HostRequestError;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -82,7 +83,7 @@ impl Connection {
         &self,
         session: RemoteSession,
         delegate: Arc<dyn CodeModeSessionDelegate>,
-    ) -> Result<SessionCleanup, String> {
+    ) -> Result<SessionCleanup, ControlRequestError> {
         let cleanup = SessionCleanup::new();
         let cancellation = CallerCancellation::new();
         let (response_tx, response_rx) = oneshot::channel();
@@ -101,7 +102,7 @@ impl Connection {
             )
             .await;
         cancellation.disarm();
-        result.map_err(ControlRequestError::into_message)?;
+        result?;
         Ok(cleanup)
     }
 
@@ -208,12 +209,12 @@ impl Connection {
         .await
     }
 
-    async fn control_request<T>(
+    async fn control_request<T, E: From<String> + Into<HostRequestError>>(
         &self,
         operation: &str,
         timeout: Duration,
         command: DriverCommand,
-        response_rx: oneshot::Receiver<Result<T, String>>,
+        response_rx: oneshot::Receiver<Result<T, E>>,
     ) -> Result<T, ControlRequestError> {
         let destructive = command.is_destructive_control();
         let mut accepted = AcceptedControlRequest {
@@ -228,12 +229,12 @@ impl Connection {
             // No await separates command acceptance from cleanup ownership.
             // OpenSession retains its existing abandoned-session cleanup.
             accepted.armed = destructive;
-            self.receive(response_rx).await
+            self.receive(response_rx).await.map_err(Into::into)
         })
         .await;
         accepted.armed = false;
         match result {
-            Some(result) => result.map_err(ControlRequestError::Failed),
+            Some(result) => result.map_err(ControlRequestError::Request),
             None if !submitted => Err(ControlRequestError::SubmissionTimeout(format!(
                 "timed out submitting code-mode request to {operation}; no command was accepted"
             ))),
@@ -244,7 +245,7 @@ impl Connection {
                 // The supervisor retains process custody. Do not leave an
                 // unacknowledged control operation on a reusable connection.
                 self.lifecycle.retire(reason.clone());
-                Err(ControlRequestError::Failed(reason))
+                Err(ControlRequestError::Request(reason.into()))
             }
         }
     }
@@ -259,23 +260,24 @@ impl Connection {
             .map_err(|_| self.lifecycle.failure_message())
     }
 
-    async fn receive<T>(
+    async fn receive<T, E: From<String>>(
         &self,
-        response_rx: oneshot::Receiver<Result<T, String>>,
-    ) -> Result<T, String> {
+        response_rx: oneshot::Receiver<Result<T, E>>,
+    ) -> Result<T, E> {
         response_rx.await.map_err(|_| self.lifecycle.failure_message())?
     }
 }
 
 pub(in crate::remote_session) enum ControlRequestError {
     SubmissionTimeout(String),
-    Failed(String),
+    Request(HostRequestError),
 }
 
 impl ControlRequestError {
     pub(in crate::remote_session) fn into_message(self) -> String {
         match self {
-            Self::SubmissionTimeout(message) | Self::Failed(message) => message,
+            Self::SubmissionTimeout(message) => message,
+            Self::Request(error) => error.into_message(),
         }
     }
 }

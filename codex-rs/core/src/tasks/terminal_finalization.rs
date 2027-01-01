@@ -153,6 +153,7 @@ impl Session {
             TurnTerminalOutcome::ReturnedError(err) => Some(err.to_error_event(None)),
             TurnTerminalOutcome::WorkerJoinFailed(_) => Some(ErrorEvent {
                 message: "The turn worker failed before completing normally.".to_string(),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::InternalServerError),
             }),
             _ => turn_context.terminal_error.lock().await.clone(),
@@ -165,6 +166,7 @@ impl Session {
                 .filter(|_| matches!(turn_context.session_source, codex_protocol::protocol::SessionSource::SubAgent(_)))
                 .map(|terminal| ErrorEvent {
                     message: terminal.message.clone(),
+                    replay_disposition: None,
                     codex_error_info: Some(CodexErrorInfo::Other),
                 })
         });
@@ -231,6 +233,7 @@ impl Session {
             );
         }
         let mut timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |timing| {
+            turn_context.attach_provider_interruption(timing);
             if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
                 timing.stop_cause = result.stop_cause;
                 timing.completion_assessment = result.completion_assessment.clone();
@@ -389,7 +392,10 @@ impl Session {
         let timing_snapshot = turn_context
             .turn_timing_state
             .complete_snapshot(&self.thread_id.to_string(), &turn_context.sub_id);
-        let timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |_| {}).await;
+        let timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |timing| {
+            turn_context.attach_provider_interruption(timing);
+        })
+        .await;
         let ending = match finalization.abort_reason.clone() {
             Some(reason) => TurnEnding::Aborted(reason),
             None => {
@@ -400,6 +406,7 @@ impl Session {
                     surfaced_result: None,
                     error: Some(ErrorEvent {
                         message,
+                        replay_disposition: None,
                         codex_error_info: Some(CodexErrorInfo::InternalServerError),
                     }),
                 }

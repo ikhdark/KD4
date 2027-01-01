@@ -14,7 +14,10 @@ pub(crate) fn validate_rollout_version(
         return Ok(());
     }
     let detail = match version {
-        Some(version) => format!("unsupported rollout format version {version}"),
+        Some(version) => match version.as_u64() {
+            Some(version) => format!("unsupported rollout format version {version}"),
+            None => "invalid rollout format version".to_owned(),
+        },
         None => "missing rollout format version".to_string(),
     };
     Err(io::Error::new(
@@ -134,7 +137,7 @@ impl RolloutWireFormat {
             return if error.is_io() {
                 Err(error.into())
             } else if header.saw_unsupported_version || header.duplicate_version {
-                Err(self.invalid_record(error))
+                Err(self.invalid_record("invalid rollout format version"))
             } else {
                 Ok(())
             };

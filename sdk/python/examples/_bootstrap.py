@@ -52,7 +52,7 @@ def _ensure_runtime_dependencies(sdk_python_dir: Path) -> None:
         f"Interpreter: {python}\n"
         "To use the project environment in PowerShell:\n"
         f"  Set-Location -LiteralPath '{project}' -ErrorAction Stop\n"
-        "  uv sync --group dev\n"
+        "  uv sync --group dev --frozen --no-install-package openai-codex-cli-bin\n"
         "Run the example with the project's .venv interpreter, or install dependencies "
         "separately for the interpreter above."
     )

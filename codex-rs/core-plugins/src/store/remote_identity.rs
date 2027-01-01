@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::manifest::load_plugin_manifest;
+use super::PluginReadLease;
 use super::PluginStore;
 use super::PluginStoreError;
 use super::REMOTE_PLUGIN_INSTALL_METADATA_FILE;
@@ -24,6 +25,18 @@ const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
 struct RemotePluginInstallMetadata {
     schema_version: u8,
     remote_plugin_id: String,
+}
+
+impl PluginReadLease {
+    /// The entry lock keeps this version active. A sidecar alone never identifies an installation.
+    pub(crate) fn remote_plugin_id(&self) -> Result<Option<String>, PluginStoreError> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let base = root.as_path().parent()
+            .ok_or_else(|| super::cache_path_without_parent(root.as_path()))?;
+        read_remote_plugin_install_metadata_at(&base.join(REMOTE_PLUGIN_INSTALL_METADATA_FILE))
+    }
 }
 
 impl PluginStore {
@@ -45,7 +58,7 @@ impl PluginStore {
         let lease = self.read_plugin(plugin_id).ok()?;
         if lease.has_local_source() { return None; }
         let version = lease.root.as_ref()?.as_path().file_name()?.to_str()?.to_owned();
-        if let Some(stored_id) = self.read_remote_plugin_install_metadata(plugin_id).ok()?
+        if let Some(stored_id) = lease.remote_plugin_id().ok()?
             && Some(stored_id.as_str()) != expected_remote_id
         {
             return None;

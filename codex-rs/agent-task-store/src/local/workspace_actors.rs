@@ -22,13 +22,9 @@ impl LocalAgentTaskStore {
         binding: AgentTaskBinding,
         progress: bool,
     ) -> StoreResult<bool> {
-        if binding
-            .thread_id
-            .as_deref()
-            .is_none_or(|thread_id| thread_id.trim().is_empty())
-        {
+        let Some(thread_id) = binding.thread_id.as_deref().filter(|id| !id.trim().is_empty()) else {
             return Ok(false);
-        }
+        };
         // Reserve the writer before reading. Upgrading a deferred read snapshot to
         // renew the lease fails with SQLITE_BUSY at once instead of honoring busy_timeout.
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -41,9 +37,13 @@ impl LocalAgentTaskStore {
         let Some(workspace_id) = workspace_id else {
             return Ok(false);
         };
-        let updated =
-            heartbeat_typed_workspace_actor_tx(&mut transaction, &workspace_id, &binding, progress)
-                .await?;
+        let updated = heartbeat_typed_workspace_actor_tx(
+            &mut transaction, &workspace_id, thread_id, &binding, progress,
+        ).await?;
+        if !updated {
+            // Preserve missing-attempt and assignment-version errors for stale bindings.
+            lock_assignment_tx(&mut transaction, binding.assignment_id).await?;
+        }
         transaction.commit().await?;
         Ok(updated)
     }
@@ -78,27 +78,20 @@ impl WorkspaceActorState {
     }
 }
 
-pub(crate) async fn heartbeat_typed_workspace_actor_tx(
+async fn heartbeat_typed_workspace_actor_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     workspace_id: &str,
+    thread_id: &str,
     binding: &AgentTaskBinding,
     progress: bool,
 ) -> StoreResult<bool> {
-    let Some(thread_id) = binding
-        .thread_id
-        .as_deref()
-        .filter(|thread_id| !thread_id.trim().is_empty())
-    else {
-        return Ok(false);
-    };
-
-    lock_assignment_tx(transaction, binding.assignment_id).await?;
-
     let now = Utc::now();
     let lease_expires_at = lease_until(now);
     // Liveness alone renews the lease. Progress also restarts the nonproductive-recovery
     // clock and its one-nudge budget, like a meaningful observation, without a wake event.
     let progress_at = progress.then(|| encode(&now)).transpose()?;
+    // BEGIN IMMEDIATE already owns the writer. A successful update proves
+    // the current versioned attempt without a separate lock write.
     let updated = sqlx::query(
         "UPDATE workspace_actors
          SET state = ?, lease_expires_at = ?,

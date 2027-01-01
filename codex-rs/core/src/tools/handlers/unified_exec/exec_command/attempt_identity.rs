@@ -41,9 +41,12 @@ pub(super) fn attempt_context(turn: &TurnContext, analysis: &LaunchAnalysis) -> 
     let shell_wrapper_is_owned = analysis.shell_wrapper_is_owned;
     let use_login_shell = analysis.resolved_command.use_login_shell;
     let ExecCommandArgs { tty, pipe_stdin, stall_timeout_ms, ref prefix_rule, .. } = analysis.args;
-    let runtime_context = format!(
+    let mut runtime_context = format!(
         "owned_pwsh={shell_wrapper_is_owned};login={use_login_shell};tty={tty};pipe_stdin={pipe_stdin};stall_timeout_ms={stall_timeout_ms:?}",
     );
+    if let Some(timeout) = analysis.args.runtime_timeout_ms {
+        runtime_context.push_str(&format!(";runtime_timeout_ms={timeout}"));
+    }
     let input_context = format!("prefix={prefix_rule:?}");
     let environment_hash = hash_environment(&analysis.effective_environment);
     AttemptContext { approval_policy: turn.approval_policy.value(), runtime: runtime_context, input: input_context, environment_hash }

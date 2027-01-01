@@ -147,8 +147,8 @@ impl EvidenceSource for Native<'_> {
     }
 }
 
-// A combined log can substitute for stdout only with independently proven
-// empty stderr, complete captured bytes and the original native pipe digest.
+// The combined log can substitute for stdout only if stderr was empty. Otherwise read
+// the spans of stdout in it. Both need all captured bytes and the original pipe digest.
 async fn retained_stdout(
     inv: &ToolInvocation,
     o: &codex_verification::workload::Observation,
@@ -156,9 +156,15 @@ async fn retained_stdout(
     use base64::Engine;
     use codex_tool_artifacts::ToolOutputSelector;
     use sha2::Digest;
-    if o.stderr_bytes != 0 || o.stdout_bytes > codex_verification::recorded::MAX_RECORD as u64 {
+    if o.stdout_bytes > codex_verification::recorded::MAX_RECORD as u64 {
         return None;
     }
+    let artifact = if o.stderr_bytes == 0 {
+        o.artifact.clone()
+    } else {
+        // Never consume mixed bytes when the other pipe was nonempty.
+        o.artifact.as_ref().map(|id| format!("{id}:stdout"))
+    };
     let mut bytes = Vec::new();
     while (bytes.len() as u64) < o.stdout_bytes {
         if inv.cancellation_token.is_cancelled() {
@@ -169,7 +175,7 @@ async fn retained_stdout(
         let res = codex_tool_artifacts::capture::read_command_log(
             inv.step_context.turn.config.codex_home.as_path(),
             &inv.session.thread_id().to_string(),
-            o.artifact.as_deref()?,
+            artifact.as_deref()?,
             &[ToolOutputSelector::Bytes { start, end }],
             1024 * 1024,
         )

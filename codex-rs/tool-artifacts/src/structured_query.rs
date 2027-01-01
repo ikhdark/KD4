@@ -5,11 +5,11 @@ mod predicate;
 mod projection;
 mod record_framing;
 mod row_decode;
+mod row_page;
 mod top_rows;
 
-use codex_protocol::artifact::script_pages::serialized_len;
 use crate::structured::{Format, MalformedRows};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -26,6 +26,7 @@ use projection::project_fields;
 use record_framing::RecordFraming;
 use record_framing::Step;
 use row_decode::decode_row;
+use row_page::{Continuation, Position, RowPage, STALE, Totals};
 use top_rows::TopRows;
 
 const MIB: usize = 1 << 20;
@@ -36,7 +37,7 @@ const MAX_SCAN_MIB: u64 = 512;
 type Result<T> = std::result::Result<T, String>;
 type Fields = BTreeMap<String, Value>;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
     format: Format,
@@ -46,9 +47,11 @@ pub struct Query {
     top_k: Option<Top>,
     limit: Option<usize>,
     malformed_rows: Option<MalformedRows>,
+    #[serde(skip_serializing)]
+    continuation: Option<Continuation>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Top {
     field: String,
@@ -100,6 +103,11 @@ impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
     pub const MAX_ROW_LIMIT: usize = 1000;
 
+    /// How much of the encoded query is the cursor that the page before it returned.
+    pub fn continuation_bytes(&self) -> usize {
+        self.continuation.as_ref().and_then(|cursor| serde_json::to_vec(cursor).ok()).map_or(0, |bytes| bytes.len())
+    }
+
     pub fn requested_row_limit(&self) -> Option<usize> {
         self.limit
     }
@@ -113,16 +121,20 @@ impl Query {
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         let mut groups = Groups::default();
         let mut pins = json!({});
-        let mut rows = vec![];
+        let prior = self.continuation.as_ref()
+            .map(|c| c.validate(sources.len(), limit)).transpose()?;
+        let mut totals = prior.map_or_else(Totals::default, |c| c.totals);
+        let mut page = RowPage::default();
+        let mut prefixes = Vec::new();
         let mut top = TopRows::default();
-        let mut malformed = 0;
         let mut errors = vec![];
-        let mut matched = 0;
-        let mut scanned = 0;
         let mut bytes = 0u64;
-        let mut retained = 0;
-        for (name, source) in &sources {
-            let (reader, size) = source.open()?;
+        for (source_index, (name, source)) in sources.iter().enumerate() {
+            let (reader, available) = source.open()?;
+            let size = prior.map_or(available, |c| c.pinned_bytes[source_index]);
+            if size > available || (self.format == Format::Json && size != available) {
+                return Err(STALE.into());
+            }
             bytes = bytes.checked_add(size).ok_or("scan size overflow")?;
             if bytes > MAX_SCAN_MIB << 20 || !pins[name].is_null() {
                 return Err(format!("duplicate source or scan over {MAX_SCAN_MIB} MiB"));
@@ -137,14 +149,26 @@ impl Query {
                     Step::Continue => continue,
                     Step::End => break,
                 };
+                let position = Position { source_index, byte_start: begin };
+                // Later pages still frame and hash the complete pinned population,
+                // but only decode records needed for the requested row window.
+                if prior.is_some_and(|c| position < c.next || page.full()) {
+                    framing.clear_record();
+                    continue;
+                }
                 let parsed = decode_row(&framing.buf, begin, &paths);
                 framing.clear_record();
-                scanned += 1;
+                if prior.is_none() {
+                    totals.scanned += 1;
+                }
                 let loc = json!({"source":name,"line":first,"byte_start":begin,"byte_end":end});
                 let row = match parsed {
                     Ok(v) => v,
                     Err(e) => {
-                        malformed += 1;
+                        if prior.is_some() {
+                            continue;
+                        }
+                        totals.malformed += 1;
                         match self.malformed_rows.unwrap_or(MalformedRows::Error){
                         MalformedRows::Error=>return Err(format!("{loc}: {e}")),
                         MalformedRows::Report if errors.len()<32=>errors.push(json!({"locator":loc,"error":e.chars().take(200).collect::<String>()})),
@@ -159,17 +183,14 @@ impl Query {
                     continue;
                 }
                 let fields = project_fields(&self.select, &row, first)?;
-                matched += 1;
-                groups.add(by, &fields)?;
-                let event = json!({"locator":loc,"fields":fields});
-                if rows.len() < limit {
-                    retained += serialized_len(&event).map_err(|err| err.to_string())?;
-                    if retained > MIB {
-                        return Err(ROW_OUTPUT_OVER_BUDGET.into());
-                    }
-                    rows.push(event.clone());
+                if prior.is_none() {
+                    totals.matched += 1;
+                    groups.add(by, &fields)?;
                 }
-                if let Some(t) = &self.top_k
+                let event = json!({"locator":loc,"fields":fields});
+                page.offer(position, &event, limit)?;
+                if prior.is_none()
+                    && let Some(t) = &self.top_k
                     && let Some(x) = finite_number(&event["fields"][&t.field])
                 {
                     top.offer(t.k, x, event)?;
@@ -178,9 +199,14 @@ impl Query {
             if !framing.covered(size as usize) {
                 return Err(format!("{name} changed during the query"));
             }
-            pins[name] = json!({"prefix_sha256":framing.prefix_sha256(),"pinned_bytes":framing.offset,"tail_bytes":size as usize-framing.offset});
+            let prefix = framing.prefix_sha256();
+            pins[name] = json!({"prefix_sha256":prefix,"pinned_bytes":framing.offset,"tail_bytes":available-framing.offset as u64});
+            prefixes.push((name, framing.offset as u64, prefix));
         }
         let groups = groups.finish()?;
+        let population = row_page::digest(&(&self, &prefixes))?;
+        let pinned_bytes = prefixes.into_iter().map(|(_, size, _)| size).collect();
+        let Totals { matched, scanned, malformed } = totals;
         let evidence = json!({
             "feature":"structured_query.population",
             "source_sha256":hex::encode(Sha256::digest(concat!(
@@ -192,15 +218,22 @@ impl Query {
                 include_str!("structured_query/record_framing.rs"),
                 include_str!("structured_query/row_decode.rs"),
                 include_str!("structured_query/top_rows.rs"),
+                include_str!("structured_query/row_page.rs"),
                 include_str!("structured/rows.rs"),
             ))),
             "id":uuid::Uuid::now_v7().to_string(),
-            "files":sources.len(), "bytes":bytes, "reduced_rows":matched,
+            "files":sources.len(), "bytes":bytes,
+            "reduced_rows":if prior.is_none() { matched } else { 0 },
             "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified
         });
-        let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":groups,"top":top.top});
-        if serialized_len(&result).map_err(|err| err.to_string())? > MIB {
-            return Err(format!("result over {} MiB. {QUERY_OUTPUT_OVER_BUDGET}", MIB >> 20));
+        let result = json!({
+            "feature_evidence":evidence,"derived":true,"pins":pins,
+            "scanned":scanned,"matched":matched,"malformed":malformed,
+            "errors":errors,"groups":groups,"top":top.top,
+        });
+        let result = page.finish(result, prior, population, pinned_bytes, totals)?;
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
         }
         Ok(result)
     }

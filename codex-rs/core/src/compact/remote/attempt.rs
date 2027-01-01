@@ -25,6 +25,7 @@ use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::policy_base_instructions;
 use crate::tools::ToolRouter;
 use crate::turn_timing::TurnTimingState;
+use codex_analytics::CompactionReason;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
@@ -218,8 +219,15 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
                     return Err(codex_protocol::error::CodexErr::TurnAborted);
                 }
                 if with_reasoning {
-                    if !matches!(compaction_metadata.reason(), codex_analytics::CompactionReason::ContextLimit) {
-                        break;
+                    // This is pressure on the private request, not a durable
+                    // retirement on model switch. Even a new compaction hash
+                    // needs a fresh destination checkpoint; only local span
+                    // proofs transfer, never a prior model's fit or summary.
+                    match compaction_metadata.reason() {
+                        CompactionReason::UserRequested => break,
+                        CompactionReason::ContextLimit
+                        | CompactionReason::ModelDownshift
+                        | CompactionReason::CompHashChanged => {}
                     }
                     // A private replace (search receipts or unread deferral)
                     // clears the generation ledger. Bind proofs at the source;

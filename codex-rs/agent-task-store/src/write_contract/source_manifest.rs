@@ -269,7 +269,7 @@ fn capture_entries(
                 let relative = native.strip_prefix(root)
                     .map_err(|error| StoreError::InvalidScope(error.to_string()))?;
                 let child = crate::scope::native_relative_path(relative)?;
-                let child = crate::normalize_repo_path(root, &child)?;
+                let child = crate::scope::normalize_under_canonical_root(root, &child)?;
                 if !scratch && crate::scope::is_scratch(&child) {
                     continue;
                 }
@@ -315,7 +315,7 @@ fn capture_entries(
         if codex_file_system::file_identity(&named_file)? != file_id
             || before.len() != count || after.len() != count || named.len() != count
             || before.modified()? != after.modified()? || named.modified()? != after.modified()?
-            || crate::normalize_repo_path(root, &path)? != path
+            || crate::scope::normalize_under_canonical_root(root, &path)? != path
         {
             return Err(StoreError::InvalidScope(format!("source changed during manifest capture: {path}")));
         }

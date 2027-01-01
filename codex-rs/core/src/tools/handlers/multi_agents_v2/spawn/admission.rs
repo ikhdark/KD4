@@ -39,7 +39,8 @@ use super::rollback::roll_back_capsule;
 
 const DEPENDENCY_REFUSAL_NEXT_ACTION: &str = concat!(
     "No downstream assignment or child was admitted. ",
-    "For each listed prerequisite assignment_id, call agent_task/get without attempt_id to read the current attempt, receipt and gates. ",
+    "For prerequisites retrievable by this team, call agent_task/get with assignment_id and no attempt_id to read the current attempt, receipt and gates. ",
+    "For an unavailable reference, resolve the prerequisite through an authorized same-team assignment without widening access. ",
     "Request fresh admission only after the prerequisites are accepted; existing permissions and admission checks still apply. ",
     "Store initialization or residency housekeeping may have occurred.",
 );

@@ -97,6 +97,11 @@ impl UnifiedExecProcessManager {
         // Observe terminal publication before taking the final snapshot, not
         // after consuming any bytes. A pending publisher retains its own work.
         let snapshot_bound = bound - OUTPUT_FINALIZATION_RESERVE / 2;
+        // A deadline can already own termination when this observer sees
+        // root exit. Give its confirmation the same bounded handback budget.
+        if process.has_exited() && process.shutdown_is_pending() {
+            let _ = tokio::time::timeout_at(snapshot_bound, process.settle_shutdown()).await;
+        }
         let terminal_completion = if process.has_exited() && !process.shutdown_is_pending() {
             tokio::time::timeout_at(snapshot_bound, process.wait_for_terminal_completion())
                 .await

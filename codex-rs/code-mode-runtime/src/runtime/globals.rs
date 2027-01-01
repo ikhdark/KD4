@@ -2,6 +2,8 @@
 
 mod bootstrap_scripts;
 mod evidence;
+#[path = "globals/orchestration/files/preview_syntax.rs"]
+mod preview_syntax;
 mod tool_bindings;
 mod tool_metadata;
 
@@ -146,13 +148,14 @@ pub(super) fn install_globals<'s>(
     let resolve_native = helper_function(scope, "resolveNativeTool",
         tool_bindings::resolve_native_tool_callback)?;
     let emit_answer = helper_function(scope, "emitAnswer", super::output_callbacks::checked_answer_callback)?;
+    let preview_syntax = helper_function(scope, "previewSyntax", preview_syntax::preview_syntax)?;
     let scratch_dir = v8::String::new(scope, worker_scratch.unwrap_or(".local/scratch"))
         .ok_or_else(|| "failed to allocate scratch directory".to_string())?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_helper.into(),
         callback_capacity.into(), expired_search_keys.into(),
         snapshot_bytes.into(), session_fact.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
-        emit_answer.into(), scratch_dir.into(),
+        emit_answer.into(), scratch_dir.into(), preview_syntax.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

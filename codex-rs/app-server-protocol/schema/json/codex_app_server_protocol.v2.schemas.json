@@ -4233,6 +4233,17 @@
         "delta": {
           "type": "string"
         },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CommandOutputDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent on legacy or unscoped events."
+        },
         "itemId": {
           "type": "string"
         },
@@ -4353,6 +4364,42 @@
         "declined"
       ],
       "type": "string"
+    },
+    "CommandOutputDisplay": {
+      "description": "Best-effort display only. Neither delivery nor absence of known gaps establishes complete capture of underlying process output.",
+      "properties": {
+        "gap": {
+          "description": "A known break in display continuity before or within this delta.",
+          "type": "boolean"
+        },
+        "incarnation": {
+          "description": "Opaque ID of this command start on this listener, not a process handle.",
+          "type": "string"
+        },
+        "replayed": {
+          "description": "True only for the tail offered to a newly attached observer.",
+          "type": "boolean"
+        },
+        "sequence": {
+          "description": "Zero-based UTF-8 byte offset in this stream's decoded listener output, before transport previews. Not a raw output cursor.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "The replay budget omitted earlier text from this stream.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "gap",
+        "incarnation",
+        "replayed",
+        "sequence",
+        "truncated"
+      ],
+      "type": "object"
     },
     "ComputerUseRequirements": {
       "properties": {
@@ -5368,7 +5415,7 @@
           "type": "string"
         },
         "willRetry": {
-          "description": "Whether the server will retry automatically. When true, the turn remains active; clients should not initiate a duplicate retry for this notification.",
+          "description": "Whether the server will retry automatically. When true, the turn remains active; clients should not initiate a duplicate retry for this notification. False does not authorize resending. Respect `error.replayDisposition`.",
           "type": "boolean"
         }
       },
@@ -12792,6 +12839,17 @@
       ],
       "type": "object"
     },
+    "ReplayDisposition": {
+      "oneOf": [
+        {
+          "description": "The provider may have accepted the generation. Continue from known work; do not resend it.",
+          "enum": [
+            "doNotReplayOutcomeUnknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "RequestId": {
       "anyOf": [
         {
@@ -15261,6 +15319,17 @@
         },
         "itemId": {
           "type": "string"
+        },
+        "stream": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecOutputStream"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omit for combined output. A stream requires a retained pipe index."
         },
         "threadId": {
           "type": "string"
@@ -19882,6 +19951,17 @@
         },
         "message": {
           "type": "string"
+        },
+        "replayDisposition": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReplayDisposition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the original generation must not be resent, independent of the error cause. Absence (including older servers) is not replay authorization."
         }
       },
       "required": [
@@ -20229,7 +20309,7 @@
           ]
         },
         "clientUserMessageId": {
-          "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
+          "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected. For a new start with a non-null ID, `input` must contain at least one user item. For a context-only start, omit the ID or set it to null.",
           "type": [
             "string",
             "null"

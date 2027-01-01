@@ -33,7 +33,7 @@ pub(super) async fn read_host_locator(
             )]);
         }
         let contents = invocation.session.read_resume_inventory(
-            turn, args.resume_filter.as_ref(),
+            turn, args.resume_filter.as_ref(), &invocation.call_id,
         ).await.map_err(FunctionCallError::RespondToModel)?;
         context_snapshot(&args.path, contents)
     } else if let Some(offset) = args.path.strip_prefix(UNSETTLED_TOOLS_LOCATOR_PREFIX) {

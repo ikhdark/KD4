@@ -175,6 +175,9 @@ impl Session {
         let mut receipt = json!({"basis":WORKLOAD_BASIS,"feature":self.binding.feature,"target":self.binding.target,
             "workdir":self.binding.workdir,"runs":self.runs,"coverage":self.binding.coverage,
             "files":self.pins,"outcomes":self.rows,"gaps":gaps,"status":status});
+        if let Some(id) = self.binding.obligation_id {
+            receipt["obligation_id"] = id.into();
+        }
         if let Some(build_binding) = self.build_binding {
             receipt["build_binding"] = json!(build_binding);
         }

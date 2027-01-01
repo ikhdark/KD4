@@ -6,6 +6,8 @@
 //! and installation of the replacement history in `session/history_replacement.rs`.
 
 mod allocation;
+mod archive_index;
+pub(super) use archive_index::index_archive;
 mod image_omissions;
 mod receipts;
 mod unread_tail;
@@ -36,6 +38,7 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 pub(super) use image_omissions::compaction_image_omission_marker;
 pub(super) use image_omissions::inherited_image_omission_count;
 pub(super) use unread_tail::defer_unread_compaction_items;
+pub(super) use unread_tail::ObservationKind;
 pub(super) use unread_tail::source_observations;
 use image_omissions::image_omission_count;
 use unread_tail::ambiguous_compaction_calls;
@@ -51,6 +54,7 @@ const MAX_RETAINED_USER_IMAGE_BYTES: usize =
 struct CompactedUserMessage<'a> {
     source_index: usize,
     source_item_id: Option<&'a codex_protocol::ResponseItemId>,
+    is_request: bool,
     content: Vec<&'a ContentItem>,
     internal_chat_message_metadata_passthrough: Option<&'a InternalChatMessageMetadataPassthrough>,
 }
@@ -59,6 +63,7 @@ pub(crate) struct TaskInputCheckpoint {
     pub(crate) items: Vec<ResponseItem>,
     pub(crate) retained_images: usize,
     pub(crate) omitted_images: usize,
+    pub(super) omitted_image_locations: std::collections::BTreeSet<(usize, usize)>,
     pub(crate) omitted_text: bool,
     pub(crate) overflow_omissions: Vec<serde_json::Value>,
 }
@@ -162,6 +167,7 @@ fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>
             Some(CompactedUserMessage {
                 source_index,
                 source_item_id: id.as_ref(),
+                is_request: codex_context_fragments::is_user_turn_boundary(item),
                 content,
                 internal_chat_message_metadata_passthrough:
                     internal_chat_message_metadata_passthrough.as_ref(),
@@ -302,7 +308,10 @@ pub(super) fn build_task_input_checkpoint_with_details(
         .collect::<Vec<_>>();
     let messages = collect_user_messages(unresolved);
     let mut indexed_items = Vec::new();
-    let (retained_images, omitted_images) = append_bounded_user_messages(&mut indexed_items, &messages);
+    let (retained_images, omitted) = append_bounded_user_messages(&mut indexed_items, &messages);
+    let omitted_images = omitted.len();
+    let omitted_image_locations = omitted.into_iter()
+        .map(|(source, ordinal)| (recovery_indexes[source], ordinal)).collect();
     append_bounded_agent_messages(&mut indexed_items, unresolved);
 
     let retained_tokens_by_index = indexed_items
@@ -452,6 +461,7 @@ pub(super) fn build_task_input_checkpoint_with_details(
         items,
         retained_images,
         omitted_images,
+        omitted_image_locations,
         omitted_text,
         overflow_omissions,
     }

@@ -65,6 +65,9 @@ impl Session {
                 )
             };
             Some(turn_boundary_history_marker(&guidance))
+        } else if abort_reason.is_none() {
+            turn_context.provider_interruption_guidance()
+                .map(|guidance| turn_boundary_history_marker(&guidance))
         } else {
             None
         };

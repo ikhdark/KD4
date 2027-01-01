@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -39,7 +38,7 @@ use tracing::Instrument;
 use tracing::instrument;
 use tracing::warn;
 
-use crate::connection_manager::DeferredCatalogRegistration;
+use crate::connection_manager::DeferredCatalogKey;
 use crate::connection_manager::LiveDeferredCatalog;
 use crate::connection_manager::McpDiagnostics;
 use crate::connection_manager::record_mcp_diagnostic;
@@ -48,6 +47,8 @@ use crate::mcp::ToolPluginProvenance;
 use crate::runtime::McpRuntimeContext;
 use crate::tools::ToolFilter;
 use crate::tools::filter_tools;
+use super::CatalogRefresh;
+use super::catalog_refresh::Repeats;
 use super::MCP_SERVER_NAME_PATTERN;
 use super::ManagedClient;
 use super::ManagedClientFuture;
@@ -107,10 +108,11 @@ pub(super) struct ManagedClientStartup {
     pub(super) runtime_context: McpRuntimeContext,
     pub(super) client_elicitation_capability: ElicitationCapability,
     pub(super) supports_openai_form_elicitation: bool,
-    pub(super) tool_catalog_revision: Arc<AtomicU64>,
+    pub(super) tool_catalog_refresh: Arc<CatalogRefresh>,
+    pub(super) notifications: async_channel::Receiver<()>,
     pub(super) cancel_token: CancellationToken,
     pub(super) provenance: Arc<ToolPluginProvenance>,
-    pub(super) deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
+    pub(super) deferred_key: Option<DeferredCatalogKey>,
     pub(super) startup_complete: Arc<AtomicBool>,
     pub(super) discover_tools: bool,
 }
@@ -126,10 +128,11 @@ impl ManagedClientStartup {
             runtime_context,
             client_elicitation_capability,
             supports_openai_form_elicitation,
-            tool_catalog_revision,
+            tool_catalog_refresh,
+            notifications,
             cancel_token,
             provenance,
-            deferred_registration,
+            deferred_key,
             startup_complete,
             discover_tools,
         } = self;
@@ -177,10 +180,11 @@ impl ManagedClientStartup {
                         elicitation_requests,
                         client_elicitation_capability,
                         supports_openai_form_elicitation,
-                        tool_catalog_revision: Arc::clone(&tool_catalog_revision),
+                        tool_catalog_refresh,
+                        notifications,
                         discover_tools,
                         catalog_refresh_cancel: cancel_token_for_fut.child_token(),
-                        deferred_registration,
+                        deferred_key,
                     },
                 )
                 .await?;
@@ -283,14 +287,12 @@ async fn start_server_task(
         elicitation_requests,
         client_elicitation_capability,
         supports_openai_form_elicitation,
-        tool_catalog_revision,
+        tool_catalog_refresh,
+        notifications,
         discover_tools,
         catalog_refresh_cancel,
-        deferred_registration,
+        deferred_key,
     } = params;
-    let deferred_revision = deferred_registration
-        .as_ref()
-        .map_or(0, |registration| registration.revision());
     let params = mcp_initialize_request_params(
         client_elicitation_capability,
         supports_openai_form_elicitation,
@@ -298,18 +300,13 @@ async fn start_server_task(
 
     let send_elicitation = elicitation_requests.make_sender(server_name.clone(), tx_event.clone());
     let send_progress = make_progress_sender(tx_event, diagnostics);
-    let (tool_list_changed_tx, tool_list_changed_rx) = async_channel::bounded(1);
-    let tool_catalog_refresh = tool_list_changed_tx.clone();
+    let on_change = Arc::clone(&tool_catalog_refresh);
     let tool_refresh_cancel = catalog_refresh_cancel.clone();
     let send_tool_list_changed: SendToolListChanged = Box::new(move || {
-        if tool_refresh_cancel.is_cancelled() {
-            return async {}.boxed();
+        if !tool_refresh_cancel.is_cancelled() {
+            on_change.invalidate();
         }
-        let tool_list_changed_tx = tool_list_changed_tx.clone();
-        async move {
-            let _ = tool_list_changed_tx.try_send(());
-        }
-        .boxed()
+        async {}.boxed()
     });
 
     let peer = client
@@ -326,7 +323,9 @@ async fn start_server_task(
 
     let mut next = negotiated_catalog(peer, discover_tools);
     // Drain earlier notifications; only changes during discovery need a refresh.
-    let _ = tool_list_changed_rx.try_recv();
+    let _ = notifications.try_recv();
+    let initial = tool_catalog_refresh.pending_generation()
+        .expect("initial discovery is the first catalog publication");
     if next.server_supports_tools_capability {
         let mut remaining = tool_timeout;
         let tools = list_tools_for_session_uncached(
@@ -339,18 +338,16 @@ async fn start_server_task(
         ).await.map_err(StartupOutcomeError::from)?;
         next.replace_tools(filter_tools(tools, &tool_filter));
     }
-    if !next.server_supports_tools_capability {
-        tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
-    }
     let catalog = Arc::new(ArcSwap::from_pointee(next));
+    tool_catalog_refresh.publish(initial, Repeats::Nothing, || {});
 
-    let live_deferred_catalog = deferred_registration.map(|registration| {
+    let live_deferred_catalog = deferred_key.map(|key| {
         Arc::new(LiveDeferredCatalog {
-            registration,
+            key,
             cancel_token: catalog_refresh_cancel.clone(),
             client: Arc::downgrade(&client),
             catalog: Arc::clone(&catalog),
-            refreshed_revision: AtomicU64::new(deferred_revision),
+            refresh: Arc::clone(&tool_catalog_refresh),
             transport_closed: std::sync::OnceLock::new(),
         })
     });
@@ -361,10 +358,9 @@ async fn start_server_task(
             tool_timeout,
             tool_filter.clone(),
             Arc::clone(&catalog),
-            tool_catalog_revision,
+            Arc::downgrade(&tool_catalog_refresh),
+            notifications,
             catalog_refresh_cancel.clone(),
-            tool_list_changed_rx,
-            live_deferred_catalog.as_ref().map(Arc::downgrade),
         );
     }
 
@@ -411,10 +407,11 @@ struct StartServerTaskParams {
     elicitation_requests: ElicitationRequestManager,
     client_elicitation_capability: ElicitationCapability,
     supports_openai_form_elicitation: bool,
-    tool_catalog_revision: Arc<AtomicU64>,
+    tool_catalog_refresh: Arc<CatalogRefresh>,
+    notifications: async_channel::Receiver<()>,
     discover_tools: bool,
     catalog_refresh_cancel: CancellationToken,
-    deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
+    deferred_key: Option<DeferredCatalogKey>,
 }
 
 #[instrument(target = "codex_mcp::rmcp_client", level = "trace", skip_all, fields(server_name = %server_name))]

@@ -32,6 +32,9 @@ pub(super) fn omitted_output_marker(omitted_bytes: usize) -> Vec<u8> {
 #[derive(Debug)]
 pub(crate) struct HeadTailBuffer {
     pending_report: Option<Box<HeadTailBuffer>>,
+    // A watchdog wake can arrive between polls. Carry it through the same
+    // drain and acknowledgement as output, but never as producer bytes.
+    pending_silence: bool,
     /// At most three incomplete UTF-8 bytes, carried between acknowledged
     /// observations. Raw producer artifacts are independent of this projection.
     utf8_tail: Vec<u8>,
@@ -74,6 +77,7 @@ impl HeadTailBuffer {
         let tail_budget = max_bytes.saturating_sub(head_budget);
         Self {
             pending_report: None,
+            pending_silence: false,
             utf8_tail: Vec::new(),
             start_offset: Some(0),
             stream_ranges: None,
@@ -204,6 +208,9 @@ impl HeadTailBuffer {
         (contiguous && bytes.len() == end - start).then(|| String::from_utf8(bytes).ok()).flatten()
     }
 
+    pub(super) fn report_silence(&mut self) {
+        self.pending_silence = true;
+    }
     pub(crate) fn push_display_notice(&mut self, notice: &[u8]) {
         // These bytes are not present in the cumulative producer artifact.
         self.start_offset = None;
@@ -224,12 +231,14 @@ impl HeadTailBuffer {
 
     pub(crate) fn has_uncollected_output(&self) -> bool {
         self.retained_bytes() > 0
+            || self.pending_silence
             || self.unreported_omitted_bytes > 0
             || self.unreported_capture_incomplete
     }
 
     pub(super) fn has_meaningful_output(&self) -> bool {
         self.unreported_omitted_bytes > 0
+            || self.pending_silence
             || self.unreported_capture_incomplete
             || self
                 .head
@@ -361,6 +370,7 @@ impl HeadTailBuffer {
         }
         let target_start = target.retained_bytes().saturating_add(target.unreported_omitted_bytes);
         let meaningful = self.has_meaningful_output();
+        target.pending_silence |= std::mem::take(&mut self.pending_silence);
         let omitted = self.take_unreported_omitted_bytes();
         let capture_incomplete = std::mem::take(&mut self.unreported_capture_incomplete);
         let consumed = (self.retained_bytes() as u64).checked_add(omitted as u64);

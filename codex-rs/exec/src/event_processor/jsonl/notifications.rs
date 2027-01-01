@@ -34,6 +34,8 @@ impl EventProcessorWithJsonOutput {
     fn map_turn_error(error: codex_app_server_protocol_types::TurnError) -> ThreadErrorEvent {
         ThreadErrorEvent {
             message: message_with_details(error.message, error.additional_details),
+            codex_error_info: error.codex_error_info,
+            replay_disposition: error.replay_disposition,
             ..Default::default()
         }
     }

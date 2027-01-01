@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::Access;
+use super::OperationPhase;
+use super::OperationWait;
 use super::ScopedWorkspaceGate;
 use super::WorkspaceLease;
 
@@ -115,9 +117,21 @@ impl NativeFootprint {
     }
 
     pub(crate) async fn acquire(self, gate: Arc<ScopedWorkspaceGate>) -> WorkspaceLease {
+        self.acquire_tracked(gate, None).await
+    }
+
+    pub(crate) async fn acquire_tracked(
+        self,
+        gate: Arc<ScopedWorkspaceGate>,
+        mut wait: Option<&mut OperationWait>,
+    ) -> WorkspaceLease {
         let lease = Arc::clone(&gate)
-            .acquire(Access::Additions(self.directories.clone()))
+            .acquire(Access::Additions(self.directories.clone()), wait.as_deref_mut())
             .await;
+        if let Some(wait) = wait.as_deref_mut() {
+            wait.phase = OperationPhase::Revalidation;
+            lease.set_phase(wait.phase);
+        }
         // A preceding opaque writer may have replaced a parent or created a
         // target while we waited. Do not retain a stale footprint in that case.
         if Self::resolve(&self.root, &self.cwd, &self.paths)
@@ -128,7 +142,13 @@ impl NativeFootprint {
             lease
         } else {
             drop(lease);
-            gate.write_owned().await
+            match wait {
+                Some(wait) => {
+                    wait.phase = OperationPhase::ExclusiveFallback;
+                    gate.write_tracked(wait).await
+                }
+                None => gate.write_owned().await,
+            }
         }
     }
 }

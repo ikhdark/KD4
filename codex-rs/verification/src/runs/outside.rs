@@ -1,19 +1,11 @@
 //! Owns what a server runs that was started outside of the session.
 
-use codex_shell_command::launch::AppServer;
 use codex_shell_command::launch::program_name;
 use codex_utils_pty::ProcessDetails;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::command::Command;
 use super::command::Process;
-use super::edit::SERVED;
-use super::launch::Code;
-use super::launch::Ends;
-use super::launch::Launch;
-use super::launch::Project;
-use super::launch::Run;
 use super::launch::Surroundings;
 use super::reader;
 
@@ -33,7 +25,11 @@ pub(super) fn server(id: u32) -> Option<Command> {
     let around = Arc::clone(&server.surroundings);
     let mut next = Some(ProcessDetails::of(id)?);
     while let Some(details) = next.take() {
-        let launch = if is_relay(&details) { relayed() } else { reader::read(&details, None, &around) };
+        // A relay and its parents identify neither the remote deployment nor its sources.
+        if is_relay(&details) {
+            break;
+        }
+        let launch = reader::read(&details, None, &around);
         if launch.shell.is_some() || server.processes.len() == MAX_ANCESTORS {
             break;
         }
@@ -51,10 +47,4 @@ pub(super) fn server(id: u32) -> Option<Command> {
 
 fn is_relay(details: &ProcessDetails) -> bool {
     RELAYS.contains(&program_name(&details.image.to_string_lossy()).as_str())
-}
-
-fn relayed() -> Launch {
-    let project = Project { server: AppServer::Runs, languages: SERVED, folders: BTreeSet::new(), built: Vec::new() };
-    let run = Run { text: String::new(), place: String::new(), code: Code::Project(project), ends: Ends::AsProgram };
-    Launch { runs: vec![run], ..Launch::default() }
 }

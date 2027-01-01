@@ -181,6 +181,12 @@ impl ApiTelemetry {
 }
 
 impl WebsocketTelemetry for ApiTelemetry {
+    fn on_response_ingress(&self, ingress: codex_api::ResponseIngressTracker) {
+        if let Some((_, clock)) = &self.websocket_response {
+            clock.track_response_ingress(ingress);
+        }
+    }
+
     fn on_provider_observation(&self, observation: codex_api::ProviderObservation) {
         if let Some((_, clock)) = &self.websocket_response {
             // Admitted control frames need not produce a relayed ResponseEvent.

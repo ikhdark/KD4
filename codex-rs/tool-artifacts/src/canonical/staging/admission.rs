@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
 use crate::canonical::metadata::MAX_CANONICAL_LINE_OFFSETS;
 use crate::canonical::metadata::MAX_CANONICAL_METADATA_BYTES;
-use crate::canonical::metadata::canonical_invariant_metadata_bytes;
+use crate::canonical::metadata::canonical_address_budget;
 use crate::canonical::metadata::canonical_staged_len;
 
 const ARTIFACT_STAGE_WORKERS: usize = 4;
@@ -20,7 +20,11 @@ const ARTIFACT_STAGE_BYTE_CAPACITY: u32 = 1024 * 1024 * 1024;
 // Well inside the default nested tool timeout; staging itself is short.
 pub(crate) const ARTIFACT_STAGE_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(in crate::canonical) type StageAdmission = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+pub(crate) struct StageAdmission {
+    _count: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+    pub(in crate::canonical) address_budget: u64,
+}
 
 // Separate from retention admission: slow staging does not hold the global
 // retention lock. Reserve both worker count and body/metadata workspace before cloning.
@@ -43,16 +47,14 @@ pub(crate) async fn admit_artifact_stage(
     let staged_len = canonical_staged_len(canonical) as u64;
     let simple_metadata = canonical.json_pointers.is_empty()
         && canonical.sections.is_empty() && canonical.unavailable_ranges.is_empty();
-    // The exact metadata sizing and line scan run only after admission. An
+    let address_budget = canonical_address_budget(canonical)?;
+    // The line scan runs only after admission. An
     // address-free result needs only a bounded potential line index; arbitrary
     // addresses reserve their existing sidecar ceiling.
     let metadata_bound = if simple_metadata {
         4096 + 256 + staged_len.saturating_add(1).min(MAX_CANONICAL_LINE_OFFSETS as u64) * 21
             + staged_len.div_ceil(MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64).max(1) * 256
     } else {
-        // Count into a bounded sink before the storage snapshot clones keys,
-        // child directories and section labels.
-        canonical_invariant_metadata_bytes(canonical, 0)?;
         MAX_CANONICAL_METADATA_BYTES
     };
     let charge = staged_len.saturating_mul(2)
@@ -85,5 +87,5 @@ pub(crate) async fn admit_artifact_stage(
                 ARTIFACT_STAGE_ADMISSION_WAIT.as_millis()
             )
         })?;
-    Ok((count, bytes))
+    Ok(StageAdmission { _count: count, _bytes: bytes, address_budget })
 }

@@ -26,6 +26,9 @@ impl Revision {
         Some(self)
     }
 
+    pub(crate) fn observed(&self) -> (crate::history_gap::Digest, u64) {
+        (crate::history_gap::Digest(self.hash.clone().finalize().into()), self.records)
+    }
     pub(crate) fn value(&self) -> serde_json::Value {
         serde_json::json!({"scheme":"normalized_utf8_index_records_v1",
             "sha256":hex::encode(self.hash.clone().finalize()),

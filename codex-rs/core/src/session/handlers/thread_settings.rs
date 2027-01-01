@@ -32,6 +32,7 @@ pub async fn update_thread_settings(
                     id: sub_id,
                     msg: EventMsg::Error(ErrorEvent {
                         message: err.to_string(),
+                        replay_disposition: None,
                         codex_error_info: Some(codex_error_info),
                     }),
                 },

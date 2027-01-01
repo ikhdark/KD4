@@ -1,8 +1,9 @@
-use std::collections::HashMap;
-use std::time::Duration;
+//! Authenticated connector directory reads and plugin metadata projection.
 
+use std::collections::HashMap;
+
+use codex_backend_client::Client;
 use codex_backend_client::backend_request_url;
-use codex_backend_client::get_json_with_recovery;
 use codex_connectors::AppInfo;
 use codex_connectors::ConnectorDirectoryCacheContext;
 use codex_connectors::DirectoryListResponse;
@@ -15,7 +16,6 @@ use codex_login::default_client::create_client_pool;
 use codex_plugin::AppConnectorId;
 
 pub(crate) const AUTH_UNAVAILABLE: &str = "ChatGPT auth not available";
-const DIRECTORY_CONNECTORS_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn list_cached_connector_directory(config: &Config) -> Option<Vec<AppInfo>> {
     let auth_manager =
@@ -42,21 +42,22 @@ pub async fn list_connector_directory(
     let http_clients = create_client_pool();
     let chatgpt_base_url = config.chatgpt_base_url.clone();
     let cache_context = connector_directory_cache_context(config, &auth);
-    let connectors = codex_connectors::list_connector_directory(
+    let connectors = codex_connectors::list_connector_directory_with_budget(
         cache_context,
-        move |path| {
+        move |path, mut budget| {
             let auth = auth.clone();
             let auth_manager = auth_manager.clone();
             let http_clients = http_clients.clone();
             let chatgpt_base_url = chatgpt_base_url.clone();
             async move {
                 let url = backend_request_url(&chatgpt_base_url, &path)?;
-                get_json_with_recovery::<DirectoryListResponse>(
+                Client::get_json_page_with_recovery::<DirectoryListResponse>(
                     &url,
                     &auth,
                     Some(&auth_manager),
                     &http_clients,
-                    DIRECTORY_CONNECTORS_TIMEOUT,
+                    budget.deadline,
+                    |bytes| budget.consume(bytes),
                 )
                 .await
             }

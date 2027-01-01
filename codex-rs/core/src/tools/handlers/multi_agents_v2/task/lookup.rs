@@ -1,6 +1,10 @@
 //! Owns reading one typed task back to a caller.
 
+mod freshness;
+
 use std::sync::Arc;
+
+use freshness::SourceFreshness;
 
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AttemptId;
@@ -37,9 +41,9 @@ pub(super) async fn handle_get_agent_task(
         payload,
         call_id,
         ..
-    } = invocation;
+    } = &invocation;
     let turn = Arc::clone(&step_context.turn);
-    let arguments = function_arguments(payload)?;
+    let arguments = function_arguments(payload.clone())?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
     let observation_limit = args
         .observation_limit
@@ -68,7 +72,11 @@ pub(super) async fn handle_get_agent_task(
         };
         let (attempt, receipt) = store.get_agent_attempt_in_root(&root, assignment_id, attempt_id).await
             .map_err(|error| assignment_refusal(GET_AGENT_TASK_TOOL, "get_agent_task_lookup", error))?;
-        return Ok(boxed_tool_output(AgentAttemptResult::new(attempt, receipt)));
+        let source_freshness = SourceFreshness::observe(&invocation, receipt.as_ref()).await;
+        return Ok(boxed_tool_output(ExactAttempt {
+            result: AgentAttemptResult::new(attempt, receipt),
+            source_freshness,
+        }));
     }
     let task = coordinator.get_agent_task(assignment_id, Some(observation_limit)).await
         .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
@@ -89,6 +97,7 @@ pub(super) async fn handle_get_agent_task(
     coordinator
         .emit_terminal_metrics_from_snapshot(&task, &turn.session_telemetry);
     let mut result = GetAgentTaskResult {
+        source_freshness: SourceFreshness::observe(&invocation, task.receipt.as_ref()).await,
         task,
         bootstrap_recovery: None,
     };
@@ -106,7 +115,7 @@ pub(super) async fn handle_get_agent_task(
             && session
                 .try_register_tool_artifact_origin(
                     artifact_id.clone(),
-                    call_id,
+                    call_id.clone(),
                     canonical.exact_bytes,
                     canonical.sha256.clone(),
                 )
@@ -160,6 +169,8 @@ struct GetAgentTaskArgs {
 pub(super) struct GetAgentTaskResult {
     pub(super) task: AgentTask,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source_freshness: Option<SourceFreshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bootstrap_recovery: Option<JsonValue>,
 }
 
@@ -194,4 +205,23 @@ impl ToolOutput for GetAgentTaskResult {
     }
 }
 
-impl_json_output!(AgentAttemptResult, GET_AGENT_TASK_TOOL);
+/// Keep the live observation beside the immutable seal, never inside it.
+#[derive(Serialize)]
+struct ExactAttempt {
+    #[serde(flatten)]
+    result: AgentAttemptResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_freshness: Option<SourceFreshness>,
+}
+
+impl ToolOutput for ExactAttempt {
+    json_output_methods!(GET_AGENT_TASK_TOOL, Some(true));
+
+    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
+        tool_output_projection_metadata(self, true)
+    }
+
+    fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
+        canonical_task_json(self)
+    }
+}

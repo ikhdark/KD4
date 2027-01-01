@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "platforms": {
+    "win_amd64": {
+      "LICENSE": "aa5e89edcbbd01fc3fb188a527d8bdc0da5812305cab220c84348c14ea427288",
+      "NOTICE": "64541dbe12710b644dad590600b923d78af8a7cebc2fcb21fc5d6884dc7e636a",
+      "bin/codex-code-mode-host.exe": "45cfcda01a055edb97e0ee30ba0ed07a95cf45695d5437e7b29e86297ae526ea",
+      "bin/codex.exe": "d82e878299e3d7dc06c2badc55772bf629b464fc06537fa35817fe48ff63debc",
+      "codex-package.json": "23799485090efbd9b72163969fdabc278f44a7d022eebb41acc9751263ff3faf",
+      "codex-path/rg.exe": "0a65dbf0fc5352cbecb300fab2668c0e0de0a851b20fd2437ed31f4a55d1a0c9"
+    },
+    "win_arm64": {
+      "LICENSE": "aa5e89edcbbd01fc3fb188a527d8bdc0da5812305cab220c84348c14ea427288",
+      "NOTICE": "64541dbe12710b644dad590600b923d78af8a7cebc2fcb21fc5d6884dc7e636a",
+      "bin/codex-code-mode-host.exe": "0ef26c93e379ba54ba4d82ed37cfb15c7bea3253cc2ac837d99cebb52ab61217",
+      "bin/codex.exe": "508fed53e410b4c4200669b79ab19d39448cc035f6d4d63451ae9f2909b5196e",
+      "codex-package.json": "895acbcd84f92366ef995348c4975bb55ed226377b60f31990e6c4172698ad7c",
+      "codex-path/rg.exe": "225b8c561533ee739313c7e49a1ec696d3db4e2ae0dca66936875a578787ef51"
+    }
+  },
+  "runtimeVersion": "0.0.0a265342566609426"
+}

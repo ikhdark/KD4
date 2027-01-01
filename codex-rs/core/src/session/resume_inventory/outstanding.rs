@@ -17,7 +17,6 @@ const OMITTED_ROWS_RECOVERY: &str =
 pub(super) fn summarize_outstanding(
     filter: Option<&ResumeInventoryFilter>,
     total_operations: usize,
-    call_arguments: Vec<Value>,
     inventory: &mut Value,
 ) {
     let operations = inventory["operations"].as_array().into_iter().flatten()
@@ -34,8 +33,9 @@ pub(super) fn summarize_outstanding(
             "recorded_status": record["recorded_status"],
         })).collect::<Vec<_>>();
     let invocations = inventory["unresolved_invocations"].as_array().into_iter().flatten()
-        .enumerate().take(32).map(|(index, _)| json!({
+        .enumerate().take(32).map(|(index, record)| json!({
             "pointer": format!("/unresolved_invocations/{index}"),
+            "occurrence": record["occurrence"],
         })).collect::<Vec<_>>();
     let owners = inventory["current_process_owner"].as_array().into_iter().flatten()
         .enumerate().filter(|(_, owner)| owner["status"] != ObservationStatus::Exited.as_str())
@@ -84,13 +84,51 @@ pub(super) fn summarize_outstanding(
         "current_process_owner": owners, "limit_per_group": 32,
         "recovery": OMITTED_ROWS_RECOVERY,
     });
-    if !call_arguments.is_empty() {
-        inventory["outstanding"]["call_arguments"] = json!(call_arguments.iter().enumerate().take(8)
+    if let Some(call_arguments) = inventory["call_arguments"].as_array() {
+        let preview = json!(call_arguments.iter().enumerate().take(8)
             .map(|(index, record)| json!({
                 "pointer": format!("/call_arguments/{index}/arguments"),
-                "call_id": record["call_id"], "name": record["name"],
+                "call_id": record["call_id"], "name": record["name"], "occurrence": record["occurrence"],
                 "bytes": record["bytes"], "sha256": record["sha256"],
             })).collect::<Vec<_>>());
-        inventory["call_arguments"] = Value::Array(call_arguments);
+        inventory["outstanding"]["call_arguments"] = preview;
+    }
+}
+
+// Normal snapshots still expose all detail at the original pointers. A very
+// long ID, error or receipt must not let a small row count swamp /outstanding.
+pub(super) fn bound_summary(summary: &mut Value) {
+    use crate::tools::context::encoded_size_at_most;
+    const LIMIT: usize = 24 * 1024;
+    if encoded_size_at_most(summary, LIMIT).is_some() {
+        return;
+    }
+    // Keep a prefix in every group and hash omitted details for repeated
+    // status detection. The fixed envelope and seven groups fit even when
+    // selection carries long multibyte IDs.
+    for group in ["operations", "current_process_owner", "retained_evidence",
+        "recent_terminal_operations", "call_arguments", "unresolved_invocations", "work_graph"]
+    {
+        let Some(value) = summary.get_mut(group) else { continue };
+        if encoded_size_at_most(value, 2_560).is_some() {
+            continue;
+        }
+        let digest = crate::tool_history::sha256(value.to_string().as_bytes());
+        if let Some(rows) = value.as_array_mut() {
+            let mut remaining = 2_560;
+            let mut count = 0;
+            for row in rows.iter() {
+                let Some(bytes) = encoded_size_at_most(row, remaining) else { break };
+                remaining = remaining.saturating_sub(bytes + 1);
+                count += 1;
+            }
+            if count == 0 {
+                rows[0] = json!({"pointer":rows[0]["pointer"]});
+            }
+            rows.truncate(count.max(1));
+        } else {
+            *value = json!({"pointer":"/work_graph"});
+        }
+        summary["abridged_groups"][group] = digest.into();
     }
 }

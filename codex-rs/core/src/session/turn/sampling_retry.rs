@@ -1,5 +1,7 @@
 //! Owns repeating one logical sampling request until an attempt settles it.
 
+mod interruption;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -121,6 +123,9 @@ pub(super) fn run_sampling_request<'a>(
         // still rebuild while ordinary tool continuations reuse the same registry.
         *prebuilt_router = Some(Arc::clone(&router));
         drop(router_preparation_guard);
+        if step_context.needs_plugin_router() {
+            *world_state = sess.record_step_world_state_if_changed(&step_context).await?;
+        }
         record_tool_search_sources(&sess, &turn_context, &router).await?;
         let prepared_input = prepare_input.await?;
         let mut prepared_history = prepared_input.history_extent();
@@ -336,10 +341,21 @@ pub(super) fn run_sampling_request<'a>(
                     // Keep its snapshot, but do not resend after a reset or login.
                     if attempt_progress.response_started {
                         client_session.replace_websocket_for_recovery();
-                        return Err(response_stream_failure(
+                        let error = response_stream_failure(
                             CodexErr::UsageLimitReached(e),
                             attempt_progress.response_started,
-                        ));
+                        );
+                        interruption::record(
+                            &sess,
+                            &turn_context,
+                            &retry_state,
+                            &error,
+                            outer_attempt_ordinal,
+                            &attempt_progress,
+                            /*client_only_interruption*/ false,
+                        )
+                        .await;
+                        return Err(error);
                     }
                     // An account switch or limit reset makes the same request
                     // succeed; it does not spend the stream retry budget.
@@ -361,22 +377,24 @@ pub(super) fn run_sampling_request<'a>(
 
             if let Some(err) = err {
                 if !err.is_retryable() {
+                    interruption::record(
+                        &sess,
+                        &turn_context,
+                        &retry_state,
+                        &err,
+                        outer_attempt_ordinal,
+                        &attempt_progress,
+                        /*client_only_interruption*/ false,
+                    )
+                    .await;
                     return Err(err);
                 }
 
-                // Keep the interrupted attempt attributable, but never infer
-                // non-dispatch from an empty output stream or a client-only catalog.
-                if err.is_response_connection_interrupted()
+                let client_only_interruption = err.is_response_connection_interrupted()
                     && !attempt_progress.accepted_output
                     && !attempt_progress.provider_action_possible
                     && client_session.request_may_have_been_dispatched()
-                    && client_session.client_executed_tools_only()
-                {
-                    sess.record_diagnostic("client_only_stream_interrupted", serde_json::json!({
-                        "turn_id":turn_context.sub_id, "response_id":attempt_progress.response_id,
-                        "attempt":outer_attempt_ordinal, "usage":"unconfirmed"
-                    })).await;
-                }
+                    && client_session.client_executed_tools_only();
                 let retry_result = handle_retryable_response_stream_error(
                     &mut retry_state,
                     max_retries,
@@ -388,7 +406,19 @@ pub(super) fn run_sampling_request<'a>(
                     &cancellation_token,
                 )
                 .await;
-                retry_result?;
+                if let Err(error) = retry_result {
+                    interruption::record(
+                        &sess,
+                        &turn_context,
+                        &retry_state,
+                        &error,
+                        outer_attempt_ordinal,
+                        &attempt_progress,
+                        client_only_interruption,
+                    )
+                    .await;
+                    return Err(error);
+                }
             }
             turn_context.turn_timing_state.record_sampling_retry();
             outer_attempt_ordinal = outer_attempt_ordinal.saturating_add(1);

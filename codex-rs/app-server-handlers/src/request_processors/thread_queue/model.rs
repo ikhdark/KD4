@@ -1,3 +1,5 @@
+//! Owns the versioned queue payload, retained identities and client projections.
+
 use super::queue_error;
 use super::validate_queue_submission_content;
 use super::validate_queue_text_spans;
@@ -37,6 +39,7 @@ impl Default for Queue {
             revision: 0,
             submissions: Vec::new(),
             paused: false,
+            manual_only: Vec::new(),
             pending_start: None,
             pending_steer: None,
             accepted: Vec::new(),
@@ -49,6 +52,13 @@ impl Default for Queue {
 }
 
 impl Queue {
+    pub(super) fn pause_unconfirmed(&mut self, submission_id: String) {
+        self.paused = true;
+        if !self.manual_only.contains(&submission_id) {
+            self.manual_only.push(submission_id);
+        }
+    }
+
     pub(super) fn encode_with_budget(
         &mut self,
         max_bytes: usize,
@@ -586,6 +596,10 @@ pub(super) struct Queue {
     pub(super) revision: u64,
     pub(super) submissions: Vec<QueueContent<QueuedSubmission>>,
     pub(super) paused: bool,
+    // A manual start of another entry may resume the queue. An unresolved
+    // handoff still cannot use an origin retained by a different process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) manual_only: Vec<String>,
     pub(super) pending_start: Option<PendingStart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_steer: Option<PendingSteer>,

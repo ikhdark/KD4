@@ -4,6 +4,7 @@ mod lifecycle_notifications;
 mod token_usage;
 
 use crate::protocol::v2::CodexErrorInfo;
+use crate::protocol::v2::ReplayDisposition;
 use crate::protocol::v2::SurfacedToolResult;
 use crate::protocol::v2::ThreadItem;
 use crate::protocol::v2::TurnStatus;
@@ -254,6 +255,11 @@ pub enum TurnItemsView {
 pub struct TurnError {
     pub message: String,
     pub codex_error_info: Option<CodexErrorInfo>,
+    /// Whether the original generation must not be resent, independent of the
+    /// error cause. Absence (including older servers) is not replay authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub replay_disposition: Option<ReplayDisposition>,
     #[serde(default)]
     pub additional_details: Option<String>,
 }

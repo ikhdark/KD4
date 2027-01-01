@@ -23,6 +23,8 @@ const OFFLINE_TURN: &str = concat!(
     "Exit 0: the turn completed. Exit 3: it ended otherwise, see /end; set exit_code:3 for an intended refusal. Exit 1: it could not run. ",
     "Tools really run in DIR without a sandbox, so give a disposable folder. ",
     "A recorded rollout .jsonl as SCRIPT with --turn ID replays recorded tool results until the first request that differs, see /recording/first_difference. It repeats no file changes, so it cannot exercise gates that depend on them. ",
+    "For a recorded turn only, --refuse-call CALL_ID with --tools recorded substitutes one refusal. ",
+    "Check /recording/counterfactual/applied before attributing a divergence to it. ",
     "Scripted replies show what the harness does, not what a model would choose.",
 );
 
@@ -35,7 +37,7 @@ pub fn evidence_helper_guidance(name: &str) -> Option<&'static str> {
 }
 pub(super) fn prototypes() -> serde_json::Value {
     serde_json::json!({
-        "query": "await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,limit?}) forwards remaining keys under query to inspect_files/query_structured. For accepted filters and limits, use resolve_tool('inspect_files',{operation:'query_structured'}) and read its .section('query_structured') if available. Returns pins:object keyed by source; groups,rows:arrays; matched,scanned,rows_omitted,malformed:numbers. feature_evidence checks delivery of group totals, not field semantics. Each locator addresses source bytes [byte_start,byte_end); hydrate with read_file or read_tool_output and recheck identity. Rollout timing objects can omit modelRequests and toolCalls; guard optional arrays before iteration or .length. Missing evidence is not a measured zero. Derived results never authorize edits.",
+        "query": "await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,limit?}) forwards remaining keys under query to inspect_files/query_structured. For accepted filters and limits, use resolve_tool('inspect_files',{operation:'query_structured'}) and read its .section('query_structured') if available. Returns pins:object keyed by source; groups,rows:arrays; matched,scanned,rows_omitted,malformed:numbers. Except for limit:0 (totals only), repeat with unchanged input plus continuation until null. Append rows at row_start; groups, top and errors are first-page only. rows_omitted counts all matches outside this page. feature_evidence checks delivery of group totals and row position, not field semantics. Each locator addresses source bytes [byte_start,byte_end); hydrate with read_file or read_tool_output and recheck identity. Rollout timing objects can omit modelRequests and toolCalls; guard optional arrays before iteration or .length. Missing evidence is not a measured zero. Derived results never authorize edits.",
         "workload": codex_verification::WORKLOAD_CONTRACT,
         "offline_turn": OFFLINE_TURN,
         "recorded": codex_verification::RECORDED_CONTRACT

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use codex_code_mode_protocol::host::EncodedFrame;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
 use codex_code_mode_protocol::host::RequestId;
@@ -66,7 +67,8 @@ impl HostPeer {
         // Overload receipts have a separate small byte budget, but still use
         // ordinary frame slots. They cannot exhaust reserved delivery room.
         match message {
-            HostToClient::Response { result: WireResult::Err { .. }, .. }
+            HostToClient::ControlStatus { .. }
+            | HostToClient::Response { result: WireResult::Err { .. }, .. }
             | HostToClient::InitialResponse { result: WireResult::Err { .. }, .. } => &self.failure_bytes,
             _ => &self.outgoing_bytes,
         }
@@ -156,8 +158,15 @@ impl HostPeer {
         })
     }
 
-    pub(crate) fn respond(&self, id: RequestId, result: Result<HostResponse, String>) {
-        let sent = self.send(HostToClient::Response { id, result: WireResult::from_result(result) });
+    pub(crate) fn respond(&self, id: RequestId, result: Result<HostResponse, HostRequestError>) {
+        let message = match result {
+            Ok(value) => HostToClient::Response { id, result: WireResult::Ok { value } },
+            Err(HostRequestError::Failed(message)) => {
+                HostToClient::Response { id, result: WireResult::Err { message } }
+            }
+            Err(HostRequestError::Status(status)) => HostToClient::ControlStatus { id, status },
+        };
+        let sent = self.send(message);
         self.handle_response_delivery(id, sent);
     }
 

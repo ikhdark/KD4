@@ -1,5 +1,8 @@
 //! KD4 item lifecycle, model-issued calls and independent nested receipts.
 
+#[path = "links.rs"]
+mod links;
+pub(super) use links::join_run_links;
 use super::*;
 
 #[derive(Default)]
@@ -75,6 +78,7 @@ impl Session {
                 self.facts["session_source"] = json!(id(&p["source"]));
             }
             "session_diagnostics" => {
+                links::diagnostic(at, &self.thread, p, report);
                 let link = &p["runtime_journal"];
                 if let Some(clock) = id(&link["clock_id"]) {
                     if id(&link["scope"]) != Some(self.thread.as_str()) {
@@ -167,6 +171,7 @@ impl Session {
                                 "modelRequestHistoryTruncated",
                             ],
                         );
+                        links::terminal(at, &self.thread, turn, timing, facts, report);
                         self.timing.terminal(at, &self.thread, turn, timing, report);
                     }
                 }

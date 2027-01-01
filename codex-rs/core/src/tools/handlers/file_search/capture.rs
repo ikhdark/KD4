@@ -21,15 +21,15 @@ enum CaptureRetention {
     Retained,
 }
 
-/// Retain every nonempty stream under its own exact artifact identity.
+/// Retain each nonempty stream or match projection under its own identity.
 pub(super) async fn retain_search_streams(
     invocation: &ToolInvocation,
-    stdout: Vec<u8>,
+    primary: (&str, Vec<u8>),
     stderr: Vec<u8>,
     complete: bool,
 ) -> Vec<serde_json::Value> {
     let mut captures = Vec::new();
-    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+    for (stream, bytes) in [primary, ("stderr", stderr)] {
         if !bytes.is_empty() {
             captures.push(retain_capture(invocation, stream, bytes, complete).await);
         }

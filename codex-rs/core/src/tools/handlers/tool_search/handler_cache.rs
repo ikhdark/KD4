@@ -234,6 +234,16 @@ fn tool_search_inventory_fingerprint(search_infos: &[ToolSearchInfo]) -> [u8; 32
         } else {
             hasher.update([0]);
         }
+        if let Some(description) = &search_info.entry.operation_description {
+            hasher.update([1]);
+            update_fingerprint_field(&mut hasher, description.as_bytes());
+        } else {
+            hasher.update([0]);
+        }
+        hasher.update(search_info.entry.source_labels.len().to_le_bytes());
+        for label in &search_info.entry.source_labels {
+            update_fingerprint_field(&mut hasher, label.as_bytes());
+        }
         for tool_name in &search_info.entry.tool_names {
             update_fingerprint_field(&mut hasher, tool_name.as_bytes());
         }

@@ -30,12 +30,12 @@ pub(super) fn resolve_retained_answer(
     mut admission: std::sync::MutexGuard<'_, super::super::CodeModePacketAdmission>,
     intent: CodeModeDeliveryIntent,
     recovery: Option<JsonValue>,
-    scope: Result<Option<crate::session::candidate::DeliveryScope>, String>,
+    scope: Option<crate::session::candidate::DeliveryScope>,
     delivery: Result<ValidatedDelivery, JsonValue>,
 ) -> Result<Option<ValidatedDelivery>, JsonValue> {
     let retained_answers = &mut admission.retained_answers;
     let stale = delivery.is_err() && retained_answers.get(&turn.sub_id).is_some_and(|retained| {
-        let same_scope = match (&retained.delivery.scope, scope.as_ref().ok().and_then(Option::as_ref)) {
+        let same_scope = match (&retained.delivery.scope, scope.as_ref()) {
             (None, None) => true,
             (Some(old), Some(current)) => old.matches(current),
             _ => false,

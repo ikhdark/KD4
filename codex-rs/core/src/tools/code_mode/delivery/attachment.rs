@@ -4,16 +4,35 @@ use codex_code_mode::CellId;
 use serde_json::Value as JsonValue;
 
 use crate::tools::context::FunctionToolOutput;
+use super::DeliveryDecision;
+use super::DeliveryFailure;
+use super::DeliveryHold;
 use super::DeliveryRefusal;
 use super::answer_text::ValidatedDelivery;
 
-pub(in crate::tools::code_mode) fn attach_delivery(
+pub(in crate::tools::code_mode) async fn attach_delivery(
     exec: &super::super::ExecContext,
     call_id: &str,
     cell_id: &CellId,
     output: &mut FunctionToolOutput,
-    decision: Result<Option<ValidatedDelivery>, JsonValue>,
+    decision: DeliveryDecision,
 ) {
+    let decision = match decision {
+        Ok(answer) => Ok(answer),
+        Err(DeliveryFailure::Refusal(reason)) => Err(reason),
+        Err(DeliveryFailure::Held(hold, prior)) => {
+            let reason = match hold {
+                DeliveryHold::Unsettled => super::NESTED_WORK_UNSETTLED.to_owned(),
+                DeliveryHold::Verification(gap) => gap.ask(&exec.session, &exec.turn).await,
+            };
+            Err(if let Some(mut refusal) = prior {
+                refusal["verification_gap"] = reason.into();
+                refusal
+            } else {
+                serde_json::json!({"category":DeliveryRefusal::VerificationGap, "reason":reason})
+            })
+        }
+    };
     attach_delivery_decision(exec, call_id, cell_id, output, decision);
     attach_sealed_receipt_handoff(output, &exec.turn);
 }
@@ -23,7 +42,7 @@ fn attach_delivery_decision(
     call_id: &str,
     cell_id: &CellId,
     output: &mut FunctionToolOutput,
-    decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
+    decision: Result<Option<ValidatedDelivery>, JsonValue>,
 ) {
     let refusal = match decision {
         Ok(None) => return,

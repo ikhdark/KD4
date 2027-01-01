@@ -3,6 +3,9 @@
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
+use crate::history_gap::HistoryGap;
 use codex_protocol::protocol::RolloutItem;
 
 pub(super) const RECONSTRUCTION_NOTICE_ID_BASE: &str = "msg_rollout_gap";
@@ -22,20 +25,32 @@ pub fn is_rollout_reconstruction_notice(item: &codex_protocol::models::ResponseI
 /// Consumers that cannot represent partial source integrity must fail explicitly,
 /// not project a surviving terminal boundary as a complete history.
 pub fn ensure_rollout_source_integrity(items: &[RolloutItem]) -> std::io::Result<()> {
-    let partial = items.iter().any(|item| match item {
-        RolloutItem::ResponseItem(item) => is_rollout_reconstruction_notice(item),
+    let notice = items.iter().rev().find_map(|item| match item {
+        RolloutItem::ResponseItem(item) if is_rollout_reconstruction_notice(item) => Some(item),
         RolloutItem::Compacted(item) => item
             .replacement_history
             .iter()
-            .any(is_rollout_reconstruction_notice),
-        _ => false,
+            .rev()
+            .find(|item| is_rollout_reconstruction_notice(item)),
+        _ => None,
     });
-    if partial {
-        Err(IoError::new(
-            ErrorKind::InvalidData,
-            "rollout history has known reconstruction gaps; partial source integrity cannot be represented by this API view",
-        ))
-    } else {
-        Ok(())
+    let Some(notice) = notice else { return Ok(()) };
+    const REFUSAL: &str = "rollout history has known reconstruction gaps; partial source integrity cannot be represented by this API view";
+    Err(IoError::new(ErrorKind::InvalidData, match notice_gap(notice) {
+        Some(gap) => format!("{REFUSAL}; {gap}"),
+        None => REFUSAL.to_owned(),
+    }))
+}
+
+// Checkpointed and caller-supplied notices are untrusted. Never echo their
+// text. Only reserialize the closed, bounded schema. An older or damaged
+// notice still refuses the view even when it has no usable details.
+fn notice_gap(notice: &ResponseItem) -> Option<HistoryGap> {
+    let ResponseItem::Message { content, .. } = notice else { return None };
+    let [ContentItem::InputText { text }] = content.as_slice() else { return None };
+    if text.len() > 2048 {
+        return None;
     }
+    let detail = text.strip_suffix("\n</rollout_reconstruction_gap>")?.rsplit_once('\n')?.1;
+    serde_json::from_str(detail).ok()
 }

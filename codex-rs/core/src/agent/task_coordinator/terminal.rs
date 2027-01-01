@@ -62,21 +62,12 @@ impl AgentTaskCoordinator {
         expected_attempt_id: Option<AttemptId>,
         reason: String,
     ) -> StoreResult<AgentReceipt> {
-        let result = self.required_store()?
+        self.required_store()?
             .abandon_agent_task_checked(actor, assignment_id, expected_attempt_id, reason)
-            .await;
-        match &result {
-            Ok(receipt) => self.forget_attempt_writes(receipt.attempt_id),
-            Err(StoreError::AttemptSealed(attempt_id)) => self.forget_attempt_writes(*attempt_id),
-            Err(_) => {}
-        }
-        result
+            .await
     }
 
-    // Terminal metrics may precede a durable seal. Never retire a ledger
-    // solely on a live status or while a failed seal can still be retried.
     fn mark_receipt_sealed(&self, receipt: &AgentReceipt) {
-        self.forget_attempt_writes(receipt.attempt_id);
         self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
     }
 
@@ -516,7 +507,6 @@ impl AgentTaskCoordinator {
             )
             .await?;
         if let NonproductiveRecovery::Recovered(receipt) = &recovery {
-            self.forget_attempt_writes(receipt.attempt_id);
             self.mark_attempt_abandoned(receipt.assignment_id, receipt.attempt_id);
         } else if store.has_retained_terminal_outcome(observed.attempt_id).await?
             || self.live_terminal_dispatch_pending(observed.attempt_id)
@@ -568,7 +558,7 @@ impl AgentTaskCoordinator {
         }
         let store = self.required_store()?;
         let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-        if self.retire_settled_attempt_writes(&binding, &task) {
+        if Self::attempt_settled(&binding, &task) {
             if task.current_attempt.attempt_id == binding.attempt_id
                 && let Some(publication) = host_completion.as_mut()
             {
@@ -649,7 +639,6 @@ impl AgentTaskCoordinator {
             blockers: vec![NO_VALID_RECEIPT.to_string()],
             risks: Vec::new(),
             next_action: Some(missing_receipt_next_action(&binding)),
-            host_written_paths: None,
             host_layouts: Default::default(),
         };
         let result = if let Some(publication) = host_completion {
@@ -666,7 +655,7 @@ impl AgentTaskCoordinator {
             }
             Err(error) => {
                 let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-                if self.retire_settled_attempt_writes(&binding, &task) {
+                if Self::attempt_settled(&binding, &task) {
                     self.mark_task_inactive(binding.assignment_id, binding.attempt_id);
                     Ok(TerminalRecovery::SettledOrPending)
                 } else {
@@ -676,14 +665,10 @@ impl AgentTaskCoordinator {
         }
     }
 
-    fn retire_settled_attempt_writes(&self, binding: &AgentTaskBinding, task: &AgentTask) -> bool {
-        let settled = task.current_attempt.attempt_id != binding.attempt_id
+    fn attempt_settled(binding: &AgentTaskBinding, task: &AgentTask) -> bool {
+        task.current_attempt.attempt_id != binding.attempt_id
             || task.receipt.is_some()
-            || task.current_attempt.state.is_terminal();
-        if settled {
-            self.forget_attempt_writes(binding.attempt_id);
-        }
-        settled
+            || task.current_attempt.state.is_terminal()
     }
 }
 

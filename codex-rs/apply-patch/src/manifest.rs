@@ -379,7 +379,7 @@ impl PatchManifest {
     }
 
     pub fn reject(&mut self, error: &ApplyPatchError) {
-        if let ApplyPatchError::PreflightRejected { error, rejected } = error {
+        if let ApplyPatchError::PreflightRejected { error, rejected, .. } = error {
             self.reject(error);
             for endpoint in rejected {
                 self.reject_preflight(endpoint);

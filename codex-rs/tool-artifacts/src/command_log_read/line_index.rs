@@ -151,8 +151,20 @@ pub(super) fn check_read_cancellation(cancellation: Option<&CancellationToken>) 
 }
 
 pub(super) struct CommandLogReader<'a> {
-    pub(super) file: &'a File,
-    pub(super) cancellation: Option<&'a CancellationToken>,
+    file: &'a File,
+    cancellation: Option<&'a CancellationToken>,
+    pipe: Option<&'a crate::command_log::PipeView>,
+    position: u64,
+}
+
+impl<'a> CommandLogReader<'a> {
+    pub(super) fn new(
+        file: &'a File,
+        cancellation: Option<&'a CancellationToken>,
+        pipe: Option<&'a crate::command_log::PipeView>,
+    ) -> Self {
+        Self { file, cancellation, pipe, position: 0 }
+    }
 }
 
 impl Read for CommandLogReader<'_> {
@@ -160,6 +172,11 @@ impl Read for CommandLogReader<'_> {
         check_read_cancellation(self.cancellation)?;
         // An OS read already in progress cannot be interrupted here.
         let count = if self.cancellation.is_some() { buf.len().min(64 * 1024) } else { buf.len() };
+        if let Some(pipe) = self.pipe {
+            let read = pipe.read_at(self.file, self.position, &mut buf[..count])?;
+            self.position += read as u64;
+            return Ok(read);
+        }
         self.file.read(&mut buf[..count])
     }
 }
@@ -167,6 +184,14 @@ impl Read for CommandLogReader<'_> {
 impl Seek for CommandLogReader<'_> {
     fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
         check_read_cancellation(self.cancellation)?;
+        if let Some(pipe) = self.pipe {
+            self.position = match from {
+                SeekFrom::Start(start) => Some(start),
+                SeekFrom::End(delta) => pipe.bytes().checked_add_signed(delta),
+                SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            }.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            return Ok(self.position);
+        }
         self.file.seek(from)
     }
 }
@@ -181,7 +206,7 @@ pub(super) fn position_command_jsonl_reader<'a>(
     let (mut row, mut offset) = index.before(start_row);
     let mut stride = LineCheckpointStride::new(length);
     stride.resume(offset);
-    let mut reader = BufReader::new(CommandLogReader { file, cancellation });
+    let mut reader = BufReader::new(CommandLogReader::new(file, cancellation, None));
     reader.seek(SeekFrom::Start(offset))?;
     while row < start_row {
         check_read_cancellation(cancellation)?;

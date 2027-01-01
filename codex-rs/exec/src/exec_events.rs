@@ -145,6 +145,14 @@ pub struct ItemUpdatedEvent {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 pub struct ThreadErrorEvent {
     pub message: String,
+    /// Underlying cause in app-server v2 format, not replay advice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_error_info: Option<codex_app_server_protocol_types::CodexErrorInfo>,
+    /// Applies to the original generation. Absence does not authorize a resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub replay_disposition: Option<codex_app_server_protocol_types::ReplayDisposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

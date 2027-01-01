@@ -13,6 +13,7 @@ mod network;
 mod output;
 mod names;
 mod packages;
+mod page;
 mod requests;
 mod powershell_module;
 mod program;
@@ -32,22 +33,24 @@ pub use edit::Layout;
 pub use edit::Recorded;
 pub use command::Programs;
 pub use launch::Surroundings;
+pub use page::has_script;
 pub use visit::Visit;
 pub use writes::named_code;
 
+use crate::ledger::ExpectedCase;
 use command::Command;
 use command::Outcome;
 use command::Process;
 use judge::Case;
-use judge::Found;
-use judge::newest_runs;
 use launch::Code;
 use launch::Ends;
 use launch::Launch;
 use launch::Run;
 use network::Network;
-use program::Program;
 use program::Sources;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
@@ -61,6 +64,20 @@ use std::time::SystemTime;
 /// More commands that run something than any session starts between a last edit and its answer.
 const MAX_COMMANDS: usize = 1024;
 
+fn next_occurrence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+// Preserve a comparable launch after the job owner releases the environment, never its values.
+// An agent can recheck what another one ran. Only the id of the thread differs between them.
+fn environment_sha256(around: &Surroundings) -> String {
+    let is_shared = |name: &str| !name.eq_ignore_ascii_case(codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR);
+    let ordered = around.environment.iter().filter(|(name, _)| is_shared(name)).collect::<BTreeMap<_, _>>();
+    hex::encode(Sha256::digest(serde_json::json!(ordered).to_string()))
+}
+
 /// How a command ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum End {
@@ -71,7 +88,8 @@ pub enum End {
 }
 
 /// Why a command does not count for a file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", content = "code", rename_all = "snake_case")]
 pub enum Miss {
     /// It ran the code from before the last edit.
     Outdated,
@@ -93,7 +111,7 @@ pub enum Miss {
 }
 
 /// How a run is linked to a file. Neither shows that it reached the changed lines.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
     /// The program loaded the file itself.
@@ -102,13 +120,48 @@ pub enum Evidence {
     BuiltFrom,
 }
 
-/// A changed file and the newest run that covers it.
-#[derive(Clone, Debug)]
+/// A process can run several scripts and serve several distinct requests. Neither a
+/// Windows PID nor the coarse process start time identifies such an observation.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+pub struct Occurrence {
+    domain: String,
+    sequence: u64,
+    command: u64,
+    process: usize,
+    entry: usize,
+}
+
+/// One source link, not a claim that the requested result was demonstrated.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct Ran {
     pub path: PathBuf,
     pub command: String,
     pub started: SystemTime,
     pub evidence: Evidence,
+    pub observed: SystemTime,
+    pub occurrence: Occurrence,
+    pub case_sha256: String,
+    pub failure: Option<Miss>,
+    pub linked_path: Option<PathBuf>,
+    /// Bound by the candidate owner to the source it assessed. None for a deletion.
+    pub source_sha256: Option<String>,
+    pub layout_origin: Option<String>,
+    call: Option<String>,
+}
+
+impl Ran {
+    pub fn owner(&self) -> Option<(&str, &str)> {
+        self.call.as_deref()?.split_once('/')
+    }
+
+    pub fn covers(&self) -> bool {
+        // A response and the server's eventual exit are independent observations.
+        matches!(self.failure, None | Some(Miss::ServerExit(_)))
+    }
+
+    pub fn order(&self) -> (SystemTime, &Occurrence) {
+        (self.observed, &self.occurrence)
+    }
 }
 
 /// A changed file that no run covers.
@@ -121,10 +174,8 @@ pub struct NotRun {
 
 #[derive(Default)]
 pub struct Judgement {
-    pub ran: Vec<Ran>,
+    pub outcomes: Vec<Ran>,
     pub not_run: Vec<NotRun>,
-    /// The newest run of a covered file and how it failed after an earlier one had passed.
-    pub failed_last: Option<(String, Miss)>,
 }
 
 /// The commands of a session and its agents, in the order of their start. Its functions read
@@ -134,6 +185,8 @@ pub struct Runs {
     commands: Mutex<VecDeque<Command>>,
     network: Mutex<Network>,
     sources: Mutex<Sources>,
+    /// What the browser of a tool shows, if its server keeps that up to date.
+    open_page: Mutex<Option<visit::Target>>,
 }
 
 impl Surroundings {
@@ -143,6 +196,9 @@ impl Surroundings {
 }
 
 impl Runs {
+    pub fn call_key(thread: codex_protocol::ThreadId, call_id: &str) -> String {
+        format!("{thread}/{call_id}")
+    }
     fn commands(&self) -> MutexGuard<'_, VecDeque<Command>> {
         self.commands.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -157,9 +213,11 @@ impl Runs {
         }
     }
 
-    pub fn launched(&self, call: String, surroundings: Surroundings) {
+    pub fn launched(&self, call: String, surroundings: Surroundings, case: Option<ExpectedCase>) {
         self.observe_network();
-        self.push(Command::new(Some(call), surroundings));
+        let mut command = Command::new(Some(call), surroundings);
+        command.workload = case;
+        self.push(command);
     }
 
     pub fn watch(&self, call: &str, programs: Programs) {
@@ -204,11 +262,19 @@ impl Runs {
         }
     }
 
-    pub fn ended(&self, call: &str, text: &str, end: End, expected: i32, output: &str, changed: Vec<PathBuf>) {
+    pub fn ended(
+        &self, call: &str, text: &str, end: End, expected_case: Option<ExpectedCase>,
+        output: &str, changed: Vec<PathBuf>,
+    ) {
         let now = SystemTime::now();
         self.collect(Some(call));
-        let Some(around) = self.commands().iter().find(|command| command.is(call))
-            .map(|command| Arc::clone(&command.surroundings)) else { return };
+        let Some((around, workload)) = self.commands().iter().find(|command| command.is(call))
+            .map(|command| (Arc::clone(&command.surroundings), command.workload)) else { return };
+        let end = if workload.is_some() && workload != expected_case {
+            End::Stopped
+        } else {
+            end
+        };
         let wholes = if end == End::Passed && !changed.is_empty() {
             copies::wholes(&around.edited, &changed)
         } else {
@@ -227,7 +293,8 @@ impl Runs {
         let Some(command) = commands.iter_mut().find(|c| c.is(call) && c.end.is_none()) else { return };
         command.wholes = wholes;
         command.reads(output);
-        command.ends(now, end, expected);
+        command.workload = workload.or(expected_case);
+        command.ends(now, end, expected_case.map_or(0, |case| case.exit));
         let visits = command.take_visits();
         drop(commands);
         if !visits.is_empty() {
@@ -241,16 +308,7 @@ impl Runs {
         }
     }
 
-    /// Native repeats already have an exact executable and an observed exit, not a shell to infer it from.
-    pub fn repeated(&self, started: SystemTime, program: &Path, text: String, end: End) {
-        if end == End::Stopped {
-            return;
-        }
-        let code = Code::Program(Program::at(program.to_path_buf()));
-        self.record(started, program, text, code, end);
-    }
-
-    /// External observations (a repeat or a browser tool) have no job id.
+    /// Browser-tool observations have no job id.
     fn record(&self, started: SystemTime, file: &Path, text: String, code: Code, end: End) {
         let mut command = Command::new(None, Surroundings::empty());
         command.at = started;
@@ -284,22 +342,25 @@ impl Runs {
         let loadable = edits.iter().filter(|edit| !edit.is_compiled() && !edit.deleted);
         let names: BTreeSet<String> =
             loadable.filter_map(|edit| Some(edit.path.file_name()?.to_string_lossy().into_owned())).collect();
-        let mut case = Case { commands, runs: &runs, sources, names };
+        let mut case = Case::new(commands, &runs, sources, names);
         let mut judgement = Judgement::default();
         for mut edit in edits {
             // The layout of a source changes nothing that it does.
             if let Some(before) = edit.before && commands.iter().any(|command| command.formatted_at(edit.at)) {
                 edit.at = before;
             }
-            let Found { run, nearest } = newest_runs(&edit, &mut case);
-            let Some(ran) = run.or_else(|| run_as_part(&edit, &mut case)) else {
-                judgement.not_run.push(NotRun { edit, nearest });
-                continue;
-            };
-            judgement.ran.push(ran);
-            if let Some((text, miss @ (Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::ServerExit(_)))) = nearest {
-                judgement.failed_last.get_or_insert((text, miss));
+            let mut found = linked_runs(&edit, &mut case);
+            for whole in generated(&edit, &case) {
+                for mut ran in linked_runs(&whole, &mut case).outcomes {
+                    ran.linked_path = Some(ran.path);
+                    ran.path = edit.path.clone();
+                    found.outcomes.push(ran);
+                }
             }
+            if !found.outcomes.iter().any(Ran::covers) {
+                judgement.not_run.push(NotRun { edit, nearest: found.nearest });
+            }
+            judgement.outcomes.extend(found.outcomes);
         }
         judgement
     }
@@ -317,18 +378,83 @@ impl Command {
 
 /// A generated file can stand for a source only if it actually contained the code
 /// and a subsequent program ran that file.
-fn run_as_part(edit: &Edit, case: &mut Case<'_>) -> Option<Ran> {
+fn generated(edit: &Edit, case: &Case<'_>) -> Vec<Edit> {
     let mut generated = Vec::new();
     for command in case.commands.iter().filter(|command| command.at >= edit.at) {
         for (key, path) in &command.wholes {
-            if *key == edit.key {
-                let whole = Edit::of_file(path.clone(), None);
-                if command.end.is_some_and(|(end, _)| whole.at <= end) {
-                    generated.push(whole);
-                }
+            if *key == edit.key && let Some(whole) = path.whole(edit)
+                && command.end.is_some_and(|(end, _)| whole.at <= end)
+            {
+                generated.push(whole);
             }
         }
     }
-    let ran = generated.iter().find_map(|whole| newest_runs(whole, case).run)?;
-    Some(Ran { path: edit.path.clone(), ..ran })
+    generated
+}
+
+#[derive(Default)]
+struct Found {
+    outcomes: Vec<Ran>,
+    nearest: Option<(String, Miss)>,
+}
+
+/// Keep the nearest hint for a missing run separately from actual linked outcomes.
+/// A hint, or even a success on another case, cannot erase a failure.
+fn linked_runs(edit: &Edit, case: &mut Case<'_>) -> Found {
+    let mut found = Found::default();
+    for started in case.runs.iter().rev() {
+        let launch = &started.process.launch;
+        let copies = launch.copies.get(&edit.key).into_iter().flatten().filter_map(|copy| copy.of(edit)).collect::<Vec<_>>();
+        for (entry, run) in launch.runs.iter().enumerate().rev() {
+            for file in std::iter::once(edit).chain(&copies) {
+                let failure = match started.shows(run, file, case) {
+                    Some(Ok(())) => match started.command.outcome(started.process) {
+                        Outcome::Failed(code) => Some(Miss::ServerExit(code)),
+                        _ => None,
+                    },
+                    Some(Err(miss)) => {
+                        if found.nearest.as_ref().is_none_or(|(_, seen)| judge::hint(*seen) < judge::hint(miss)) {
+                            found.nearest = Some((run.text.clone(), miss));
+                        }
+                        match miss {
+                            Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::ServerExit(_) => Some(miss),
+                            _ => continue,
+                        }
+                    }
+                    None => continue,
+                };
+                let details = &started.process.details;
+                let occurrence = Occurrence {
+                    domain: codex_protocol::timing::process_clock_domain_id().to_owned(),
+                    sequence: started.occurrence(),
+                    command: started.command.occurrence,
+                    process: started.index,
+                    entry,
+                };
+                // The image names the program, however its command spelled it.
+                let invocation = serde_json::json!([
+                    details.image.as_os_str().as_encoded_bytes(), details.folder.as_os_str().as_encoded_bytes(),
+                    details.argv.get(1..), started.command.environment_sha256, started.command.expected,
+                    started.command.workload.map(|workload| workload.case), entry, started.visitor_key(),
+                ]);
+                let built = edit.is_compiled() && matches!(run.code, Code::Program(_) | Code::Built { .. });
+                found.outcomes.push(Ran {
+                    path: edit.path.clone(),
+                    command: run.text.clone(),
+                    started: details.started,
+                    observed: started.at(),
+                    evidence: if built { Evidence::BuiltFrom } else { Evidence::Loads },
+                    occurrence,
+                    case_sha256: hex::encode(Sha256::digest(invocation.to_string())),
+                    call: started.command.call.clone(),
+                    failure,
+                    linked_path: (edit.path != file.path).then(|| file.path.clone()),
+                    source_sha256: None,
+                    layout_origin: None,
+                });
+                break;
+            }
+        }
+    }
+    found
 }

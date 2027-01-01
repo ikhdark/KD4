@@ -6,7 +6,7 @@ use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{HistoricalAuthenticity, ToolOutputArtifactId, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
+use super::{HistoricalAuthenticity, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 
 mod byte_ranges;
 mod capture_status;
@@ -41,7 +41,11 @@ struct FinishedLog<'a> {
     cancellation: Option<&'a CancellationToken>,
 }
 
-impl FinishedLog<'_> {
+impl<'a> FinishedLog<'a> {
+    fn reader(self) -> CommandLogReader<'a> {
+        CommandLogReader::new(self.file, self.cancellation, self.capture.pipe.as_ref())
+    }
+
     fn check_cancelled(&self) -> Result<(), super::ReadToolOutputError> {
         check_read_cancellation(self.cancellation).map_err(io_error)
     }
@@ -81,7 +85,7 @@ pub async fn read_command_log_with_origin(
     selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<(serde_json::Value, Option<String>)>, super::ReadToolOutputError> {
-    let id = ToolOutputArtifactId::parse_canonical(artifact_id)
+    let (id, stream) = crate::command_log::parse_handle(artifact_id)
         .ok_or(super::ReadToolOutputError::InvalidArtifactId)?;
     let cancellation = cancellation.cloned();
     let path = home.join("command-output").join(thread_id).join(format!("{id}.log"));
@@ -91,10 +95,13 @@ pub async fn read_command_log_with_origin(
     tokio::task::spawn_blocking(move || {
         let cancellation = cancellation.as_ref();
         check_read_cancellation(cancellation).map_err(io_error)?;
-        let Some((file, capture)) = read_capture_status(&path, &thread_id, &artifact_id)? else {
+        let Some((file, capture)) = read_capture_status(
+            &path, &thread_id, &id.to_string(), stream.as_ref(), cancellation,
+        )? else {
+            if stream.is_some() { return Err(super::ReadToolOutputError::Expired); }
             return Ok(None);
         };
-        let identity = if capture.write_excluded() && selectors.iter().any(|selector| matches!(
+        let identity = if stream.is_none() && capture.write_excluded() && selectors.iter().any(|selector| matches!(
             selector,
             ToolOutputSelector::Lines { .. } | ToolOutputSelector::Structured {
                 format: crate::structured::Format::Jsonl, ..
@@ -151,7 +158,7 @@ pub async fn read_command_log_with_origin(
         }
         let line_identity = log.identity.filter(|_| !ranges.is_empty() && remaining != 0);
         let mut reader = (remaining != 0 && (!ranges.is_empty() || !byte_ranges.is_empty()))
-            .then(|| BufReader::new(CommandLogReader { file: &file, cancellation }));
+            .then(|| BufReader::new(log.reader()));
         let line_index = deliver_lines(
             ranges, &mut reader, line_identity, max_bytes, &mut remaining, &mut results,
         )?;

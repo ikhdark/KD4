@@ -146,7 +146,8 @@ impl McpConnectionManager {
         }
 
         let catalog = client
-            .current_catalog()
+            .settled_catalog()
+            .await
             .ok_or_else(|| anyhow!("MCP tool catalog for `{server}` is not current; no call was sent"))?;
         let contract = catalog
             .tools
@@ -184,15 +185,20 @@ impl McpConnectionManager {
             .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported output schema; no call was sent"))?;
         // Schema preparation can await a blocking worker. Do not send a call
         // under an approval checked against a catalog that has since changed.
-        if !client.current_catalog().is_some_and(|current| {
+        let contract_is_current = || client.current_catalog().is_some_and(|current| {
             Arc::ptr_eq(&current, &catalog)
                 || current.tools.iter().find(|entry| entry.tool.name == tool)
                     .is_some_and(|entry| mcp_tool_contract_matches(contract, entry))
-        }) {
+        });
+        client.settled_catalog().await;
+        if !contract_is_current() {
             return Err(anyhow!("MCP tool catalog for `{server}` changed before dispatch; no call was sent"));
         }
         let allow_dispatch = || self.tool_plugin_provenance.admits(server)
-            && observation.allow_dispatch.is_none_or(|admit| admit());
+            && observation.allow_dispatch.is_none_or(|admit| admit())
+            // The transport can wait for liveness and progress registration.
+            // Check again at each wire admission, including continuations.
+            && contract_is_current();
         let result: rmcp::model::CallToolResult = client
             .client
             .call_tool_observed(

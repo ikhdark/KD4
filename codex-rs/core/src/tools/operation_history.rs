@@ -34,7 +34,7 @@ pub(crate) async fn capture(
         let parameters =
             crate::tools::registry::canonical_tool_invocation_value(&invocation.payload, None);
         let input_revision = parameters.as_ref().map(|value| digest(value.clone()));
-        OperationAttempt::new(OperationAttemptInput {
+        let mut attempt = OperationAttempt::new(OperationAttemptInput {
             thread_id: invocation.session.thread_id.to_string(),
             turn_id: turn.sub_id.clone(),
             call_id: invocation.call_id.clone(),
@@ -56,7 +56,14 @@ pub(crate) async fn capture(
                 "thread": invocation.session.thread_id.to_string(), "turn": turn.sub_id,
                 "input": invocation.step_context.user_intent_epoch, "mutation": mutation,
             })),
-        })
+        });
+        if invocation.step_context.tool_router()
+            .and_then(|router| router.native_name(&invocation.tool_name))
+            == Some(crate::tools::EXEC_COMMAND_TOOL_NAME)
+        {
+            attempt.mark_native_command();
+        }
+        attempt
     }
 
 /// `json!` serializes a `Path` through serde and unwraps the result, so a

@@ -81,22 +81,28 @@ impl PlanStore {
             let declarations = inventory.required.iter()
                 .filter(|row| row.id.len() <= 128)
                 .map(|row| (row.id.as_str(), format!("{INVENTORY_ID_PREFIX}{}", row.id)));
-            let dispositions = inventory.dispositions.iter().filter_map(|row| {
-                PlanLineage::existing_inventory_key(&state.lineage.requirements, &row.id)
-                    .ok().map(|key| (row.id.as_str(), key))
-            });
-            for (id, key) in declarations.chain(dispositions) {
+            let references = inventory.dispositions.iter().map(|row| row.id.as_str())
+                .chain(inventory.findings.iter().map(|row| row.id.as_str()))
+                .filter_map(|id| {
+                    PlanLineage::existing_inventory_key(&state.lineage.requirements, id)
+                        .ok().map(|key| (id, key))
+                });
+            for (id, key) in declarations.chain(references) {
                 if let Some(row) = state.lineage.requirements.get(&key)
                     && let Some(item) = &row.inventory
                     && seen.insert(key.clone())
                 {
                     let disposition = item.disposition.as_ref()
                         .map(|value| item.display_disposition(&key, value));
-                    obligations.push(serde_json::json!({
+                    let mut detail = serde_json::json!({
                         "inventory_id": id, "active": !state.lineage.is_withdrawn(&key), "status": row.status,
                         "disposition_status": disposition.as_ref().map(|(status, _)| status),
                         "evidence_scope": disposition.map(|(_, scope)| scope),
-                    }));
+                    });
+                    if let Some(source) = &item.finding {
+                        detail["finding"] = serde_json::json!(source);
+                    }
+                    obligations.push(detail);
                 }
             }
         }

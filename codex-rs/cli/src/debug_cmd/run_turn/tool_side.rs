@@ -14,6 +14,8 @@ use codex_protocol::models::FunctionCallOutputPayload;
 use regex_lite::Regex;
 use serde_json::Value;
 
+use super::counterfactual::Refusal;
+
 /// The Code Mode cell itself. Its nested calls are checked one by one.
 const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
 /// An absolute Windows path, or a relative one that starts by leaving its folder.
@@ -37,13 +39,17 @@ const PROGRAM_ARGUMENTS: [&str; 3] = ["program", "target", "baseline"];
 const NO_RECORDED_RESULT: &str = "the recording has no result for this call";
 const OUTSIDE_WORKSPACE: &str = "this offline run is confined to its workspace; the call names";
 
+const COUNTERFACTUAL_REFUSAL: &str = "the offline replay refused this call instead of returning its recorded result";
+
 pub(super) struct RecordedAnswers {
+    pub(super) refusal: Option<Refusal>,
     pub(super) outputs: HashMap<String, FunctionCallOutputPayload>,
     pub(super) plan_updates: HashMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
 pub(super) struct ToolLog {
+    refusal_applied: bool,
     pub(super) refused: Vec<(String, String)>,
     pub(super) plan_updates_applied: usize,
     pub(super) plan_update_errors: Vec<String>,
@@ -73,8 +79,12 @@ impl ToolSide {
         })
     }
 
-    pub(super) fn take_log(&self) -> ToolLog {
-        std::mem::take(&mut *self.log())
+    pub(super) fn take_log(&self) -> (ToolLog, Option<Value>) {
+        let log = std::mem::take(&mut *self.log());
+        let counterfactual = self.recorded.as_ref()
+            .and_then(|answers| answers.refusal.as_ref())
+            .map(|refusal| refusal.report(log.refusal_applied));
+        (log, counterfactual)
     }
 
     fn log(&self) -> std::sync::MutexGuard<'_, ToolLog> {
@@ -126,19 +136,26 @@ impl OfflineTools for ToolSide {
     fn decide(&self, call: OfflineToolCall<'_>) -> OfflineToolDecision {
         if let Some(recorded) = &self.recorded {
             // No cell runs, so a nested call can only be a re-applied plan update.
+            if !call.nested
+                && recorded.refusal.as_ref().is_some_and(|target| target.call_id == call.call_id)
+            {
+                let mut log = self.log();
+                log.refusal_applied = true;
+                return log.refuse(&call, COUNTERFACTUAL_REFUSAL);
+            }
             return match recorded.outputs.get(call.call_id) {
                 Some(output) => OfflineToolDecision::Answer {
                     output: output.clone(),
                     plan_updates: recorded.plan_updates.get(call.call_id).cloned().unwrap_or_default(),
                 },
-                None => self.refuse(&call, NO_RECORDED_RESULT),
+                None => self.log().refuse(&call, NO_RECORDED_RESULT),
             };
         }
         if CELL_TOOLS.contains(&call.tool_name) && !call.nested {
             return OfflineToolDecision::Run;
         }
         match self.outside_path(&call.input) {
-            Some(path) => self.refuse(&call, &format!("{OUTSIDE_WORKSPACE} {path}")),
+            Some(path) => self.log().refuse(&call, &format!("{OUTSIDE_WORKSPACE} {path}")),
             None => OfflineToolDecision::Run,
         }
     }
@@ -152,9 +169,9 @@ impl OfflineTools for ToolSide {
     }
 }
 
-impl ToolSide {
-    fn refuse(&self, call: &OfflineToolCall<'_>, message: &str) -> OfflineToolDecision {
-        self.log().refused.push((call.tool_name.to_string(), message.to_string()));
+impl ToolLog {
+    fn refuse(&mut self, call: &OfflineToolCall<'_>, message: &str) -> OfflineToolDecision {
+        self.refused.push((call.tool_name.to_string(), message.to_string()));
         OfflineToolDecision::Refuse { message: message.to_string() }
     }
 }

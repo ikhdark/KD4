@@ -96,7 +96,10 @@ pub(crate) async fn run_inline_remote_compact_task(
     let compaction_metadata = if manual {
         CompactionTurnMetadata::new(
             CompactionTrigger::Manual,
-            CompactionReason::UserRequested,
+            match reason {
+                CompactionReason::ModelDownshift | CompactionReason::CompHashChanged => reason,
+                CompactionReason::ContextLimit | CompactionReason::UserRequested => CompactionReason::UserRequested,
+            },
             phase,
         )
     } else {
@@ -428,6 +431,7 @@ async fn install_remote_checkpoint(
         basis,
         new_history,
         (reference_context_item, world_state_baseline, fragment_digests),
+        compaction_metadata.reason(),
         CompactionOperation {
             request: serde_json::to_value(compaction_metadata).map_err(|error| {
                 CodexErr::Fatal(format!("failed to encode compaction operation: {error}"))

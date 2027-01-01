@@ -280,6 +280,7 @@ pub(super) async fn ensure_listener_task_running(
                             &outgoing_for_task,
                             &pending_thread_unloads,
                             listener_command,
+                            &command_output,
                         )
                         .await;
                     }
@@ -563,6 +564,7 @@ pub(super) async fn handle_thread_listener_command(
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &Arc<PendingThreadUnloads>,
     listener_command: ThreadListenerCommand,
+    command_output: &CommandOutputDecoder,
 ) {
     match listener_command {
         ThreadListenerCommand::SendThreadResumeResponse(resume_request) => {
@@ -575,6 +577,7 @@ pub(super) async fn handle_thread_listener_command(
                 outgoing,
                 pending_thread_unloads,
                 *resume_request,
+                command_output,
             )
             .await;
         }

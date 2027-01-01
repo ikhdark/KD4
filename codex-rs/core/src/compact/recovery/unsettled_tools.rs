@@ -12,7 +12,7 @@ use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
 const UNSETTLED_TOOLS_INSTRUCTION: &str =
     "Missing or ambiguous results do not establish execution, success or rollback. Check retained evidence and actual state before considering retry.";
 const UNSETTLED_TOOLS_RECOVERY_INSTRUCTION: &str =
-    "Use read_tool_output with recovery for the exact redacted inventory, not for proof of an outcome.";
+    "Use read_tool_output with recovery for the exact redacted inventory, not for proof of an outcome. Never use a truncated call_id for lookup.";
 const PREVIEW_OPERATIONS: usize = 8;
 const PREVIEW_CALL_ID_CHARS: usize = 240;
 pub(super) const UNSETTLED_TOOLS_ARCHIVE_FIELD: &str = "unsettled_tools";
@@ -88,6 +88,7 @@ impl<'a> UnsettledTools<'a> {
             .map(|operation| {
                 json!({
                     "call_id": operation.call_id.chars().take(PREVIEW_CALL_ID_CHARS).collect::<String>(),
+                    "call_id_truncated": operation.call_id.chars().nth(PREVIEW_CALL_ID_CHARS).is_some(),
                     "source": operation.source,
                 })
             })

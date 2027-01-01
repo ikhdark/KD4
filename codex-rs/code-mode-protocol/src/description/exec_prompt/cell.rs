@@ -19,7 +19,14 @@ pub(super) const SETTLEMENT: &str = r#"- Await every call; for a background comm
 
 pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (also on caught exceptions): follow its safe_next_actions, and retry only if retry_safe. Resume live_operations through their handle instead of starting a duplicate. {timeout_ms} overrides a nested call's deadline; expiry does not stop the process."#;
 
-pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. Reuse a key when its value is superseded; listKeys() returns an object with keys and usage, and deleteStored(key) frees a key. An uncaught quota error rolls back stored keys, not completed tools."#;
+pub(super) const STATE: &str = concat!(
+    "- JS bindings reset per exec. ",
+    "store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. ",
+    "Reuse a key when its value is superseded; deleteStored(key) frees a key. ",
+    "listKeys() returns {keys,entries,entry_bytes,usage,next_after}; page with listKeys({after: page.next_after}) until null. ",
+    "Aligned entries distinguish committed values from this cell's staged writes. ",
+    "An uncaught quota error rolls back stored keys, not completed tools.",
+);
 
 const PLAN_WORKFLOW: &str = concat!(
     "await set_plan_status(prior,[[index,status],...],resolveIds?) changes and closes steps; prior is the latest update_plan result. ",
@@ -83,7 +90,10 @@ pub(super) fn cell_state() -> serde_json::Value {
             "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB, drafts of refused plans included. ",
             "Retain parsed inputs that fit so later edits, checks and new questions can reuse them with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
             "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
-            "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes, .next_after (pass it as after; null ends) and .usage. ",
+            "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes and .entries, .next_after (pass it as after; null ends) and .usage. The default page is 32 keys. ",
+            "Call before writes for the committed snapshot. Like load, later pages reflect this cell's replacements, additions and deletions. ",
+            "Each entry has JSON type, state (committed or staged), producer_cell (null for staged or unknown) and sources (up to four retained read references, not proof of freshness or coverage). ",
+            "A host restart can lose producer IDs: rely on them only within one host lifetime. ",
             "An uncaught quota error rolls back staged keys, not completed tools. ",
             "On bulk failure, read_rows describes compact array entries in nested_result_recovery_directory; object entries keep their original shape."
         ),

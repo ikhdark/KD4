@@ -15,6 +15,8 @@ export type TurnStartParams = { threadId: string,
  * Retry identity scoped to this thread. While the receipt is retained,
  * retrying the same request returns the original turn without starting
  * another. Reusing the ID with different contents is rejected.
+ * For a new start with a non-null ID, `input` must contain at least one
+ * user item. For a context-only start, omit the ID or set it to null.
  */
 clientUserMessageId?: string | null, input: Array<SubmittedUserInput>,
 /**

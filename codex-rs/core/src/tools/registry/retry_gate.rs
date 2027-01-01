@@ -17,13 +17,16 @@ pub(super) async fn admit_retry(
     // after admission and immediately before handler entry. No new journal,
     // retry counter, or permission policy is introduced.
     let earlier = invocation.session.operation_attempt_advisory(attempt).await;
-    let declared_repeatable = matches!(
-        (&invocation.source, &invocation.payload),
-        (ToolCallSource::CodeMode { cell_id, .. }, ToolPayload::Function { arguments })
-            if invocation.step_context.turn.extension_data
-                .get::<codex_verification::ledger::Ledger>()
-                .is_some_and(|ledger| ledger.expects(cell_id, arguments))
-    );
+    // Even a declared case cannot replace an owner-issued continuation or
+    // certify unknown effects. Missing or truncated evidence is not permission.
+    let declared_repeatable = earlier.permits_declared_repeat(attempt)
+        && matches!(
+            (&invocation.source, &invocation.payload),
+            (ToolCallSource::CodeMode { cell_id, .. }, ToolPayload::Function { arguments })
+                if invocation.step_context.turn.extension_data
+                    .get::<codex_verification::ledger::Ledger>()
+                    .is_some_and(|ledger| ledger.expects(cell_id, arguments))
+        );
     if !declared_repeatable && let Some(failure) = attempt.recovery_preflight(&earlier) {
         let error = FunctionCallError::structured(failure);
         dispatch_state.try_complete();

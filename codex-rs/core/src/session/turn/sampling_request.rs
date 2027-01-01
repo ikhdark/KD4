@@ -94,7 +94,7 @@ pub(super) async fn dispatch_logical_request(
     // Keep ordinary context in its original position. Persistent deadlines need the
     // clock at sampling, after any late effort update and tool-discovery wait.
     let defer_world_state = turn_context.persistent();
-    if !defer_world_state {
+    if !defer_world_state && !step_context.needs_plugin_router() {
         *world_state = sess
             .record_step_world_state_if_changed(step_context.as_ref())
             .await?;
@@ -119,7 +119,7 @@ pub(super) async fn dispatch_logical_request(
     .await?;
     sess.record_reasoning_effort_override(turn_context).await?;
     sess.record_persistent_reminder(turn_context, &window_id).await?;
-    if defer_world_state || turn_context.persistent() {
+    if (defer_world_state || turn_context.persistent()) && !step_context.needs_plugin_router() {
         *world_state = sess
             .record_step_world_state_if_changed(step_context.as_ref())
             .await?;
@@ -150,10 +150,10 @@ pub(super) async fn dispatch_logical_request(
         if !notices.is_empty() {
             sess.record_conversation_items(turn_context, &notices).await?;
         }
-        // A new user message is answered before anything is repeated.
+        // Compare only launches admitted under this request's task and intent.
         if generation_id.ordinal != 0 && !generation_request.terminal_completion_only {
-            crate::tools::reruns::repeat_changed(
-                sess, turn_context, cancellation_token,
+            crate::tools::reruns::report_changes(
+                sess, turn_context, step_context.user_intent_epoch, cancellation_token,
             ).await?;
         }
         request_context::record_sampling_interventions(

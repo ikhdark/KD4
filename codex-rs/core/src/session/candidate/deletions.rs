@@ -1,7 +1,8 @@
-//! Owns whether a deletion still needs a run: only where some file goes on naming the deleted one.
+//! Owns whether a deletion still needs a run: from known consumers or surviving references.
 
 use codex_git_utils::get_git_repo_root;
 use codex_git_utils::mentions_any;
+use codex_verification::runs::Miss;
 use codex_verification::runs::NotRun;
 use std::path::Path;
 
@@ -29,7 +30,10 @@ pub(super) async fn without_unused_deletions(files: Vec<NotRun>) -> Vec<NotRun> 
     let mut kept = Vec::new();
     for file in files {
         let path = &file.edit.path;
+        // Removing the import from its consumer does not erase an observed relationship.
+        let observed = file.edit.is_script_deletion() && file.nearest.as_ref().is_some_and(|(_, miss)| *miss != Miss::Unseen);
         let is_named = match (get_git_repo_root(path), references(path)) {
+            _ if observed => true,
             (Some(root), Some(references)) if file.edit.deleted => mentions_any(root, references).await.unwrap_or(true),
             _ => true,
         };

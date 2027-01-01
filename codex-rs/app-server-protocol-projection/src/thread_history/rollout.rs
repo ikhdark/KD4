@@ -21,7 +21,7 @@ pub fn build_turns_from_rollout_items_with_items_view<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
 ) -> Vec<Turn> {
-    build_rollout_turn_window(items, items_view, None, |length| 0..length).0
+    build_rollout_turn_window(items, items_view, RolloutObserver::None, |length| 0..length).0
 }
 
 /// Observe the structural replay before and after each item, while its exact
@@ -31,7 +31,38 @@ pub fn build_turns_from_rollout_items_with_observer<'a>(
     items_view: TurnItemsView,
     mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
 ) -> Vec<Turn> {
-    build_rollout_turn_window(items, items_view, Some(&mut observe), |length| 0..length).0
+    let observer = RolloutObserver::Builder(&mut observe);
+    build_rollout_turn_window(items, items_view, observer, |length| 0..length).0
+}
+
+/// Observe the active turn's ID and index before and after each item, without
+/// requiring a complete snapshot of fields excluded from the requested view.
+pub fn build_turns_from_rollout_items_with_position_observer<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    items_view: TurnItemsView,
+    mut observe: impl FnMut(Option<(&str, usize)>, &'a RolloutItem, bool),
+) -> Vec<Turn> {
+    let observer = RolloutObserver::Position(&mut observe);
+    build_rollout_turn_window(items, items_view, observer, |length| 0..length).0
+}
+
+enum RolloutObserver<'a, 'b> {
+    None,
+    Builder(&'b mut dyn FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool)),
+    Position(&'b mut dyn FnMut(Option<(&str, usize)>, &'a RolloutItem, bool)),
+}
+
+impl<'a> RolloutObserver<'a, '_> {
+    fn observe(&mut self, builder: &ThreadHistoryBuilder, item: &'a RolloutItem, applied: bool) {
+        match self {
+            Self::None => {}
+            Self::Builder(observe) => observe(builder, item, applied),
+            Self::Position(observe) => {
+                let active = builder.active_turn_id().zip(builder.active_turn_position());
+                observe(active, item, applied);
+            }
+        }
+    }
 }
 
 /// Select the initial page before hydrating retained item payloads.
@@ -51,7 +82,8 @@ pub fn build_first_turns_page_from_rollout_items<'a>(
     let (mut turns, total) = if items_view == TurnItemsView::Full {
         build_full_rollout_page(items, window)?
     } else {
-        let (turns, total, identity) = build_rollout_turn_window(items, items_view, None, window);
+        let (turns, total, identity) =
+            build_rollout_turn_window(items, items_view, RolloutObserver::None, window);
         identity?;
         (turns, total)
     };
@@ -109,23 +141,20 @@ fn build_full_rollout_page<'a>(
 fn build_rollout_turn_window<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
-    mut observe: Option<&mut dyn FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool)>,
+    mut observer: RolloutObserver<'a, '_>,
     window: impl FnOnce(usize) -> std::ops::Range<usize>,
 ) -> (Vec<Turn>, usize, std::io::Result<()>) {
     let mut builder = ThreadHistoryBuilder::new();
     builder.omit_tool_payloads = items_view != TurnItemsView::Full;
-    // An observer can read active_turn_snapshot before we strip view-only fields.
-    builder.omit_view_timing = observe.is_none() && items_view != TurnItemsView::Full;
+    // Only a builder observer can read active_turn_snapshot before view filtering.
+    builder.omit_view_timing = items_view != TurnItemsView::Full
+        && !matches!(observer, RolloutObserver::Builder(_));
     builder.capture_summary_sources = items_view == TurnItemsView::Summary;
     let mut message_sources = HashMap::new();
     for item in items {
-        if let Some(observe) = &mut observe {
-            observe(&builder, item, /*applied*/ false);
-        }
+        observer.observe(&builder, item, /*applied*/ false);
         builder.handle_rollout_item(item);
-        if let Some(observe) = &mut observe {
-            observe(&builder, item, /*applied*/ true);
-        }
+        observer.observe(&builder, item, /*applied*/ true);
         if let RolloutItem::EventMsg(event) = item {
             if let EventMsg::ItemCompleted(completion) = event
                 && let Some(location) = builder.summary_source_location.take()

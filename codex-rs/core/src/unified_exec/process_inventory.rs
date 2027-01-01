@@ -1,4 +1,4 @@
-//! Read-only observations of the existing process owner.
+//! Process inventory, including reserved and running named servers.
 use super::UnifiedExecProcessManager;
 use crate::codex_thread::BackgroundTerminalInfo;
 use codex_command_analysis::checks::CommandChecks;
@@ -20,6 +20,36 @@ pub(crate) use compaction::recorded_inventory;
 const ALREADY_RUNNING: &str = "The same command is already running:";
 const STARTED_ANYWAY: &str = "Yours was started as well.";
 
+/// The helper supplies only its name and the revisions it inspected. Derive
+/// launch identity from the actual arguments, not a caller's comparison key.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeptServerRequest {
+    name: String,
+    inputs: indexmap::IndexMap<String, String>,
+}
+
+pub(super) struct KeptServer {
+    pub(super) process_id: u32,
+    incarnation: uuid::Uuid,
+    launch: [u8; 32],
+    inputs: indexmap::IndexMap<String, String>,
+    launching: tokio::sync::watch::Receiver<()>,
+}
+
+pub(crate) enum KeptServerAdmission {
+    Launch(tokio::sync::watch::Sender<()>),
+    Existing(Value),
+}
+
+const INVALID_SERVER: &str = "Invalid keep_server name, command or startup input revisions.";
+const SERVER_PENDING: &str =
+    "The previous keep_server launch or cleanup is unresolved. No new server was started.";
+const SERVER_CHANGED: &str =
+    "The concurrent keep_server launch ended or was replaced. Check its result before retrying.";
+const SERVER_CANCELLED: &str =
+    "Cancelled waiting for the earlier keep_server launch. No new server was started.";
+
 pub(crate) const MAX_OBSERVATION_ERROR_CHARS: usize = 1024;
 
 pub(crate) fn observation_error(message: &str) -> String {
@@ -32,6 +62,76 @@ pub(crate) struct ProcessOutputRecovery {
 }
 
 impl UnifiedExecProcessManager {
+    /// Reserve a name against the same ID that owns startup cleanup, before
+    /// spawn. Only retirement, confirmed cleanup or an observed exit can free
+    /// it. Dropping the launch guard ends the wait, never the reservation.
+    pub(crate) async fn reserve_kept_server(
+        &self,
+        process_id: u32,
+        request: KeptServerRequest,
+        arguments: &str,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<KeptServerAdmission, String> {
+        use sha2::Digest;
+
+        let KeptServerRequest { name, inputs } = request;
+        if !(1..=64).contains(&name.len())
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || inputs.len() > 32
+            || inputs.keys().map(String::len).sum::<usize>() > 64 * 1024
+            || inputs.iter().any(|(path, hash)| path.is_empty() || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(INVALID_SERVER.into());
+        }
+        let mut command: Value = serde_json::from_str(arguments).map_err(|_| INVALID_SERVER)?;
+        command.as_object_mut().ok_or(INVALID_SERVER)?.remove("kept_server");
+        let launch: [u8; 32] = sha2::Sha256::digest(
+            codex_config::schema::canonicalize(&command).to_string(),
+        ).into();
+
+        let mut store = self.process_store.lock().await;
+        if let Some(owner) = store.kept_servers.get(&name)
+            && owner.launching.has_changed().is_ok()
+        {
+            let joined = owner.process_id;
+            let mut launching = owner.launching.clone();
+            drop(store);
+            tokio::select! {
+                _ = cancellation.cancelled() => return Err(SERVER_CANCELLED.into()),
+                _ = launching.changed() => {}
+            }
+            store = self.process_store.lock().await;
+            if store.kept_servers.get(&name).is_none_or(|current| current.process_id != joined) {
+                return Err(SERVER_CHANGED.into());
+            }
+        }
+        if let Some(owner) = store.kept_servers.get(&name) {
+            let entry = store.processes.get(&owner.process_id)
+                .filter(|entry| entry.process.incarnation() == owner.incarnation)
+                .ok_or(SERVER_PENDING)?;
+            let status = entry.process.observed_state().observation_status();
+            if status != ObservationStatus::Exited || !entry.process.output_is_closed() {
+                let changed_inputs = inputs.keys().chain(owner.inputs.keys())
+                    .filter(|path| inputs.get(*path) != owner.inputs.get(*path))
+                    .collect::<indexmap::IndexSet<_>>();
+                return Ok(KeptServerAdmission::Existing(serde_json::json!({
+                    "kept_server": {
+                        "server": { "session_id": owner.process_id, "incarnation": owner.incarnation },
+                        "status": status,
+                        "arguments_changed": launch != owner.launch,
+                        "changed_inputs": changed_inputs,
+                    },
+                })));
+            }
+        }
+        let incarnation = store.process_id_history.incarnation(process_id);
+        let (guard, launching) = tokio::sync::watch::channel(());
+        store.kept_servers.insert(name, KeptServer {
+            process_id, incarnation, launch, inputs, launching,
+        });
+        Ok(KeptServerAdmission::Launch(guard))
+    }
     pub(crate) async fn pending_launch_calls(&self) -> Vec<(String, String)> {
         self.process_store.lock().await.processes.values()
             .map(|entry| (entry.launch_turn_id.clone(), entry.parent_call_id.as_ref().unwrap_or(&entry.call_id).clone())).collect()

@@ -1,3 +1,5 @@
+//! Reconciles local plugin bundles with the remote installed inventory.
+
 use super::RemoteInstalledPluginBundleSyncError;
 use super::RemoteInstalledPluginBundleSyncGuard;
 use super::RemoteInstalledPluginBundleSyncOutcome;
@@ -97,7 +99,7 @@ fn inspect_cached_bundle(
     }
     // Equal version strings are not provenance. Reacquire a verified
     // bundle instead of attributing unidentified cached bytes to the inventory.
-    match store.remote_plugin_id(&candidate.local_id) {
+    match lease.remote_plugin_id() {
         Ok(Some(existing)) if existing == candidate.plugin.id => Some(Ok(())),
         Ok(_) => None,
         Err(err) => Some(Err(err)),

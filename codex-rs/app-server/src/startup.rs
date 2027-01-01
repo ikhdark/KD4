@@ -77,6 +77,7 @@ pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
     loop {
         let err = match rollout_state_integration::try_init(config).await {
             Ok(state_db) => {
+                record_backups(&mut recovered_databases, state_db.resumed_backups());
                 let recovery_notice = sqlite_recovery_notice(&recovered_databases);
                 if recovery_notice.is_some() {
                     emit_state_db_backup_warning(SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY);
@@ -124,20 +125,30 @@ pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
                     "failed to move damaged sqlite state database files into a backup folder: {backup_err}; original error: {original_error}"
                 )
             })?;
-        for backup in &backups {
-            emit_state_db_backup_warning(&format!(
-                "Moved damaged Codex local database file {} to {}",
-                backup.original_path.display(),
-                backup.backup_path.display()
-            ));
-        }
-        if let Some(first_backup) = backups.first()
-            && let Some(backup_folder) = first_backup.backup_path.parent()
-        {
-            recovered_databases.push(RecoveredSqliteDatabase {
-                database_path: first_backup.original_path.display().to_string(),
-                backup_folder: backup_folder.display().to_string(),
-            });
+        record_backups(&mut recovered_databases, &backups);
+    }
+}
+
+fn record_backups(
+    recovered_databases: &mut Vec<RecoveredSqliteDatabase>,
+    backups: &[codex_state::RuntimeDbBackup],
+) {
+    for backup in backups {
+        emit_state_db_backup_warning(&format!(
+            "Moved damaged Codex local database file {} to {}",
+            backup.original_path.display(),
+            backup.backup_path.display()
+        ));
+        // A restart can finish both databases; the first move in each
+        // backup directory is always the main file, never a sidecar.
+        if let Some(folder) = backup.backup_path.parent() {
+            let backup_folder = folder.display().to_string();
+            if !recovered_databases.iter().any(|db| db.backup_folder == backup_folder) {
+                recovered_databases.push(RecoveredSqliteDatabase {
+                    database_path: backup.original_path.display().to_string(),
+                    backup_folder,
+                });
+            }
         }
     }
 }

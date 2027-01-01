@@ -169,6 +169,8 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
         // Titles describe this operation. They must survive the retrieval /
         // activation boundary without becoming duplicated model-visible prose.
         if unchanged_callable {
+            info.entry.operation_description = Some(self.tool_info.operation_description.clone().unwrap_or_default());
+            info.entry.source_labels.clone_from(&self.tool_info.plugin_display_names);
             info.entry.callable_title = self
                 .tool_info
                 .tool
@@ -248,6 +250,7 @@ impl McpHandler {
                 .await
             }
         };
+        let visit_started = std::time::SystemTime::now();
         let result = jobs
             .execute(
                 job_key,
@@ -266,7 +269,7 @@ impl McpHandler {
         };
         if failure.is_none() && result.is_error != Some(true) {
             let name = format!("{}/{}", self.tool_info.server_name, self.tool_info.tool.name);
-            crate::tools::runs::used_by_tool(&session, &name, &payload, &result.content).await;
+            crate::tools::runs::used_by_tool(&session, &name, &payload, &result.content, visit_started).await;
         }
         let output = McpToolOutput::new(
             result,

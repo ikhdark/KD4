@@ -1062,6 +1062,17 @@
       "minLength": 1,
       "type": "string"
     },
+    "ReplayDisposition": {
+      "oneOf": [
+        {
+          "description": "The provider may have accepted the generation. Continue from known work; do not resend it.",
+          "enum": [
+            "doNotReplayOutcomeUnknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "ResponseQueueTiming": {
       "description": "Observed host queue costs, NOT provider compute or additive wall-clock time. Sums include only enqueued/dequeued events; cancellation can censor a send or leave events queued. Terminal receipt is independent of provider usage.",
       "properties": {
@@ -2817,6 +2828,17 @@
         },
         "message": {
           "type": "string"
+        },
+        "replayDisposition": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReplayDisposition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the original generation must not be resent, independent of the error cause. Absence (including older servers) is not replay authorization."
         }
       },
       "required": [

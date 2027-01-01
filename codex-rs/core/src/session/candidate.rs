@@ -1,6 +1,9 @@
 //! Bind runtime evidence and held answers to the current work and its published endpoints.
 
 mod behavior;
+
+pub(super) const COMMAND_EDITS: &str = "command_edits";
+pub(super) const RUNS_OF_CHANGES: &str = "runs_of_changes";
 mod beside;
 mod deletions;
 mod project;
@@ -435,8 +438,7 @@ pub(crate) async fn plan_gap(
 pub(crate) struct Candidate {
     pub(crate) scope: DeliveryScope,
     pub(crate) gap: Option<RuntimeGap>,
-    /// What to tell the user about the newest run of the changed code, when it failed: after an
-    /// earlier one had passed, or although the model was asked and stands by its answer.
+    /// Outstanding failures for individual linked workloads.
     pub(crate) failed_last: Option<String>,
     /// The runs that cover the changed files.
     pub(crate) ran: Vec<Ran>,
@@ -472,7 +474,7 @@ async fn observe(
     let gap = gap
         .or(moved.then_some(RuntimeGap::CandidateChanged))
         .or(missing_baseline.then_some(RuntimeGap::MissingBaseline));
-    let failed_last = failed_last.map(|(command, miss)| runtime_gap::failure_note(&command, miss));
+    let failed_last = runtime_gap::failure_notes(&failed_last);
     Candidate { scope, gap, failed_last, ran }
 }
 
@@ -486,14 +488,13 @@ pub(crate) async fn current(
     observe(session, turn, tracker, epoch, lineage, &[], is_beside).await
 }
 
-/// Admit the answer of a finished delivery cell, or say what holds it. The caller
-/// shows that reason to the model, so asking for a run here is this turn's one request.
+/// Assess a terminal delivery without asking for a run until its refusal is attached.
 pub(crate) async fn delivery_scope(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
-) -> Result<DeliveryScope, String> {
+) -> Result<DeliveryScope, RuntimeGap> {
     let Candidate { scope, gap, .. } = current(session, turn, tracker).await;
     match gap.filter(|gap| gap.holds_answer(turn)) {
-        Some(gap) => Err(gap.ask(session, turn).await),
+        Some(gap) => Err(gap),
         None => Ok(scope),
     }
 }
@@ -527,6 +528,12 @@ pub(crate) async fn gap_of_attempt(
     let mut required = behavior::Required::default();
     required.include_worker(session, turn, &worker).await;
     required.assess(session, turn, false).await.gap
+}
+
+/// What the files of an attempt contain now, None for one that is not there.
+pub(crate) async fn worker_contents(turn: &TurnContext, names: &[String]) -> BTreeMap<PathBuf, Option<String>> {
+    let root = codex_utils_absolute_path::normalize_for_native_workdir(project(turn).root());
+    crate::content_digests::content_digests(names.iter().map(|name| root.join(name))).await
 }
 
 /// Keep only layout evidence that starts at dispatch or follows a known code

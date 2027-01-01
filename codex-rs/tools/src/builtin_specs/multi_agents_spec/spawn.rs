@@ -13,6 +13,7 @@ use serde_json::Value;
 const SPAWN_AGENT_COMMON: &str = concat!(
     r#"Root only. Starts a worker in the shared checkout; follow the delegation policy. task_name "task_3" creates `/root/task_3`, and either name addresses it. "#,
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
+    "Check worker eligibility in the latest <tool_search_sources> before assigning tool-dependent work. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
     "Model and reasoning effort are inherited, and the root's current service tier always applies; name no role, model, effort or tier.\n",
     "Edits need a nonempty write_scope; the host records every change in it. ",

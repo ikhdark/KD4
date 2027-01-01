@@ -50,6 +50,7 @@ pub(crate) struct PreflightConflicts {
     pub(super) rejected: Vec<PreflightEndpointFailure>,
     pub(super) blocked_sources: HashSet<usize>,
     errors: Vec<ApplyPatchError>,
+    guard_conflicts: Option<super::RevisionGuardConflicts>,
     // Index the first occurrence, not a second copy of every rendered message.
     first_by_fingerprint: HashMap<u64, usize>,
     report: ConflictReport,
@@ -59,6 +60,12 @@ pub(crate) struct PreflightConflicts {
 impl PreflightConflicts {
     pub(super) fn record_guards(&mut self, result: Result<(), ApplyPatchError>) -> Result<(), ApplyPatchError> {
         match result {
+            Err(ApplyPatchError::PreflightRejected { error, rejected, guard_conflicts }) => {
+                self.rejected.extend(rejected);
+                self.guard_conflicts = guard_conflicts;
+                self.push(*error, false);
+                Ok(())
+            }
             Err(error @ ApplyPatchError::RevisionGuardMismatch(_)) => {
                 self.push(error, false);
                 Ok(())
@@ -140,9 +147,13 @@ pub(crate) fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), A
         }
         _ => {}
     }
-    if rejected.is_empty() {
+    if rejected.is_empty() && failures.guard_conflicts.is_none() {
         Err(error)
     } else {
-        Err(ApplyPatchError::PreflightRejected { error: Box::new(error), rejected })
+        Err(ApplyPatchError::PreflightRejected {
+            error: Box::new(error),
+            rejected,
+            guard_conflicts: failures.guard_conflicts,
+        })
     }
 }

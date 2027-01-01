@@ -1,8 +1,66 @@
+//! MCP runtime configuration and model-visible plugin attribution.
+
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::session::step_context::StepContext;
+use crate::tools::ToolRouter;
+use crate::tools::handlers::ListMcpResourcesHandler;
+use crate::tools::registry::ToolExecutor;
+use crate::tools::registry::ToolExposure;
 use codex_core_plugins::PluginsManager;
 use codex_mcp::McpConfig;
+use codex_mcp::tool_is_model_visible;
+use codex_tools::ToolName;
+
+pub(crate) enum PluginCapability {
+    Tools,
+    Resources,
+}
+
+impl StepContext {
+    pub(crate) fn needs_plugin_router(&self) -> bool {
+        self.turn.model_info.include_plugin_usage_instructions && self.mcp.plugins_available()
+    }
+}
+
+/// Attribute only registered, exposed capabilities from the same step's winning servers.
+pub(crate) async fn visible_plugin_servers<'a>(
+    step: &'a StepContext,
+    router: &'a ToolRouter,
+) -> impl Iterator<Item = (&'a str, &'a str, PluginCapability)> + 'a {
+    let snapshot = step.mcp_tool_snapshot().await;
+    let catalog = &step.mcp.config().mcp_server_catalog;
+    let mut seen = HashSet::new();
+    let tools = snapshot.tools.iter().filter_map(move |tool| {
+        let name = tool.server_name.as_str();
+        if seen.contains(name)
+            || !tool_is_model_visible(tool)
+            || !router.has_mcp_handler(&tool.canonical_tool_name())
+        {
+            return None;
+        }
+        seen.insert(name);
+        Some((name, PluginCapability::Tools))
+    });
+    // The individual list/read handlers are hidden behind a native group.
+    // A same-named extension or a worker's hidden dispatch target is not that group.
+    let group = ToolName::plain("mcp_resources");
+    let list_exposed = !snapshot.resource_servers.is_empty()
+        && matches!(router.tool_exposure(&group), Some(ToolExposure::Direct | ToolExposure::Deferred))
+        && router.registered_runtime(&group).is_some_and(|runtime| {
+            let list = ListMcpResourcesHandler.tool_name();
+            runtime.operation_routes().values().any(|name| name == &list)
+        });
+    let resources = snapshot.resource_servers.iter()
+        .filter(move |_| list_exposed)
+        .map(|name| (name.as_str(), PluginCapability::Resources));
+    tools.chain(resources).filter_map(move |(name, capability)| {
+        let plugin = catalog.server(name)?.source().plugin_attribution()?;
+        Some((plugin.plugin_id(), name, capability))
+    })
+}
 
 /// Keep host reloads typed until the session projects them.
 #[derive(Clone)]

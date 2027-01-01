@@ -8,19 +8,15 @@
   const isArray = Array.isArray;
   const digits = Function.prototype.call.bind(BigInt.prototype.toString);
   const exact = item => typeof item === "bigint" ? rawJSON(digits(item)) : item;
-  const refusal = "Do not know how to serialize a BigInt";
   const {stringify} = {
     stringify(value, replacer, space) {
       // The caller's function sees every BigInt first, so its own conversion wins.
       if (typeof replacer === "function")
         return native(value, function (key, item) { return exact(apply(replacer, this, [key, item])); }, space);
-      try {
-        return native(value, replacer, space);
-      } catch (error) {
-        // A property list and a converting function cannot be combined.
-        if (error?.message !== refusal || isArray(replacer)) throw error;
-        return native(value, (_key, item) => exact(item), space);
-      }
+      // Native property lists preserve key order and cannot also use a function.
+      if (isArray(replacer)) return native(value, replacer, space);
+      // Convert on the first pass: getters and toJSON must never be replayed.
+      return native(value, (_key, item) => exact(item), space);
     },
   };
   Object.defineProperty(JSON, "stringify", {value: stringify, writable: true, configurable: true});

@@ -893,6 +893,7 @@ pub(crate) fn run_turn<'a>(
                 }
                 Err(e) => {
                     info!("Turn error: {e:#}");
+                    state.defer_input_after(&e);
                     sess.report_turn_codex_error(&turn_context, &e).await;
                     // let the user continue the conversation
                     break;

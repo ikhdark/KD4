@@ -1,0 +1,135 @@
+//! Check what an attempt changed while others may patch, and admit only the state that was checked.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use codex_agent_task_store::{AgentTask, HostLayouts, LocalAgentTaskStore, ReceiptDraft};
+use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
+use tokio_util::sync::CancellationToken;
+
+use crate::FunctionCallError;
+use crate::scoped_workspace_gate::{OperationPhase, WorkspaceGateCall, WorkspaceLease};
+use crate::session::Session;
+use crate::session::candidate::{Uncovered, worker_contents, worker_handoff};
+use crate::session::step_context::StepContext;
+use crate::tools::context::SharedTurnDiffTracker;
+
+use super::super::{refusal, task_store_error};
+use super::SUBMIT_AGENT_RECEIPT_TOOL;
+
+/// A check can take long, and every patch in the workspace waits for the lease. After this many, other
+/// writers keep changing the attempt's files, and the last check holds the lease.
+const CHECKS_WITHOUT_LEASE: usize = 2;
+
+/// The files that an attempt changed, by what they contain.
+#[derive(PartialEq)]
+struct Changed {
+    names: Vec<String>,
+    contents: BTreeMap<PathBuf, Option<String>>,
+}
+
+/// The files that no run covers, and the layout evidence of all.
+type Check = (Option<Uncovered>, HostLayouts);
+
+/// A writing attempt that hands in.
+pub(super) struct Handoff<'a> {
+    pub(super) session: &'a Session,
+    pub(super) step: &'a StepContext,
+    pub(super) tracker: &'a SharedTurnDiffTracker,
+    pub(super) store: &'a LocalAgentTaskStore,
+    pub(super) task: &'a AgentTask,
+    pub(super) draft: &'a ReceiptDraft,
+    pub(super) call_id: &'a str,
+    pub(super) cancellation: &'a CancellationToken,
+}
+
+fn cancelled() -> FunctionCallError {
+    FunctionCallError::RespondToModel("receipt cancelled before handoff capture".into())
+}
+
+impl Handoff<'_> {
+    /// The lease protects the dispatch-to-handoff comparison, so keep it until the receipt is sealed.
+    pub(super) async fn admit(&self) -> Result<(WorkspaceLease, Check), FunctionCallError> {
+        // Under the lease no patch is half written, or written but not yet on record.
+        let mut lease = self.lease().await?;
+        let mut changed = self.changed().await?;
+        for _ in 0..CHECKS_WITHOUT_LEASE {
+            if changed.names.is_empty() {
+                break;
+            }
+            drop(lease);
+            let check = self.check(&changed).await?;
+            lease = self.lease().await?;
+            let now = self.changed().await?;
+            if now == changed {
+                return Ok((lease, check));
+            }
+            changed = now;
+        }
+        let check = self.check(&changed).await?;
+        Ok((lease, check))
+    }
+
+    async fn check(&self, changed: &Changed) -> Result<Check, FunctionCallError> {
+        if changed.names.is_empty() {
+            return Ok((None, HostLayouts::new()));
+        }
+        let check = worker_handoff(self.session, &self.step.turn, self.tracker, self.task, &changed.names);
+        self.cancellation.run_until_cancelled(check).await.ok_or_else(cancelled)
+    }
+
+    async fn changed(&self) -> Result<Changed, FunctionCallError> {
+        let names = self.names().await?;
+        let contents = worker_contents(&self.step.turn, &names).await;
+        Ok(Changed { names, contents })
+    }
+
+    /// Cancellation or a timeout withdraws this wait only; no other writer is interrupted.
+    async fn lease(&self) -> Result<WorkspaceLease, FunctionCallError> {
+        let primary = crate::tools::handlers::wait_for_observed_tool_environment(
+            &self.step.environments, self.cancellation,
+        ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
+        let call = WorkspaceGateCall { tool_name: SUBMIT_AGENT_RECEIPT_TOOL.into(), call_id: self.call_id.into() };
+        let admission = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
+            primary.native_cwd(), None, call,
+        );
+        let lease = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(cancelled()),
+            // Nothing was written, and a busy workspace does not establish that this
+            // turn cannot proceed. The worker decides whether and when to submit again.
+            result = admission => result.map_err(|busy| FunctionCallError::structured(ToolFailure::no_effects(
+                ToolFailureCode::RetryableFailure,
+                refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!("no receipt was sealed. {busy}")),
+            )))?,
+        };
+        lease.set_phase(OperationPhase::HandoffCapture);
+        Ok(lease)
+    }
+
+    /// The store validates declarations at the seal. Don't open worker-supplied paths before then:
+    /// prefer the host ledger, and confine any fallback to this assignment.
+    async fn names(&self) -> Result<Vec<String>, FunctionCallError> {
+        let assignment = &self.task.assignment;
+        let store_error = |error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error);
+        let (mut names, complete) = self.store
+            .attempt_patch_paths(assignment, self.task.current_attempt.attempt_id).await.map_err(store_error)?;
+        if complete || self.draft.declared_changes.is_empty() {
+            return Ok(names);
+        }
+        let coordinator = self.session.services.agent_control.task_coordinator();
+        let owner = coordinator.get_agent_task_authorization(assignment.assignment_id).await.map_err(store_error)?;
+        let declared = self.draft.declared_changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
+        let fallback = tokio::task::spawn_blocking(move || {
+            let root = std::path::Path::new(&owner.repo_root);
+            declared.into_iter()
+                .filter_map(|name| codex_agent_task_store::normalize_repo_path(root, &name).ok())
+                .filter(|name| owner.assignment.write_scope.iter().any(|scope| scope.covers_path(name)))
+                .collect::<Vec<_>>()
+        }).await.unwrap_or_default();
+        names.extend(fallback);
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+}

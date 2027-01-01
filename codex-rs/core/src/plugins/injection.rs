@@ -1,25 +1,28 @@
+//! Explicit mentions use the same visible MCP attribution as general plugin guidance.
+
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use codex_protocol::models::ResponseItem;
 
 use crate::context::ContextualUserFragment;
 use crate::context::PluginInstructions;
+use crate::mcp::PluginCapability;
+use crate::mcp::visible_plugin_servers;
 use crate::plugins::PluginCapabilitySummary;
 use crate::plugins::render_explicit_plugin_instructions;
-use codex_mcp::ResolvedMcpCatalog;
-use codex_mcp::ToolInfo;
-use codex_mcp::tool_is_model_visible;
+use crate::session::step_context::StepContext;
+use crate::tools::ToolRouter;
 
 #[derive(Default)]
-struct AvailablePluginCapabilities {
-    mcp_servers: Vec<String>,
+struct AvailablePluginCapabilities<'a> {
+    tool_servers: Vec<&'a str>,
+    resource_servers: Vec<&'a str>,
 }
 
-pub(crate) fn build_plugin_injections(
+pub(crate) async fn build_plugin_injections(
     mentioned_plugins: &[PluginCapabilitySummary],
-    mcp_tools: &[ToolInfo],
-    mcp_server_catalog: &ResolvedMcpCatalog,
+    step: &StepContext,
+    router: &ToolRouter,
 ) -> Vec<ResponseItem> {
     if mentioned_plugins.is_empty() {
         return Vec::new();
@@ -35,24 +38,17 @@ pub(crate) fn build_plugin_injections(
         })
         .collect::<HashMap<_, _>>();
 
-    let mut seen_server_names = HashSet::new();
-    for tool in mcp_tools.iter().filter(|tool| tool_is_model_visible(tool)) {
-        let name = tool.server_name.as_str();
-        if !seen_server_names.insert(name) {
-            continue;
-        }
-        let Some(server) = mcp_server_catalog.server(name) else {
-            continue;
-        };
-        let Some(attribution) = server.source().plugin_attribution() else {
-            continue;
-        };
-        if let Some(capabilities) = available_by_plugin.get_mut(attribution.plugin_id()) {
-            capabilities.mcp_servers.push(name.to_owned());
+    for (plugin_id, name, capability) in visible_plugin_servers(step, router).await {
+        if let Some(capabilities) = available_by_plugin.get_mut(plugin_id) {
+            match capability {
+                PluginCapability::Tools => capabilities.tool_servers.push(name),
+                PluginCapability::Resources => capabilities.resource_servers.push(name),
+            }
         }
     }
     for capabilities in available_by_plugin.values_mut() {
-        capabilities.mcp_servers.sort_unstable();
+        capabilities.tool_servers.sort_unstable();
+        capabilities.resource_servers.sort_unstable();
     }
 
     // Turn each explicit plugin mention into a developer hint that points the
@@ -63,7 +59,8 @@ pub(crate) fn build_plugin_injections(
             let capabilities = &available_by_plugin[plugin.config_name.as_str()];
             render_explicit_plugin_instructions(
                 plugin,
-                &capabilities.mcp_servers,
+                &capabilities.tool_servers,
+                &capabilities.resource_servers,
             )
             .map(PluginInstructions::new)
             .map(ContextualUserFragment::into)

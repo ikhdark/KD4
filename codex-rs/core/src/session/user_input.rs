@@ -49,27 +49,33 @@ impl SteerInputError {
         match self {
             Self::IdempotencyConflict => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
             Self::ReceiptUnavailable { .. } => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::InternalServerError),
             },
             Self::AdditionalContextUnavailable { .. } => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::InternalServerError),
             },
             Self::NoActiveTurn(_) => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
             Self::ExpectedTurnMismatch { .. } => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
             Self::ActiveTurnNotSteerable { turn_kind } => {
                 ErrorEvent {
                     message,
+                    replay_disposition: None,
                     codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
                         turn_kind: *turn_kind,
                     }),
@@ -77,10 +83,12 @@ impl SteerInputError {
             }
             Self::EmptyInput => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
             Self::PendingInputLimitExceeded { .. } => ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::ServerOverloaded),
             },
         }

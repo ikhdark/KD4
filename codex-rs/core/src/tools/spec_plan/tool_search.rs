@@ -24,9 +24,9 @@ pub(in crate::tools) fn registered_search_sources(
     registry: &ToolRegistry,
     prepared: Option<(&ToolSearchHandler, &HashMap<ToolName, usize>)>,
 ) -> String {
-    let infos = registry
-        .manifest_entries()
-        .into_iter()
+    let tools = registry.manifest_entries();
+    let infos = tools
+        .iter()
         .filter(|tool| tool.exposure() == ToolExposure::Deferred)
         .filter_map(|tool| {
             let info = prepared
@@ -36,7 +36,14 @@ pub(in crate::tools) fn registered_search_sources(
                 .or_else(|| tool.search_info_ref())?;
             Some((info, tool.authorization_class().native_capability_group()))
         });
-    crate::tools::handlers::tool_search_spec::render_tool_search_sources(infos)
+    let mut sources = crate::tools::handlers::tool_search_spec::render_tool_search_sources(infos);
+    if let Some(notice) = super::worker_exposure::worker_eligibility_notice(&tools) {
+        if !sources.is_empty() {
+            sources.push('\n');
+        }
+        sources.push_str(&notice);
+    }
+    sources
 }
 
 pub(super) fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut PlannedTools) {
@@ -108,7 +115,8 @@ pub(crate) fn tool_search_cache_context(
 ) -> serde_json::Value {
     let turn_context = step_context.turn.as_ref();
     serde_json::json!({
-        "enumeration_complete": step_context.mcp_discovery_complete(),
+        "inventory_gaps": step_context.mcp_discovery_gaps(),
+        "worker_scope": turn_context.session_source.is_non_root_agent(),
         "mcp_generation": step_context.mcp.generation(),
         "exposure": exposure_identity,
         "approval": turn_context.approval_policy.value(),

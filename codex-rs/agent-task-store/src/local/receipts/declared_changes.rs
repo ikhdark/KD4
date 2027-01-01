@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::scope::normalize_repo_path_async;
 use super::host_recorded;
+use super::patch_ledger::PatchLedger;
 use super::super::*;
 
 const READ_ONLY_DECLARES_NO_CHANGES: &str = "read-only assignments cannot declare source changes";
@@ -37,7 +38,12 @@ pub(super) async fn validate_declared_changes_tx(
     let after = crate::write_contract::capture_assignment_write_manifest(
         PathBuf::from(canonical_root.as_str()), assignment,
     ).await?;
-    validate_completion_manifest_delta(Path::new(&canonical_root), assignment, attempt, &before, &after, &declared, draft)?;
+    let ledger = PatchLedger::for_receipt_tx(
+        transaction, assignment, attempt.attempt_id, &mut draft.risks,
+    ).await?;
+    validate_completion_manifest_delta(
+        Path::new(&canonical_root), assignment, attempt, &before, &after, &declared, draft, ledger,
+    )?;
     Ok(Some(after))
 }
 
@@ -57,6 +63,10 @@ fn foreign_changes_note(paths: impl std::fmt::Display) -> String {
     format!("Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {paths}")
 }
 
+fn changed_after_patch(path: &str) -> String {
+    format!("This attempt patched {path}, but the file changed again after its last patch: by a command of this attempt or by another writer. Check the net change before attributing it.")
+}
+
 fn validate_completion_manifest_delta(
     root: &Path,
     assignment: &Assignment,
@@ -65,14 +75,15 @@ fn validate_completion_manifest_delta(
     after: &crate::SourceManifest,
     declared: &BTreeSet<String>,
     draft: &mut ReceiptDraft,
+    ledger: PatchLedger,
 ) -> StoreResult<()> {
     let mut authorizer = crate::write_contract::SourceWriteAuthorizer::new(root, assignment, attempt.amendment.as_ref())?;
     let changed = before.changes_to(after);
 
-    let written = draft.host_written_paths.take();
+    let written = ledger.complete().then_some(&ledger.postimages);
     let paths = changed.iter().map(|(path, _)| (*path).to_owned())
         .chain(declared.iter().cloned())
-        .chain(written.iter().flatten().cloned()).collect::<Vec<_>>();
+        .chain(written.into_iter().flat_map(|rows| rows.keys()).cloned()).collect::<Vec<_>>();
     let identities = crate::scope::ownership_path_identity_keys(root, &paths)?;
     let by_path = paths.iter().zip(&identities)
         .map(|(path, key)| (path.as_str(), key.as_str())).collect::<BTreeMap<_, _>>();
@@ -84,7 +95,7 @@ fn validate_completion_manifest_delta(
         }
     }
     let observed = changed.iter().map(|(path, _)| key_of(path)).collect::<BTreeSet<_>>();
-    let Some(written) = written.as_ref() else {
+    let Some(written) = written else {
         // Without ownership evidence, keep the existing unattributed, all-delta
         // comparison and enforce the contract conservatively on every operation.
         for (path, _) in &changed {
@@ -100,22 +111,31 @@ fn validate_completion_manifest_delta(
     if !unchanged.is_empty() {
         return Err(StoreError::InvalidAssignment(declared_changes_unobserved(unchanged, observed)));
     }
-    let written = written.iter().map(|path| key_of(path)).collect::<BTreeSet<_>>();
-    let claimed_foreign = declared.iter().filter(|path| !written.contains(key_of(path))).collect::<Vec<_>>();
+    let written = written.iter().map(|(path, hash)| (key_of(path), hash)).collect::<BTreeMap<_, _>>();
+    let claimed_foreign = declared.iter().filter(|path| !written.contains_key(key_of(path))).collect::<Vec<_>>();
     if !claimed_foreign.is_empty() {
         return Err(StoreError::InvalidAssignment(declared_changes_by_another_writer(claimed_foreign)));
     }
     let mut foreign = Vec::new();
     for (path, operation) in changed {
         let key = key_of(path);
-        if !written.contains(key) {
+        let Some(last_write) = written.get(key) else {
             foreign.push(path);
             continue;
-        }
+        };
         // Typed prohibitions govern this actor's mutations, not another
         // writer's workspace drift when the complete host ledger separates it.
         authorizer.authorize(path)?;
-        if !declared_keys.contains(key) {
+        let live = after.entries.binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok().and_then(|index| after.entries[index].content_hash.as_deref());
+        if last_write.as_deref() != live {
+            // A formatter that this attempt ran or a second writer changed this endpoint. The
+            // patch is known, but the operation from dispatch to handoff is not this patch's.
+            draft.risks.push(changed_after_patch(path));
+            if !declared_keys.contains(key) {
+                draft.declared_changes.push(host_recorded::patched(path.to_owned()));
+            }
+        } else if !declared_keys.contains(key) {
             draft.declared_changes.push(host_recorded::change(path, operation));
         }
     }

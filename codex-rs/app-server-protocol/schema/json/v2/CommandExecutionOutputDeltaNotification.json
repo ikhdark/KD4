@@ -1,6 +1,42 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "CommandOutputDisplay": {
+      "description": "Best-effort display only. Neither delivery nor absence of known gaps establishes complete capture of underlying process output.",
+      "properties": {
+        "gap": {
+          "description": "A known break in display continuity before or within this delta.",
+          "type": "boolean"
+        },
+        "incarnation": {
+          "description": "Opaque ID of this command start on this listener, not a process handle.",
+          "type": "string"
+        },
+        "replayed": {
+          "description": "True only for the tail offered to a newly attached observer.",
+          "type": "boolean"
+        },
+        "sequence": {
+          "description": "Zero-based UTF-8 byte offset in this stream's decoded listener output, before transport previews. Not a raw output cursor.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "The replay budget omitted earlier text from this stream.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "gap",
+        "incarnation",
+        "replayed",
+        "sequence",
+        "truncated"
+      ],
+      "type": "object"
+    },
     "ExecOutputStream": {
       "enum": [
         "stdout",
@@ -16,6 +52,17 @@
     },
     "delta": {
       "type": "string"
+    },
+    "display": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CommandOutputDisplay"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Absent on legacy or unscoped events."
     },
     "itemId": {
       "type": "string"

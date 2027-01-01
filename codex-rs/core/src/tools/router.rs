@@ -169,6 +169,14 @@ impl ToolRouter {
         self.registry.tool_exposure(name)
     }
 
+    pub(crate) fn has_mcp_handler(&self, name: &ToolName) -> bool {
+        use crate::tools::registry::ToolExposure;
+        self.registry.registered_tool(name).is_some_and(|tool| {
+            tool.provider_authority().is_some()
+                && matches!(tool.exposure(), ToolExposure::Direct | ToolExposure::Deferred)
+        })
+    }
+
     pub(crate) fn native_name(&self, name: &ToolName) -> Option<&str> {
         self.registry.registered_tool(name)?.native_name()
     }

@@ -19,7 +19,6 @@ use self::callbacks::finish_callbacks;
 use self::callbacks::report_task_result;
 use self::callbacks::spawn_tool;
 use self::conversions::output_item;
-use self::conversions::runtime_request;
 use self::finalization::Finalization;
 use self::finalization::FinalizationStep;
 use self::finalization::RuntimeCompletion;
@@ -77,7 +76,6 @@ impl CellActor {
         ),
         String,
     > {
-        let default_tool_timeout_ms = request.default_tool_timeout_ms;
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::channel(OBSERVATION_COMMAND_CAPACITY);
         let (initial_response_tx, initial_response_rx) = oneshot::channel();
@@ -85,9 +83,8 @@ impl CellActor {
         let (runtime_tx, runtime_terminate_handle, start_gate) = crate::runtime::spawn_runtime_with_catalog(
             stored_values,
             preimages,
-            runtime_request(request),
+            request,
             catalog,
-            default_tool_timeout_ms,
             event_tx,
             Arc::clone(&output_admission),
             task_failure_handler.clone(),

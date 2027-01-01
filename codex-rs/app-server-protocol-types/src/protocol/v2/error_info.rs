@@ -4,6 +4,7 @@ use std::fmt;
 
 use codex_protocol::protocol::CodexErrorInfo as CoreCodexErrorInfo;
 use codex_protocol::protocol::NonSteerableTurnKind as CoreNonSteerableTurnKind;
+use codex_protocol::protocol::ReplayDisposition as CoreReplayDisposition;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -24,6 +25,17 @@ v2_enum_from_core! {
     #[ts(export_to = "v2/")]
     pub enum NonSteerableTurnKind from CoreNonSteerableTurnKind {
         Compact,
+    }
+}
+
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum ReplayDisposition from CoreReplayDisposition {
+        /// The provider may have accepted the generation. Continue from known work; do not resend it.
+        DoNotReplayOutcomeUnknown,
     }
 }
 

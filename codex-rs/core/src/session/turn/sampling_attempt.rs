@@ -80,7 +80,9 @@ use crate::session::response_diagnostics::warn_on_server_model_once;
 
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
+    pub(super) output_started: bool,
     pub(super) accepted_output: bool,
+    pub(super) accepted_client_tool: bool,
     pub(super) response_id: Option<String>,
     pub(super) response_started: bool,
     pub(super) provider_action_possible: bool,
@@ -341,6 +343,7 @@ pub(super) fn try_run_sampling_request<'a>(
                     break Err(err.into_response_error());
                 }
                 None => {
+                    stream_failure_source = stream_retry_source.take();
                     break Err(CodexErr::Stream(
                         codex_protocol::error::STREAM_CLOSED_BEFORE_COMPLETION.into(),
                         None,
@@ -372,6 +375,10 @@ pub(super) fn try_run_sampling_request<'a>(
                 {
                     break Err(err);
                 }
+            }
+            // Track partial items separately from output committed below.
+            if !attempt_progress.output_started && event.advances_model_response() {
+                attempt_progress.output_started = true;
             }
             // A done item need not be preceded by an added item. Neither a
             // local checkpoint nor missing final usage settles a remote effect.
@@ -427,6 +434,7 @@ pub(super) fn try_run_sampling_request<'a>(
                     // history. Only handled output invalidates the request snapshot.
                     attempt_progress.accepted_output = true;
                     if let Some(tool_future) = output_result.tool_future {
+                        attempt_progress.accepted_client_tool = true;
                         interruption_tool_identities_known &= accepted_tool_candidate.is_some();
                         if let Some((id, item)) = accepted_tool_candidate {
                             accepted_tool_items.insert(id, item);

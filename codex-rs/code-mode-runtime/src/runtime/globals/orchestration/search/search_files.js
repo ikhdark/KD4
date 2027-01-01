@@ -1,5 +1,93 @@
-// Search result parsing and coverage; the native search owner supplies exact streams.
-const maxHydratedFiles = 8;
+// Search result parsing and coverage over exact native streams or guarded match records.
+// `clip` says where the text lies if the producer sent only the part around the first match:
+// its byte offset in the line, and the bytes of the whole line.
+function searchWindow(text, submatches, bytes, clip) {
+  const [base, total] = clip ?? [0, 0];
+  let start = 0;
+  let end = Math.min(text.length, text.length > 240 ? 239 : 240);
+  if ((text.length > 240 || clip) && Array.isArray(submatches)) {
+    const hit = submatches.find((match) =>
+      Number.isSafeInteger(match.start) && match.start >= 0);
+    if (hit) {
+      // rg offsets count UTF-8 bytes, not JavaScript code units.
+      let offset = base, at = 0;
+      while (at < text.length && offset < hit.start) {
+        const cp = text.codePointAt(at);
+        offset += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+        at += cp > 65535 ? 2 : 1;
+      }
+      if (offset === hit.start) {
+        start = Math.max(0, at - 80);
+        if (start && /[\uDC00-\uDFFF]/.test(text[start])) --start;
+        // Move only as far as needed to keep the whole first
+        // match, without counting UTF-8 byte offsets as JS indices.
+        const match = hit.match?.text;
+        if (typeof match === "string" && match.length <= 238 &&
+            at + match.length > start + 238 && text.startsWith(match, at)) {
+          start = at + match.length - 238;
+          if (/[\uDC00-\uDFFF]/.test(text[start])) ++start;
+        }
+        end = Math.min(text.length, start + 238);
+      }
+    }
+  }
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) --end;
+  const line_byte_start = base + bytes(text.slice(0, start));
+  const line_byte_end = base + bytes(text.slice(0, end));
+  const omitted_prefix = line_byte_start > 0;
+  const omitted_suffix = end < text.length || line_byte_end < total;
+  return {
+    text: (omitted_prefix ? "…" : "") + text.slice(start, end) + (omitted_suffix ? "…" : ""),
+    ...(omitted_prefix || omitted_suffix
+      ? { truncated: true, line_byte_start, line_byte_end, omitted_prefix, omitted_suffix } : {}),
+  };
+}
+
+function searchRow(line, { text, ...truncation }, counts, patterns) {
+  return {
+    line,
+    text,
+    pattern_counts: counts.flatMap((count, index) => count ? [{ id: patterns[index].id, occurrences: count }] : []),
+    ...truncation,
+  };
+}
+
+function searchPreview(line, text, submatches, counts, patterns, bytes) {
+  return searchRow(line, searchWindow(text, submatches, bytes), counts, patterns);
+}
+
+function searchDelivery(files, hydration, excerptsOmitted, projected) {
+  const previewTruncated = files.some(entry => entry.lines?.some(line => line.truncated));
+  return { complete: !previewTruncated && !excerptsOmitted && (!hydration || hydration.complete),
+    truncated: previewTruncated || excerptsOmitted > 0 || hydration?.truncated === true,
+    exact_capture_complete: !projected, ...(projected && { match_records_complete: true }),
+    preview_truncated: previewTruncated,
+    ...(excerptsOmitted > 0 && { excerpts_omitted: excerptsOmitted }),
+    hydration_truncated: hydration?.truncated === true };
+}
+
+// The cursor stores one compact tuple per line: its preview, or for hydration the exact
+// text that the source is checked against. Expand only the rows being delivered.
+async function materializeSearchPage(result, files, options, bytes) {
+  const patterns = result.pattern_counts;
+  const literal = Array.isArray(result.pattern);
+  const classify = createLiteralClassifier(patterns, literal, options.ignore_case);
+  const hydrationHits = new Map();
+  for (const entry of files) {
+    const hits = [];
+    hydrationHits.set(entry, hits);
+    entry.lines = entry.lines.map(row => {
+      if (typeof row[1] === "object") return searchRow(...row, patterns);
+      const [line, start, text, occurrences, first] = row;
+      if (options.hydrate && hits.length < maxHydratedMatches) hits.push({ line, start, text });
+      const counts = literal ? classify(text.replace(/\n$/, "")) : [occurrences];
+      return searchPreview(line, text.replace(/\r?\n$/, ""), first ? [first] : [], counts, patterns, bytes);
+    });
+  }
+  const hydration = options.hydrate ? await hydrateSearch(files, hydrationHits, options) : undefined;
+  return { delivery: searchDelivery(files, hydration, 0, true),
+    ...(hydration && { hydration, truncated: hydration.truncated }) };
+}
 
 function installSearchFiles({fail, integer, capped, bytes, capability}) {
   Object.defineProperty(globalThis, "search_files", {
@@ -68,53 +156,30 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       const jsonSearch = lines || multi || (count_only && new Set(paths).size > 1);
       const literal = fixed && multi;
       const classify = createLiteralClassifier(patterns, literal, ignore_case);
-      // Extend the existing authorized snapshot/structure owner, not rg's
-      // previews: one bounded read per file, normalized/deduplicated selectors,
-      // whole-source hashes and immutable recovery for oversized selections.
       const read = hydrate ? capability("read_file") : undefined;
       const inspect = __codex_native_search();
-      // Fixed flags keep the record format independent of user configuration:
-      // Search NUL-containing files as text: otherwise rg can silently stop at
-      // a NUL without a per-file JSON event, even for a negative result.
-      const args = [
-        "--no-config",
-        "--text",
-        "--color",
-        "never",
-        "--null",
-        "--path-separator",
-        "/",
-        "--with-filename",
-      ];
-      args.push(ignore_case ? "--ignore-case" : "--case-sensitive");
-      if (literal && ignore_case) args.push("--no-unicode");
-      if (fixed) args.push("--fixed-strings");
-      if (hidden) args.push("--hidden");
-      if (no_ignore) args.push("--no-ignore");
-      for (const g of globs) args.push("--glob", g);
-      // One lookahead distinguishes an exact limit from omitted matches; it is
-      // never included in counts, previews or hydration selections.
-      args.push(...(jsonSearch
-        ? ["--json", ...(lines && !paged ? ["--max-count", String(max_per_file + 1)] : [])]
-        : ["--count", "--stats"]));
+      // Record the request as intent, not a reconstruction of the native launcher's argv.
       // Only the producer needs the literal union. Keep the complete
       // ordered ID list for classification, including deliberate aliases.
-      const probes = [...new Set(patterns.map(item => item.pattern))];
-      for (const probe of probes) args.push("--regexp", probe);
-      args.push("--", ...new Set(paths));
+      const intent = {
+        operation: "search", arguments: {
+          paths: [...new Set(paths)], patterns: [...new Set(patterns.map(item => item.pattern))], globs,
+          fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
+          json: jsonSearch, ...(!jsonSearch ? { count_stats: true } : {}),
+          ...(paged ? { project_matches: true } : {}),
+          // A list of literals is counted in the whole line, and hydration checks it.
+          ...(paged && !hydrate && !literal ? { preview_matches: true } : {}),
+          // One lookahead distinguishes an exact limit from omitted matches; it is
+          // never included in counts, previews or hydration selections.
+          ...(lines && !paged ? { max_count: max_per_file + 1 } : {}),
+        },
+      };
       const scopeOptions = { path: paths, glob: globs, hidden, no_ignore, lines, max_per_file,
         ...(paged ? { page_size: null } : {}) };
-      const evidence = { program: "rg", args, semantics,
+      const evidence = { intent, semantics,
         coverage: { complete: false, scope: __codex_search_scope(scopeOptions) } };
       try {
-        evidence.result = await inspect({
-          operation: "search", arguments: {
-            paths: [...new Set(paths)], patterns: probes, globs,
-            fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
-            json: jsonSearch, ...(!jsonSearch ? { count_stats: true } : {}),
-            ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
-          },
-        });
+        evidence.result = await inspect(intent);
       } catch (cause) {
         throw __codex_search_failure(cause, "search_files", scopeOptions, evidence);
       }
@@ -132,10 +197,11 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           evidence,
         );
       }
-      // Running observations are display packets. Only the terminal carries
-      // exact cumulative streams; intermediate packets need not be complete.
-      if (result.streams_complete !== true ||
-        typeof result.stdout !== "string" ||
+      // Projected records are not raw stdout. Require the producer's
+      // completion receipt for the representation that was requested.
+      const commandOutput = paged ? result.match_records : result.stdout;
+      if ((paged ? result.match_records_complete : result.streams_complete) !== true ||
+        typeof commandOutput !== "string" ||
         (result.stderr != null && typeof result.stderr !== "string")) {
         evidence.coverage = { complete: false, lower_bound: true,
           scope, scope_exhausted: null,
@@ -202,8 +268,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           offset = end + 1;
         }
       } else {
-        const commandOutput = result.stdout;
-        let openPath;
+        let openPath, openPathData;
         if (result.regex_rejected !== true && !commandOutput.endsWith("\n")) unparsed = true;
         const recordAt = (offset) => {
           const end = commandOutput.indexOf("\n", offset);
@@ -223,6 +288,20 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           } catch {
             unparsed = true;
             continue;
+          }
+          // The producer elides the repeated path only inside a checked
+          // begin/end group. Keep unsupported events on the ordinary path.
+          const projected = paged && Array.isArray(event) ? event : null;
+          if (projected) {
+            const [line_number, absolute_offset, text, count, first, clip] = projected;
+            if ((clip ? projected.length !== 6 || clip.length !== 2 || !clip.every(Number.isSafeInteger) : projected.length !== 5) ||
+                !Number.isSafeInteger(absolute_offset) ||
+                absolute_offset < 0 || !Number.isSafeInteger(count) || count < 0) {
+              unparsed = true;
+              continue;
+            }
+            event = { type: "match", data: { path: openPathData, line_number,
+              absolute_offset, lines: { text }, submatches: first ? [first] : [] } };
           }
           if (
             !["begin", "match", "context", "end", "summary"].includes(
@@ -246,12 +325,14 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           if (event.type === "begin") {
             if (openPath !== undefined) unparsed = true;
             openPath = eventPath;
+            openPathData = data?.path;
             continue;
           }
           if (openPath !== eventPath) unparsed = true;
           if (event.type === "end") {
             ++rawMatchingFiles;
             openPath = undefined;
+            openPathData = undefined;
           }
           if (event.type === "match") ++rawMatchingLines;
           if (
@@ -295,7 +376,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               // Keep only offsets into the immutable capture; compare full
               // normalized identities only for actual overlapping observations.
               const prior = recordAt(previous);
-              if (prior !== record && identity(JSON.parse(prior).data) !== identity(data)) unparsed = true;
+              if (prior !== record && (projected || prior.startsWith("[") || identity(JSON.parse(prior).data) !== identity(data))) unparsed = true;
               continue;
             }
             seen.set(data.line_number, recordOffset);
@@ -307,7 +388,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
             const excerptMatches = literal ? excerpts?.capture() : undefined;
             const counts = literal
               ? classify(data.lines.text.replace(/\n$/, ""), excerptMatches?.record)
-              : [data.submatches?.length];
+              : [projected ? projected[3] : data.submatches?.length];
             if (counts.some(count => !Number.isSafeInteger(count) || count < 0)) {
               unparsed = true;
               continue;
@@ -316,11 +397,20 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               entry.pattern_counts[index].occurrences += count;
               entry.pattern_counts[index].matching_lines += Number(count > 0);
             });
+            if (paged) {
+              entry.lines.push(!hydrate
+                ? [data.line_number, searchWindow(text, data.submatches, bytes, projected?.[5]), counts]
+                : projected ?? [data.line_number, data.absolute_offset, data.lines.text,
+                  data.submatches?.length, data.submatches?.[0] ?? null]);
+              ++entry.count;
+              files.set(key, entry);
+              continue;
+            }
             if (hydrate) {
               const hits = hydrationHits.get(entry) ?? [];
               hydrationHits.set(entry, hits);
               // Context plus enclosing uses at most the owner's 64 selectors.
-              if (hits.length < 32)
+              if (hits.length < maxHydratedMatches)
                 hits.push({ line: data.line_number, start: data.absolute_offset,
                   text: data.lines.text });
             }
@@ -328,49 +418,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
             if (windows) {
               entry.lines.push(...windows);
             } else if (lines) {
-              let start = 0;
-              let end = Math.min(text.length, text.length > 240 ? 239 : 240);
-              if (text.length > 240 && Array.isArray(data.submatches)) {
-                const hit = data.submatches.find((match) =>
-                  Number.isSafeInteger(match.start) && match.start >= 0);
-                if (hit) {
-                  // rg offsets count UTF-8 bytes, not JavaScript code units.
-                  let offset = 0, at = 0;
-                  while (at < text.length && offset < hit.start) {
-                    const cp = text.codePointAt(at);
-                    offset += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
-                    at += cp > 65535 ? 2 : 1;
-                  }
-                  if (offset === hit.start) {
-                    start = Math.max(0, at - 80);
-                    if (start && /[\uDC00-\uDFFF]/.test(text[start])) --start;
-                    // Move only as far as needed to keep the whole first
-                    // match, without counting UTF-8 byte offsets as JS indices.
-                    const match = hit.match?.text;
-                    if (typeof match === "string" && match.length <= 238 &&
-                        at + match.length > start + 238 && text.startsWith(match, at)) {
-                      start = at + match.length - 238;
-                      if (/[\uDC00-\uDFFF]/.test(text[start])) ++start;
-                    }
-                    end = Math.min(text.length, start + 238);
-                  }
-                }
-              }
-              if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) --end;
-              const truncated = start > 0 || end < text.length;
-              const preview = (start ? "…" : "") + text.slice(start, end) +
-                (end < text.length ? "…" : "");
-              if (paged || entry.count < max_per_file) {
-                entry.lines.push({
-                  line: data.line_number,
-                  text: preview,
-                  pattern_counts: counts.flatMap((count, index) => count ? [{ id: patterns[index].id, occurrences: count }] : []),
-                  ...(truncated ? { truncated: true,
-                    line_byte_start: bytes(text.slice(0, start)),
-                    line_byte_end: bytes(text.slice(0, end)),
-                    omitted_prefix: start > 0, omitted_suffix: end < text.length } : {}),
-                });
-              }
+              entry.lines.push(searchPreview(data.line_number, text, data.submatches, counts, patterns, bytes));
             }
             entry.count++;
           } else {
@@ -421,38 +469,9 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         occurrences: pattern_counts.reduce((sum, item) => sum + item.occurrences, 0),
         ...totals,
       } : undefined;
-      let hydration;
-      if (hydrate) {
-        hydration = { complete: true, truncated: false, files_read: 0,
-          max_files: maxHydratedFiles, max_matches_per_file: 32,
-          max_bytes_per_file: 1024 * 1024 };
-        const encoder = new TextEncoder();
-        // Reserve slots before dispatch. A failed read never discards a
-        // sibling or changes the selected file set.
-        const hydrateFile = createSearchHydrator({hydrationHits, enclosing, context_lines, read, encoder});
-        const selected = new Set();
-        for (const entry of sorted) {
-          if (selected.size >= maxHydratedFiles) break;
-          if (!entry.binary && entry.path && hydrationHits.get(entry)?.length) selected.add(entry);
-        }
-        hydration.files_read = selected.size;
-        // All started native calls settle before propagating an unexpected
-        // processing error. Ordinary per-file read errors remain in the rows.
-        // At most eight are in flight; a slot refills as soon as its read ends.
-        await __codex_bounded_in_order(sorted, 8,
-          entry => hydrateFile(entry, selected.has(entry)));
-        for (const entry of sorted) {
-          hydration.complete &&= entry.hydration.complete;
-          hydration.truncated ||= entry.hydration.truncated;
-        }
-      }
-      const previewTruncated = sorted.some(entry => entry.lines?.some(line => line.truncated));
-      const excerptsOmitted = excerpts?.summary.omitted ?? 0;
-      const delivery = { complete: !previewTruncated && !excerptsOmitted && (!hydration || hydration.complete),
-        truncated: previewTruncated || excerptsOmitted > 0 || hydration?.truncated === true,
-        exact_capture_complete: true, preview_truncated: previewTruncated,
-        ...(excerptsOmitted > 0 && { excerpts_omitted: excerptsOmitted }),
-        hydration_truncated: hydration?.truncated === true };
+      const hydration = hydrate && !paged
+        ? await hydrateSearch(sorted, hydrationHits, { enclosing, context_lines }, read) : undefined;
+      const delivery = searchDelivery(sorted, hydration, excerpts?.summary.omitted ?? 0, paged);
       return {
         pattern,
         ...(result.regex_rejected === true ? {regex_rejected:true, exit_code:code, stderr:result.stderr} : {}),
@@ -486,6 +505,6 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           ? { hint: result.repair }
           : {}),
       };
-    }, {integer, capped}),
+    }, {integer, capped, bytes}),
   });
 }

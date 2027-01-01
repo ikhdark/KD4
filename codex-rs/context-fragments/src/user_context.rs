@@ -45,6 +45,7 @@ pub fn is_standard_contextual_user_text(text: &str) -> bool {
     matches_any(STARTUP, text)
         || matches_any(RUNTIME, text)
         || AdditionalContextUserFragment::matches_text(text)
+        || AdditionalContextUserFragment::matches_runtime_notice(text)
         || is_internal_context(text)
 }
 

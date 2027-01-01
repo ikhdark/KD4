@@ -131,6 +131,7 @@ impl Session {
                     id: sub_id.to_string(),
                     msg: EventMsg::Error(ErrorEvent {
                         message: message.clone(),
+                        replay_disposition: None,
                         codex_error_info: Some(CodexErrorInfo::BadRequest),
                     }),
                 })

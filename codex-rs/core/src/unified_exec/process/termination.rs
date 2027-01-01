@@ -1,3 +1,4 @@
+//! Process-owned silence observation, cancellation and tree shutdown confirmation.
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -53,13 +54,11 @@ impl UnifiedExecProcess {
                         }
                         notice_armed = false;
                         // One notice per silent interval; only real output re-arms it.
-                        // Keep diagnostics out of stdout/stderr and the retained artifact.
+                        // The live receipt carries session_capabilities.observation.
+                        // Wake the poll without inserting instructions into its transcript.
                         process.silent_for_ms.store(stall_timeout_ms, Ordering::Release);
                         *process.silence_notice_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last_output_at);
-                        let message = format!(
-                            "\n[harness: no output observed for {stall_timeout_ms} milliseconds; process exit not observed, termination not requested. Resume this session; do not restart the command.]\n"
-                        );
-                        output_buffer.push_display_notice(message.as_bytes());
+                        output_buffer.report_silence();
                         drop(output_buffer);
                         process.output_notify.notify_waiters();
                         process.interaction_requested.notify_waiters();
@@ -73,6 +72,28 @@ impl UnifiedExecProcess {
         } else {
             tokio::spawn(watchdog);
         }
+    }
+
+    /// Publish one cause and disposition together. Prefer a native exit
+    /// already visible to the owner, even before its receiver runs, and
+    /// never reclassify another cancellation or synthesize an exit code.
+    pub(in crate::unified_exec) fn request_runtime_timeout(
+        &self,
+        timeout_ms: std::num::NonZeroU32,
+    ) -> bool {
+        const RUNTIME_TIMEOUT: &str = "Process exceeded its runtime deadline";
+        self.state_tx.send_if_modified(|state| {
+            if state.has_exited || state.shutdown.is_some() || state.failure_message.is_some()
+                || self.termination_was_requested() || self.process_handle.has_exited()
+                || self.process_handle.exit_code().is_some()
+            {
+                return false;
+            }
+            self.process_handle.begin_termination();
+            state.shutdown = Some(crate::tools::context::ExecShutdownStatus::CancellationRequested);
+            state.failure_message = Some(format!("{RUNTIME_TIMEOUT} ({timeout_ms} ms)"));
+            true
+        })
     }
 
     pub(in crate::unified_exec) fn finish_termination(&self) {

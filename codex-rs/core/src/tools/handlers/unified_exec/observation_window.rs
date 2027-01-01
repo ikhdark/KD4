@@ -21,6 +21,9 @@ impl ExecCommandArgs {
     pub(super) fn observation_window(&self, nested: bool, plain_search: bool) -> (u64, bool) {
         if !nested || self.yield_time_requested {
             (self.yield_time_ms, false)
+        } else if self.pipe_stdin {
+            // A silent reader cannot progress until the caller has this handle.
+            (crate::unified_exec::MIN_YIELD_TIME_MS, false)
         } else if self.tty {
             (self.yield_time_ms.max(NESTED_EXEC_YIELD_TIME_MS), false)
         } else if plain_search {

@@ -31,6 +31,7 @@ impl Session {
             turn_context,
             EventMsg::Error(ErrorEvent {
                 message,
+                replay_disposition: None,
                 codex_error_info: Some(error),
             }),
         )
@@ -52,11 +53,6 @@ impl Session {
     /// cancellation. Explicitly tailored user-facing errors remain separate.
     pub(in crate::session) async fn report_turn_codex_error(&self, turn_context: &TurnContext, error: &CodexErr) {
         self.track_turn_codex_error(turn_context, error);
-        self.publish_turn_error(
-            turn_context,
-            error.to_codex_protocol_error(),
-            error.to_error_event(None).message,
-        )
-        .await;
+        self.send_event(turn_context, EventMsg::Error(error.to_error_event(None))).await;
     }
 }

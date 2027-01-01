@@ -15,6 +15,7 @@ workspace = true
 anyhow = { workspace = true }
 async-io = { workspace = true }
 codex-exec-server = { workspace = true }
+codex-file-system = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 codex-utils-string = { workspace = true }
 hex = { workspace = true }

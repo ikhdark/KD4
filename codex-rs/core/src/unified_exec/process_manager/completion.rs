@@ -231,6 +231,11 @@ impl UnifiedExecProcessManager {
         let mut buffer = output_buffer.lock().await;
         let mut store = self.process_store.lock().await;
         response.stream_chunks = stream_chunks;
+        // Shutdown can race the preceding observation. Preserve its cause
+        // on both the returned response and the replay committed below.
+        if response.error.is_none() && process.shutdown_status().is_some() {
+            response.error = process.failure_message();
+        }
         let Some(id) = response.process_id.filter(|id| {
             store.processes.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.process, process))
         }) else {

@@ -1,4 +1,7 @@
+//! Decodes per-stream UTF-8 and feeds the same display to live and rejoining observers.
+
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
+use crate::thread_state::CommandOutputReplay;
 use codex_app_server_protocol_types::CommandExecutionOutputDeltaNotification;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_protocol::ThreadId;
@@ -9,18 +12,39 @@ use std::collections::HashMap;
 /// A thread listener owns the decoder for exactly one event stream generation.
 #[derive(Default)]
 pub(crate) struct CommandOutputDecoder {
-    // Only incomplete UTF-8 suffixes (at most three bytes) are retained.
+    replay: CommandOutputReplay,
+    // Decoding retains only incomplete UTF-8 suffixes (at most three bytes).
     suffixes: HashMap<(String, String, bool), Vec<u8>>,
 }
 
 impl CommandOutputDecoder {
+    pub(super) fn start(&mut self, turn_id: &str, item_id: &str) {
+        self.suffixes.retain(|(turn, item, _), _| turn != turn_id || item != item_id);
+        self.replay.start(turn_id, item_id);
+    }
+
+    pub(super) fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        self.suffixes.retain(|(turn, item, _), _| keep(turn, item));
+        self.replay.retain(keep);
+    }
+
+    pub(crate) fn append_display_tail(
+        &self,
+        state: &crate::thread_state::ThreadState,
+        prefix: &mut Vec<ServerNotification>,
+    ) {
+        self.replay.append_to(state, prefix);
+    }
     pub(super) fn push(
         &mut self,
         thread_id: ThreadId,
         turn_id: String,
         event: ExecCommandOutputDeltaEvent,
     ) -> Option<ServerNotification> {
-        let ExecCommandOutputDeltaEvent { call_id, stream, chunk } = event;
+        let ExecCommandOutputDeltaEvent { call_id, stream, chunk, gap_before } = event;
+        if gap_before {
+            self.replay.mark_gap(&turn_id, &call_id, &stream);
+        }
         let key = (turn_id, call_id, stream == ExecOutputStream::Stderr);
         let mut bytes = match self.suffixes.remove(&key) {
             Some(mut suffix) => {
@@ -57,7 +81,7 @@ impl CommandOutputDecoder {
                 (String::from_utf8_lossy(&bytes).into_owned(), decoding_lossy)
             }
         };
-        Some(Self::notification(thread_id, key.0, key.1, stream, delta, decoding_lossy))
+        Some(self.notification(thread_id, key.0, key.1, stream, delta, decoding_lossy))
     }
 
     pub(super) async fn finish(
@@ -67,21 +91,20 @@ impl CommandOutputDecoder {
         call_id: &str,
         outgoing: &ThreadScopedOutgoingMessageSender,
     ) {
-        if self.suffixes.is_empty() {
-            return;
-        }
         for stream in [ExecOutputStream::Stdout, ExecOutputStream::Stderr] {
             let key = (turn_id.to_owned(), call_id.to_owned(), stream == ExecOutputStream::Stderr);
             if let Some(bytes) = self.suffixes.remove(&key) {
-                outgoing.send_server_notification(Self::notification(
+                outgoing.send_server_notification(self.notification(
                     thread_id, key.0, key.1, stream,
                     String::from_utf8_lossy(&bytes).into_owned(), /*decoding_lossy*/ true,
                 )).await;
             }
         }
+        self.replay.finish(turn_id, call_id);
     }
 
     fn notification(
+        &mut self,
         thread_id: ThreadId,
         turn_id: String,
         item_id: String,
@@ -89,13 +112,16 @@ impl CommandOutputDecoder {
         delta: String,
         decoding_lossy: bool,
     ) -> ServerNotification {
-        ServerNotification::CommandExecutionOutputDelta(CommandExecutionOutputDeltaNotification {
+        let mut notification = CommandExecutionOutputDeltaNotification {
             thread_id: thread_id.to_string(),
             turn_id,
             item_id,
             delta,
             stream,
             decoding_lossy,
-        })
+            display: None,
+        };
+        self.replay.record(&mut notification);
+        ServerNotification::CommandExecutionOutputDelta(notification)
     }
 }

@@ -14,6 +14,22 @@ use serde_json::Value;
 use tracing::trace;
 use tracing::warn;
 
+// Keep the original discriminant comparison private to metadata discovery.
+// Serde's error text can include arbitrary payload data.
+#[derive(thiserror::Error)]
+#[error("{cause} at rollout record {record_number}")]
+struct DecodeFailure {
+    record_number: usize,
+    cause: crate::history_gap::Cause,
+    variant_error: Option<serde_json::Error>,
+}
+
+impl std::fmt::Debug for DecodeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// Decode current rollout JSONL records with a stable record ordinal and thread identity.
 #[derive(Default)]
 pub(crate) struct RolloutRecordDecoder {
@@ -92,11 +108,11 @@ impl RolloutRecordDecoder {
         self.begin_record();
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => {
+            Err(_) => {
                 warn!(target: super::super::LOG_TARGET,
                     record = self.record_number,
                     bytes = line.len(),
-                    "failed to parse rollout record as JSON: {e}"
+                    "failed to parse rollout record as JSON"
                 );
                 self.parse_errors = self.parse_errors.saturating_add(1);
                 return Ok(None);
@@ -173,30 +189,34 @@ impl RolloutRecordDecoder {
             Err(e) => {
                 // A checkpoint replaces the entire model history. Skipping a malformed or
                 // unsupported checkpoint would reconstruct a different conversation.
-                if compacted {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid compaction checkpoint at rollout record {record_number}: {e}"),
-                    ));
-                }
-                if settings_record {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid settings at rollout record {record_number}: {e}"),
-                    ));
-                }
-                // Match the Serde diagnostic itself, not quoted record data inside it.
-                if !secondary_metadata && e.to_string().starts_with("unknown variant `") {
-                    return Err(IoError::new(
-                        ErrorKind::Unsupported,
-                        format!("unsupported rollout representation at record {record_number}: {e}"),
-                    ));
-                }
-                trace!(target: super::super::LOG_TARGET, "failed to parse rollout line: {e}");
-                self.parse_errors = self.parse_errors.saturating_add(1);
-                Ok(None)
+                let (kind, cause, variant_error) = if compacted {
+                    (ErrorKind::InvalidData, crate::history_gap::Cause::InvalidCheckpoint, None)
+                } else if settings_record {
+                    (ErrorKind::InvalidData, crate::history_gap::Cause::InvalidSettings, None)
+                } else if !secondary_metadata && e.to_string().starts_with("unknown variant `") {
+                    // Match the Serde diagnostic itself, not quoted record data inside it.
+                    (ErrorKind::Unsupported, crate::history_gap::Cause::UnsupportedRepresentation, Some(e))
+                } else {
+                    trace!(target: super::super::LOG_TARGET, record_number, "failed to parse rollout line");
+                    self.parse_errors = self.parse_errors.saturating_add(1);
+                    return Ok(None);
+                };
+                Err(IoError::new(kind, DecodeFailure { record_number, cause, variant_error }))
             }
         }
+    }
+
+    pub(crate) fn is_unknown_record_type(error: &IoError, record_type: &str) -> bool {
+        error.get_ref()
+            .and_then(|inner| inner.downcast_ref::<DecodeFailure>())
+            .and_then(|failure| failure.variant_error.as_ref())
+            .is_some_and(|error| error.to_string().contains(&format!("unknown variant `{record_type}`")))
+    }
+
+    pub(super) fn refusal(error: &IoError) -> crate::history_gap::Cause {
+        error.get_ref()
+            .and_then(|inner| inner.downcast_ref::<DecodeFailure>())
+            .map_or(crate::history_gap::Cause::InvalidVersion, |failure| failure.cause)
     }
 
     pub(crate) fn finish(&self, path: &Path) -> std::io::Result<Option<ThreadId>> {

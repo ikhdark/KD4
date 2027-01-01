@@ -6,7 +6,6 @@ use codex_protocol::artifact::script_pages::serialized_len;
 
 use super::FinishedLog;
 use super::io_error;
-use super::line_index::CommandLogReader;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
 
@@ -28,7 +27,7 @@ impl SearchPages {
         selector: &ToolOutputSelector,
         remaining: &mut usize,
     ) -> Result<serde_json::Value, crate::ReadToolOutputError> {
-        let FinishedLog { file, capture, cancellation, .. } = log;
+        let FinishedLog { capture, cancellation, .. } = log;
         // The shared selector enforces the smaller regex verification
         // budget after literal candidate discovery on the retained bytes.
         let limit = crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
@@ -54,7 +53,7 @@ impl SearchPages {
             }
         } else {
             if self.snapshot.is_none() {
-                let mut reader = CommandLogReader { file, cancellation };
+                let mut reader = log.reader();
                 reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
                 let mut bytes = Vec::new();
                 reader.take(crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64 + 1)

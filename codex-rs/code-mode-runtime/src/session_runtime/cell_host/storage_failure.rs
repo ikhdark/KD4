@@ -8,6 +8,10 @@ const RECOVER_REJECTED_COMMIT: &str =
 const RECOVER_UNKNOWN_COMMIT: &str =
     "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell";
 
+
+pub(crate) fn quota_rejection(error: &str) -> String {
+    storage_failure_text(Some(error), &stored_value_limit_message(), StoreCommitFailure::Rejected)
+}
 pub(super) fn snapshot_precommit_timeout(event: CellEvent) -> CellEvent {
     annotate_failure(event, snapshot_precommit_error)
 }

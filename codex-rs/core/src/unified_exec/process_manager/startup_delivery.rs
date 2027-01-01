@@ -215,6 +215,7 @@ pub(super) fn start_direct_completion(
                     codex_protocol::protocol::EventMsg::Error(
                         codex_protocol::protocol::ErrorEvent {
                             message,
+                            replay_disposition: None,
                             codex_error_info: Some(codex_protocol::protocol::CodexErrorInfo::Other),
                         },
                     ),

@@ -7,6 +7,7 @@ pub(crate) mod identity;
 pub(crate) mod installed;
 mod receipt;
 mod sources;
+mod witness;
 
 use crate::FeatureStatus;
 use serde::Deserialize;
@@ -44,12 +45,15 @@ pub struct Case {
     observe: BTreeMap<String, Value>,
     #[serde(default)]
     control: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    witness: Option<witness::Witness>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub feature: String,
+    obligation_id: Option<String>,
     pub target: String,
     pub workdir: Option<String>,
     #[serde(default)]
@@ -214,6 +218,10 @@ impl Session {
         self.current.as_ref()
     }
 
+    pub(crate) fn current_case_id(&self) -> Option<&str> {
+        Some(self.binding.cases.get(self.current()?.case)?.id.as_str())
+    }
+
     pub fn observe(&mut self, observation: Observation) -> Result<(), String> {
         if observation.call_id.is_empty()
             || !self.observed.insert(observation.call_id.clone())
@@ -227,9 +235,9 @@ impl Session {
         let launch = self.current.take().ok_or("no armed command")?;
         let c = &self.binding.cases[launch.case];
         let mut row = observation.evidence();
-        self.binding.evaluate(c, &observation, &mut row);
+        let stable = self.binding.evaluate(c, &observation, &mut row);
         let result = (
-            observation.stdout_sha256,
+            stable.unwrap_or(observation.stdout_sha256),
             observation.stderr_sha256,
             observation.exit_code,
         );
@@ -239,6 +247,9 @@ impl Session {
             .or_insert_with(|| result.clone());
         if *first != result {
             row["unstable"] = true.into();
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("consumer_observed");
+            }
         }
         row["id"] = json!(c.id);
         row["args"] = json!(c.args);

@@ -13,6 +13,8 @@ use crate::retry::backoff_with_cap;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::turn_timing::retries::RetryAction;
+use crate::turn_timing::retries::RetryStreamFailure;
+use crate::turn_timing::retries::RetryTrigger;
 use codex_http_client::RetryAfter;
 use codex_model_client::client_common::ResponseAttemptIdentity;
 use codex_protocol::error::CodexErr;
@@ -64,6 +66,14 @@ impl ResponsesRecoveryWait {
     }
 }
 
+/// A sampling stream whose outcome nobody knows, so nothing replays it.
+pub(crate) struct StoppedStream<'a> {
+    pub(crate) attempt: &'a ResponseAttemptIdentity,
+    pub(crate) trigger: RetryTrigger,
+    /// How the stream itself broke. None if the provider sent an error over an intact one.
+    pub(crate) failure: Option<RetryStreamFailure>,
+}
+
 /// Retry bookkeeping for one Responses stream loop.
 ///
 /// Connection failures and safe request retries have separate budgets. All
@@ -104,6 +114,22 @@ impl<'a> ResponsesStreamRetryState<'a> {
 
     pub(crate) fn set_failed_sampling_source(&mut self, source: Option<ResponseAttemptIdentity>) {
         self.failed_sampling_source = source;
+    }
+
+    /// Only a stopped replay retains its failed stream's identity. Never
+    /// attribute a local error to the most recent dispatch on this turn.
+    pub(crate) fn stopped_sampling_stream(
+        &self,
+        error: &CodexErr,
+    ) -> Option<StoppedStream<'_>> {
+        let CodexErr::ResponseDispatchOutcomeUnknown { source } = error else {
+            return None;
+        };
+        Some(StoppedStream {
+            attempt: self.failed_sampling_source.as_ref()?,
+            trigger: retry_trigger(source),
+            failure: retry_stream_failure(source),
+        })
     }
 
     fn budget(&self, turn: &TurnContext) -> serde_json::Value {
@@ -183,7 +209,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
     // Local tool custody cannot establish whether a dispatched generation
     // ran or was billed. Only the transport/provider can clear that uncertainty.
     let err = response_stream_failure(err, client_session.request_may_have_been_dispatched());
-    if matches!(err, CodexErr::ResponseDispatchOutcomeUnknown { .. }) {
+    if err.is_outcome_unknown() {
         warn!(
             event.name = "codex.responses_replay_stopped",
             turn_id = %turn_context.sub_id,

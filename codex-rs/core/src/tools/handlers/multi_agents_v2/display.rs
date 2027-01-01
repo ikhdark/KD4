@@ -5,7 +5,7 @@ use serde_json::Value;
 pub(super) fn task(mut view: Value) -> Value {
     // Never synthesize an acceptance verdict from the worker's terminal state.
     // Handoffs, bootstrap contexts and historical attempts have different shapes.
-    if view.as_object().is_none_or(|fields| fields.len() != 1) {
+    if view.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "task" | "source_freshness"))) {
         return view;
     }
     let Some(task) = view.get_mut("task").and_then(Value::as_object_mut) else {

@@ -15,7 +15,7 @@ pub(crate) use output::read_tool_output_output_schema;
 pub(crate) use crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME;
 
 const READ_TOOL_OUTPUT_ARTIFACT_ID_DESCRIPTION: &str =
-    "Opaque UUID retained by this thread, or by the verified descendant named by source_thread_id.";
+    "Opaque UUID retained by this thread, or by the verified descendant named by source_thread_id. On indexed command logs append :stdout or :stderr for that pipe alone. Keep the suffix on continuations. Unsuffixed command UUIDs select mixed bytes.";
 const READ_TOOL_OUTPUT_SELECTORS_DESCRIPTION: &str =
     "Snapshot selections are normalized in canonical order; duplicates and overlapping or adjacent same-kind ranges may merge within limits.";
 const READ_TOOL_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION: &str =
@@ -130,6 +130,7 @@ pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = concat!(
     "Each results[] row echoes its selector and holds text, data_base64 or, for search, value.hydrated_ranges; use rows with status \"ok\" and complete true. ",
     "A line keeps its terminator, often CRLF. ",
     "Collect a live command before reading its log; command logs take no section or json_pointer selector. ",
+    "For one pipe on an indexed capture append :stdout or :stderr to artifact_id; preserve that suffix on every continuation. ",
     "On the same artifact_id (and source_thread_id if supplied), pass results[].continuation as selectors for needed command-log pages, or continuation_stop.remaining_selectors for snapshots when continuation_stop.resumable is true. ",
     "Continue only while ranges advance; report what cannot be resumed. ",
     "Never ",

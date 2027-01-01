@@ -26,6 +26,24 @@ function orderedReviewSections(file, view) {
   return result;
 }
 
+// Bind the ordered native coordinates and exact bodies to both verified endpoints.
+// Hash the sides separately: the joined diff (including prefixes) can exceed
+// the single-string byte limit even when each verified snapshot fits.
+function reviewIdentity(file, changed, sections = orderedReviewSections(file, changed)) {
+  const side = ({start, count, text}) => {
+    const hash = typeof text === "string" && text.isWellFormed() && snapshotBytes(text);
+    if (!hash) throw new Error(missingReviewBody);
+    return [start, count, hash];
+  };
+  return snapshotBytes(JSON.stringify([file.path, file.move_path, file.kind,
+    file.before_sha256, file.readback_sha256, reviewPageView(changed),
+    sections.map(({before, after}) => [side(before), side(after)])]));
+}
+
+function reviewPageView(changed) {
+  return changed?.complete || changed?.remaining ? ReviewView.Changes : ReviewView.Context;
+}
+
 function* reviewPages(sections, reviewBudget, firstOnly = false, skip = 0) {
   const coord = side => (side.count ? side.start : side.start - 1) + "," + side.count;
   let page = "", budget = reviewBudget(), count = 0;
@@ -121,11 +139,34 @@ function installReviewPagination(reviewBudget) {
     },
   });
 
+  // A caller can check a prefix or an entire rendering. Count only an
+  // uninterrupted sequence starting at page zero, never how much was seen.
+  Object.defineProperty(review_patch, "coverage", {
+    value: function coverage(file, pages = []) {
+      if (!Array.isArray(pages)) throw new TypeError("review_patch.coverage expects an array of pages");
+      const changed = file.changed;
+      if (!file.changes_recoverable || !changed?.coverage_sha256)
+        return {complete:false, reason:"no verified page identity" + reviewRecovery};
+      const sections = orderedReviewSections(file, changed);
+      if (reviewIdentity(file, changed, sections) !== changed.coverage_sha256)
+        throw new Error("review sections or endpoint identities changed" + reviewRecovery);
+      let matched = 0, total = 0;
+      for (const {page} of reviewPages(sections, reviewBudget)) {
+        if (matched === total && pages[total] === page) matched++;
+        total++;
+      }
+      return {view:reviewPageView(changed), matched_pages:matched, total_pages:total,
+        complete:matched === total && pages.length === total,
+        ...(matched < total && {remaining:{start:matched, end:total}}),
+        ...(matched < pages.length && {mismatch_at:matched})};
+    },
+  });
+
   Object.defineProperty(review_patch, "pages", {
     value: function pages(file, {remaining = false} = {}) {
       if (typeof remaining !== "boolean") throw new TypeError("review_patch.pages remaining must be boolean");
       const sections = review_patch.sections(file);
-      const view = file.changed?.complete || file.changed?.remaining ? ReviewView.Changes : ReviewView.Context;
+      const view = reviewPageView(file.changed);
       if (remaining && file.next_page === undefined) return {view, pages:[]};
       // next_page is 0 or 1. Reuse the emitted prefix length without
       // creating a second page-zero string.

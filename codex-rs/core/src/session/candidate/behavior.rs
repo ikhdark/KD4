@@ -110,7 +110,7 @@ pub(super) struct Required {
 #[derive(Default)]
 pub(super) struct Assessed {
     pub(super) gap: Option<RuntimeGap>,
-    pub(super) failed_last: Option<(String, Miss)>,
+    pub(super) failed_last: Vec<(String, Miss)>,
     pub(super) ran: Vec<Ran>,
 }
 
@@ -217,32 +217,29 @@ impl Required {
         let work = super::work(turn);
         let (files, is_complete) = self.read(&project).await;
         let others = Arc::new(left_to_others(&files, session, turn).await);
-        let (edits, mut contents) = edits(files, Arc::clone(&others)).await;
+        let (edits, contents) = edits(files, Arc::clone(&others)).await;
         let mut assessed = Assessed::default();
         if !edits.is_empty() {
             // A saved success survives a restart, but must not hide a more recent failure.
             let origins = edits.iter().filter_map(|edit| {
                 Some((edit.path.clone(), edit.before_layout.clone()?))
             }).collect();
-            let ran = work.ran(&contents, &origins);
             let mut judgement = crate::tools::runs::judge(session, edits).await;
-            assessed.failed_last = judgement.failed_last;
-            assessed.ran = judgement.ran;
-            judgement.not_run.retain(|open| {
-                contents.remove(&open.edit.path);
-                if !ran.contains(&open.edit.path) {
-                    return true;
-                }
-                if let Some((text, miss @ (Miss::Failed(_) | Miss::Crashed | Miss::Refused))) = &open.nearest {
-                    assessed.failed_last.get_or_insert_with(|| (text.clone(), *miss));
-                }
-                false
+            let history = work.record_runs(&contents, &origins, judgement.outcomes, |run| {
+                // Later runs after someone else's edit cannot be carried through a restart.
+                others.get(&run.path).is_none_or(|left| run.observed < left.until)
             });
-            // What ran after others had changed a file was not only what this session left.
-            contents.retain(|path, _| others.get(path).is_none_or(|left| {
-                assessed.ran.iter().all(|ran| ran.path != *path || ran.started < left.until)
-            }));
-            work.record_runs(contents, origins);
+            judgement.not_run.retain_mut(|open| {
+                if history.covered.contains(&open.edit.path) {
+                    return false;
+                }
+                if let Some(failure) = history.failed.get(&open.edit.path) {
+                    open.nearest = Some(failure.clone());
+                }
+                true
+            });
+            assessed.ran = history.outcomes;
+            assessed.failed_last = history.advisories;
             let open = without_unused_deletions(without_ignored(&project, judgement.not_run).await).await;
             if !open.is_empty() {
                 let paths = open.iter().map(|file| file.edit.path.clone());

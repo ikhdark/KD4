@@ -1,6 +1,6 @@
 //! Advisory notices about files that changed after shell work or during a run. Never
 //! attribute a change to a process or turn a prior read into current verification.
-use crate::context::{AdditionalContextUserFragment, ContextualUserFragment};
+use crate::context::AdditionalContextUserFragment;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::{TurnContext, TurnEnvironment};
 use crate::tool_history::source_path_key;
@@ -327,8 +327,6 @@ async fn pack(
             encoded = candidate;
         }
     }
-    let notice = ContextualUserFragment::into(AdditionalContextUserFragment::new(
-        "source_changes".to_string(), encoded,
-    ));
+    let notice = AdditionalContextUserFragment::runtime_notice("source_changes", &encoded);
     (notice, delivered)
 }

@@ -1,5 +1,6 @@
 //! Publishes one plan update in order: gate, durable commit, client event.
 
+mod proposal;
 mod receipt;
 
 use crate::FunctionCallError;
@@ -21,6 +22,7 @@ use serde_json::Value as JsonValue;
 use std::sync::Arc;
 pub use receipt::PlanToolOutput;
 
+const CANCELLED_BEFORE_UPDATE: &str = "update_plan was cancelled before the plan update began";
 const USE_OBSERVED_PLAN_REVISION: &str =
     "Use the observed plan revision; do not replay the stale write.";
 
@@ -88,9 +90,19 @@ impl PlanHandler {
             PlanToolArgs::validate_full_plan_in_progress(plan).map_err(no_effects)?;
         }
         if cancellation_token.is_cancelled() {
-            return Err(no_effects(
-                "update_plan was cancelled before the plan update began".to_string(),
-            ));
+            return Err(no_effects(CANCELLED_BEFORE_UPDATE.into()));
+        }
+        // Resolve immutable historical claims before taking the publication
+        // lock. Staging rejects unbound selections, including worker input.
+        if !turn.session_source.is_non_root_agent()
+            && let Some(update) = requested_args.inventory.as_mut()
+        {
+            let coordinator = session.services.agent_control.task_coordinator();
+            if let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) {
+                cancellation_token.run_until_cancelled(update.bind_findings(&store, &root))
+                    .await.ok_or_else(|| no_effects(CANCELLED_BEFORE_UPDATE.into()))?
+                    .map_err(no_effects)?;
+            }
         }
         // Own the accepted publication through cancellation or a dropped caller,
         // just like ordered history commits. Check cancellation again after lock
@@ -133,6 +145,9 @@ impl PlanHandler {
                         no_effects(format!("the user's inputs could not be read: {error}; no changes were made")))?,
                     _ = cancellation_token.cancelled() => return Err(cancelled()),
                 };
+                if !turn.session_source.is_non_root_agent() {
+                    requested_args.bind_proposal(&inputs, proposal::group).map_err(no_effects)?;
+                }
                 requested_args.scope_inputs = Some(inputs);
                 Some(guard)
             } else {

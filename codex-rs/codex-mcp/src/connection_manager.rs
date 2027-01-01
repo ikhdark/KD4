@@ -46,7 +46,7 @@ mod startup;
 mod tool_calls;
 
 pub(crate) use deferred_catalog::BorrowedDeferredCatalog;
-pub(crate) use deferred_catalog::DeferredCatalogRegistration;
+pub(crate) use deferred_catalog::DeferredCatalogKey;
 pub(crate) use deferred_catalog::LiveDeferredCatalog;
 pub use resources::McpServerCollection;
 pub use resources::McpServerCollectionError;
@@ -100,6 +100,7 @@ pub struct McpToolCatalogSnapshot {
     pub revision: Option<u64>,
     pub tools: Arc<Vec<ToolInfo>>,
     pub resources_available: bool,
+    pub resource_servers: Vec<String>,
     pub pending_servers: Vec<String>,
     /// Servers whose discovery or model-facing projection did not complete.
     pub failed_servers: Vec<String>,
@@ -297,6 +298,14 @@ impl McpConnectionManager {
         }
     }
 
+    /// The turn's prompt permission cannot outlive a stricter live setting.
+    pub fn rejects_elicitation(&self, turn_policy: AskForApproval) -> bool {
+        use crate::elicitation::elicitation_is_rejected_by_policy;
+        elicitation_is_rejected_by_policy(turn_policy)
+            || self.elicitation_requests.approval_policy.lock()
+                .map_or(true, |policy| elicitation_is_rejected_by_policy(*policy))
+    }
+
     pub fn elicitations_auto_deny(&self) -> bool {
         self.elicitation_requests.auto_deny()
     }
@@ -334,7 +343,7 @@ impl McpConnectionManager {
         let discovery = config.and_then(|config| config.tool_timeout_sec)
             .unwrap_or(crate::rmcp_client::DEFAULT_TOOL_TIMEOUT);
         let readiness = async {
-            let client = client.client().await.map_err(|err| diagnostic(match err {
+            let client = client.ready(discovery).await.map_err(|err| diagnostic(match err {
                 StartupOutcomeError::Cancelled => "MCP tool startup was cancelled",
                 StartupOutcomeError::InvalidConfiguration { .. } => "MCP tool startup rejected invalid configuration",
                 err if err.is_timeout() => "MCP initialization or tool discovery timed out",
@@ -397,7 +406,7 @@ impl McpConnectionManager {
 
     async fn build_tool_catalog(&self) -> (McpToolCatalogSnapshot, bool) {
         let mut tools = Vec::new();
-        let mut resources_available = false;
+        let mut resource_servers = Vec::new();
         let mut pending_servers = Vec::new();
         let mut failed_servers = Vec::new();
         let mut available_server_count = 0;
@@ -427,20 +436,30 @@ impl McpConnectionManager {
                 }
             };
             let name = names_by_task.remove(&id).expect("all listing tasks have a server");
-            match observation {
-                ManagedCatalogListing::Pending => pending_servers.push(name.clone()),
-                ManagedCatalogListing::Unavailable => failed_servers.push(name.clone()),
+            let supports_resources = match observation {
+                ManagedCatalogListing::Pending { supports_resources } => {
+                    pending_servers.push(name.clone());
+                    supports_resources
+                }
+                ManagedCatalogListing::Unavailable => {
+                    failed_servers.push(name.clone());
+                    false
+                }
                 ManagedCatalogListing::Ready { tools: server_tools, supports_resources } => {
                     available_server_count += 1;
-                    resources_available |= supports_resources;
                     tools.extend(server_tools.into_iter().map(|tool| self.with_server_metadata(tool)));
+                    supports_resources
                 }
+            };
+            if supports_resources {
+                resource_servers.push(name.clone());
             }
         }
         let (tools, partial_servers) = normalize_tools_for_model(tools);
         let unavailable_server_count = pending_servers.len() + failed_servers.len();
         let incomplete_server_count = partial_servers.len();
         failed_servers.extend(partial_servers);
+        resource_servers.sort_unstable();
         pending_servers.sort_unstable();
         failed_servers.sort_unstable();
         failed_servers.dedup();
@@ -455,12 +474,19 @@ impl McpConnectionManager {
             McpToolCatalogSnapshot {
                 revision: None,
                 tools: Arc::new(tools),
-                resources_available,
+                resources_available: !resource_servers.is_empty(),
+                resource_servers,
                 pending_servers,
                 failed_servers,
             },
             task_failed,
         )
+    }
+
+    /// Whether its tool list was invalidated and the new one has not arrived. Nothing says that
+    /// a tool which cannot be found meanwhile is gone.
+    pub fn is_refreshing_tools(&self, server_name: &str) -> bool {
+        self.clients.get(server_name).is_some_and(AsyncManagedClient::is_refreshing)
     }
 
     /// Returns the current information for one raw tool name without rebuilding
@@ -481,7 +507,7 @@ impl McpConnectionManager {
         Ok(self
             .client_by_name(server)
             .await?
-            .current_catalog()
+            .negotiated_catalog()
             .ok_or_else(|| anyhow!(CATALOG_REFRESHING))?
             .server_supports_sandbox_state_meta_capability)
     }
@@ -497,7 +523,7 @@ impl McpConnectionManager {
                 continue;
             }
             if let Ok(managed_client) = client.client().await
-                && let Some(catalog) = managed_client.current_catalog()
+                && let Some(catalog) = managed_client.negotiated_catalog()
             {
                 server_infos.insert(server_name.clone(), catalog.server_info.as_ref().clone());
                 match serde_json::to_value(catalog.server_capabilities.as_ref()) {

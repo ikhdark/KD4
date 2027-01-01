@@ -2,6 +2,7 @@
 //! headers that these name, and the files that they embed.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -107,6 +108,7 @@ enum Token<'a> {
     /// The content of a string.
     Text(&'a str),
     Sign(char),
+    Comment { start: usize, end: usize },
 }
 
 use Token::Sign;
@@ -117,7 +119,7 @@ use Token::Word;
 fn rust(source: &Path, is_first: bool, text: &str) -> (Vec<Taken>, bool) {
     let folder = source.parent().unwrap_or(source);
     let own_folder = if is_first { folder.to_path_buf() } else { source.with_extension("") };
-    let tokens = tokens(text);
+    let tokens = tokens(text).filter(|token| !matches!(token, Token::Comment { .. })).collect::<Vec<_>>();
     let (mut found, mut is_complete) = (Vec::new(), true);
     // The open braces, with the name of the module that one of them holds.
     let mut scopes = Vec::<Option<&str>>::new();
@@ -190,43 +192,47 @@ fn embedded(arguments: &[Token<'_>], source: &Path, folder: &Path) -> Option<Pat
     file.is_file().then_some(file)
 }
 
-/// The words, strings and signs of a Rust source, without its comments.
-fn tokens(text: &str) -> Vec<Token<'_>> {
-    let mut found = Vec::new();
+/// Use the same lexical boundaries as module discovery. Strings, including raw strings
+/// containing comment markers, may carry paths and build-script inputs.
+pub(super) fn rust_comments(text: &str) -> impl Iterator<Item = Range<usize>> {
+    tokens(text).filter_map(|token| match token {
+        Token::Comment { start, end } => Some(start..end),
+        _ => None,
+    })
+}
+
+fn tokens(text: &str) -> impl Iterator<Item = Token<'_>> {
     let mut rest = text;
-    while let Some(char) = rest.chars().next() {
+    std::iter::from_fn(move || loop {
+        let char = rest.chars().next()?;
         let is_word = |char: char| char.is_alphanumeric() || char == '_';
-        let length = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
-            comment(rest)
+        let (length, token) = if rest.starts_with("//") || rest.starts_with("/*") {
+            let start = text.len() - rest.len();
+            let length = if rest.starts_with("//") { rest.find('\n').unwrap_or(rest.len()) } else { comment(rest) };
+            (length, Some(Token::Comment { start, end: start + length }))
         } else if let Some((start, end, length)) = raw_text(rest) {
-            found.push(Text(&rest[start..end]));
-            length
+            (length, Some(Text(&rest[start..end])))
         } else if char == '"' {
             let end = text_end(&rest[1..]);
-            found.push(Text(&rest[1..1 + end]));
-            (end + 2).min(rest.len())
+            ((end + 2).min(rest.len()), Some(Text(&rest[1..1 + end])))
         } else if char == '\'' {
-            character(rest)
+            (character(rest), None)
         } else if is_word(char) {
             let end = rest.find(|char| !is_word(char)).unwrap_or(rest.len());
             // A raw name such as `r#type` is the name behind it.
             if &rest[..end] != "r" || !rest[end..].starts_with('#') {
-                found.push(Word(&rest[..end]));
-                end
+                (end, Some(Word(&rest[..end])))
             } else {
-                end + 1
+                (end + 1, None)
             }
         } else {
-            if !char.is_whitespace() {
-                found.push(Sign(char));
-            }
-            char.len_utf8()
+            (char.len_utf8(), (!char.is_whitespace()).then_some(Sign(char)))
         };
         rest = &rest[length..];
-    }
-    found
+        if token.is_some() {
+            return token;
+        }
+    })
 }
 
 /// The length of the comment at the start, with the comments inside it.

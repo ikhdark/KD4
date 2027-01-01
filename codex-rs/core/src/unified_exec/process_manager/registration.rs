@@ -97,6 +97,7 @@ impl PendingProcessRegistration {
                 // streaming watcher takes custody. Confirmed termination also
                 // releases those readers; root exit alone cannot release admission.
                 requires_confirmed_termination: !process.has_exited()
+                    || process.shutdown_is_pending()
                     || !process.output_is_closed(),
                 process,
             })
@@ -291,6 +292,7 @@ impl UnifiedExecProcessManager {
         tty: bool,
         attempt_key: crate::tools::command_execution::CommandAttemptKey,
         managed_build_wait_key: Option<super::super::ManagedBuildWaitKey>,
+        build: Option<checkout_build::Registration>,
         raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
         initial_exec_command_active: Arc<AtomicBool>,
         registration: &mut PendingProcessRegistration,
@@ -350,6 +352,7 @@ impl UnifiedExecProcessManager {
                 process.session_capabilities(tty).incarnation,
                 entry.search_scope.clone(),
                 end_publication,
+                build,
             )
             .await
         {

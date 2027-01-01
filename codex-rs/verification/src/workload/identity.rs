@@ -48,6 +48,7 @@ impl Session {
         // Target and input digests can change while fixing a failure.
         let scope = identity(json!({
             "feature": binding.feature,
+            "obligation_id": binding.obligation_id,
             "target": target,
             "workdir": binding.workdir.as_deref().map(path_key),
             "inputs": inputs,

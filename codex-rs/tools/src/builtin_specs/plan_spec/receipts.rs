@@ -21,6 +21,8 @@ const PLAN_RECEIPT_PENDING_DESCRIPTION: &str =
     "Once all steps are completed: what is still open, by ID, with the operation and evidence that close it.";
 const PLAN_RECEIPT_SOURCE_DESCRIPTION: &str =
     "Input reference, external inventory ID, or null if unavailable.";
+const PROPOSAL_SOURCE: &str =
+    "Previous answer and user input references, starting line and one-based position in the source group. Not an authorization or proof of work.";
 const PLAN_RECEIPT_FOLLOWUP_DESCRIPTION: &str =
     "Original sender binding and observed attempt state. report_gap leaves coverage unresolved; it is not a settlement or a request to relaunch.";
 const PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION: &str =
@@ -55,6 +57,11 @@ pub(super) fn update_plan_output_schema() -> Value {
                 "unfinished_descendants":{"type":"integer","minimum":0}
             },"required":["next_operation","unfinished_descendants"],"additionalProperties":false}}
     },"required":["completed","withdrawn","unresolved"],"additionalProperties":false});
+    let proposal = json!({"type":"object","description":PROPOSAL_SOURCE});
+    let finding = json!({"type":"object","properties":{
+        "assignment_id":{"type":"string"}, "attempt_id":{"type":"string"},
+        "criterion_id":{"type":"string"}, "quote":{"type":"string"}
+    },"required":["assignment_id","attempt_id","criterion_id","quote"],"additionalProperties":false});
     let pending = json!({
         "type":"object",
         "description":PLAN_RECEIPT_PENDING_DESCRIPTION,
@@ -67,6 +74,8 @@ pub(super) fn update_plan_output_schema() -> Value {
             "next_operation":{"enum":NextOperation::ALL},
             "followup":{"type":"object","description":PLAN_RECEIPT_FOLLOWUP_DESCRIPTION},
             "owner_recovery":{"type":"object"},
+            "proposal":proposal,
+            "finding":finding,
             "native_followup":{"const":true,"description":PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION},
             "disposition":{"type":"object"}
         },"required":["kind","owner","source","required_evidence","next_operation"],"additionalProperties":false}
@@ -78,6 +87,8 @@ pub(super) fn update_plan_output_schema() -> Value {
         "type":"object","description":PLAN_RECEIPT_INVENTORY_DESCRIPTION,
         "additionalProperties":{"type":"object","properties":{
             "requirement":{"type":"string"},
+            "proposal":proposal,
+            "finding":finding,
             "native_followup":{"const":true,"description":PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION},
             "disposition":{"type":"object","properties":{
                 "status":{"enum":disposition_statuses},

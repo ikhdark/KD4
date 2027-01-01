@@ -2,6 +2,9 @@
 
 use std::collections::BTreeSet;
 
+use super::visit::Target;
+use super::visit::Visit;
+use super::visit::Visitor;
 use super::visit::hosts;
 
 /// What the runtimes print when a program ends by a crash.
@@ -67,25 +70,81 @@ fn own(text: &str, echoed: &[String]) -> String {
     lines[start..].iter().filter(|line| !is_echo(line)).copied().collect::<Vec<_>>().join("\n")
 }
 
-/// Whether a request got an answer that says that the server could not serve it. Where the text shows
-/// several answers, one good one is enough.
-pub(super) fn is_refused(text: &str) -> bool {
+/// Whether a request got an answer that says that the server could not serve it. Its client
+/// has already ended well. The text is that of the whole command: a refusal that no line ties to
+/// this endpoint leaves a batch undecided, as do answers about it that contradict each other.
+pub(super) fn refused(text: &str, target: &Target, single: bool) -> Option<bool> {
     let text = plain(text);
-    let mut statuses = text.lines().filter_map(status).peekable();
-    if statuses.peek().is_some() {
-        return statuses.all(|status| status >= 400);
+    let has_error = |line: &str| {
+        ERROR_PAGES.iter().any(|page| line.contains(page))
+            || line.contains("ERR_CONNECTION_REFUSED") || line.contains("ECONNREFUSED")
+    };
+    if single {
+        // A redirect or a login challenge comes before the answer that counts.
+        if let Some(code) = text.lines().filter_map(header).last() {
+            return Some(code >= 400);
+        }
+        let stated = text.lines().filter_map(|line| attribute(line).or_else(|| number(line))).collect::<Vec<_>>();
+        let beside = text.lines().filter_map(beside_address);
+        let codes = stated.iter().copied().chain(beside).map(|code| code >= 400).collect::<Vec<_>>();
+        return Some(match agreed(&codes) {
+            // A number beside an address need not be a status. Words that name an error are plainer.
+            Some(false) if stated.is_empty() => text.lines().any(has_error),
+            Some(is_refused) => is_refused,
+            None if codes.is_empty() => text.lines().any(has_error),
+            // One client can ask several routes and name only the server. Not all of them answered.
+            None => true,
+        });
     }
-    ERROR_PAGES.iter().any(|page| text.contains(page))
+    let about_target = |line: &&str| {
+        let targets = Visit::read(Visitor::Client, line, std::path::Path::new("")).targets;
+        targets.len() == 1 && targets.contains(target)
+    };
+    let answers = text.lines().filter(about_target).filter_map(|line| {
+        if has_error(line) { Some(true) } else { beside_address(line).map(|code| code >= 400) }
+    }).collect::<Vec<_>>();
+    if !answers.is_empty() {
+        return agreed(&answers);
+    }
+    let is_refusal = |line: &str| {
+        let code = header(line).or_else(|| attribute(line)).or_else(|| beside_address(line)).or_else(|| number(line));
+        code.is_some_and(|code| code >= 400) || has_error(line)
+    };
+    (!text.lines().any(is_refusal)).then_some(false)
 }
 
-/// `HTTP/1.1 500 Internal Server Error`, `StatusCode : 500` or only `500`.
-fn status(line: &str) -> Option<u16> {
-    let line = line.trim();
-    let number = match line.strip_prefix("HTTP/") {
-        Some(rest) => rest.split_whitespace().nth(1)?,
-        None => line.strip_prefix("StatusCode").map_or(line, |rest| rest.trim_start_matches([' ', ':'])),
+fn agreed(answers: &[bool]) -> Option<bool> {
+    let first = *answers.first()?;
+    answers.iter().all(|answer| *answer == first).then_some(first)
+}
+
+/// `HTTP/1.1 500 Internal Server Error`
+fn header(line: &str) -> Option<u16> {
+    number(line.trim().strip_prefix("HTTP/")?.split_whitespace().nth(1)?)
+}
+
+/// `StatusCode : 500`
+fn attribute(line: &str) -> Option<u16> {
+    let rest = ["StatusCode", "status:", "status="].iter().find_map(|name| line.trim().strip_prefix(name))?;
+    number(rest.trim_start_matches([' ', ':']).split_whitespace().next()?)
+}
+
+/// `GET http://localhost:3000/ 500`, `500 http://localhost:3000/`, `http://localhost:3000/ -> status=500`,
+/// but not `http://localhost:3000/ loaded in 512 ms`.
+fn beside_address(line: &str) -> Option<u16> {
+    let words = line.split_whitespace().collect::<Vec<_>>();
+    let at = words.iter().position(|word| word.contains("://"))?;
+    let code = |word: &&str| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        attribute(word).or_else(|| number(word))
     };
-    (number.len() == 3).then(|| number.parse().ok()).flatten().filter(|status| (100..600).contains(status))
+    let after = words[at + 1..].iter().find(|word| word.contains(|c: char| c.is_ascii_alphanumeric()));
+    after.and_then(code).or_else(|| at.checked_sub(1).and_then(|before| code(&words[before])))
+}
+
+fn number(word: &str) -> Option<u16> {
+    let word = word.trim();
+    (word.len() == 3).then(|| word.parse().ok()).flatten().filter(|status| (100..600).contains(status))
 }
 
 /// Without the sequences that move the cursor, choose colors or set the title of a terminal.

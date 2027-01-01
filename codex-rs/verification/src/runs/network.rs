@@ -20,8 +20,8 @@ const SPARE_WORDS: usize = 1_024;
 const MAX_CALLS: usize = 4;
 const WORD: usize = size_of::<u32>();
 
-/// The two ports of a connection inside of this machine.
-type Connection = (u16, u16);
+/// The outgoing process and the two ports of a connection inside this machine.
+type Connection = (u32, u16, u16);
 
 #[derive(Default)]
 pub(super) struct Network {
@@ -68,20 +68,25 @@ impl Network {
             let state = words[row.state].cast_signed();
             let address = |at: usize| &words[at..at + row.address_words];
             if state == MIB_TCP_STATE_LISTEN {
-                self.listeners.insert(port(words[row.local_port]), words[row.process]);
+                // Distinct IPv4/IPv6 or interface owners make a port alone ambiguous.
+                let owner = self.listeners.entry(port(words[row.local_port])).or_insert(words[row.process]);
+                if *owner != words[row.process] {
+                    *owner = 0;
+                }
             } else if address(row.local) == address(row.remote) {
-                let ports = (port(words[row.local_port]), port(words[row.remote_port]));
+                let ports = (words[row.process], port(words[row.local_port]), port(words[row.remote_port]));
                 *self.connections.entry(ports).or_default() |= state == MIB_TCP_STATE_ESTAB;
             }
         }
     }
 
-    /// Whether somebody is connected to the port, or was so since the other look.
-    pub(super) fn is_reached(&self, port: u16, before: &Self) -> bool {
-        let is_new = |(ports, is_open): (&Connection, &bool)| {
-            (ports.0 == port || ports.1 == port) && (!before.connections.contains_key(ports) || *is_open && before.connections.get(ports) == Some(&false))
-        };
-        self.connections.iter().any(is_new)
+    /// Only an observed connection from this client to this listener can identify a
+    /// dynamically chosen endpoint. Traffic from another process does not count.
+    pub(super) fn connected(&self, client: u32, port: u16, before: &Self) -> bool {
+        self.connections.iter().any(|(key, open)| {
+            key.0 == client && key.2 == port && (!before.connections.contains_key(key)
+                || *open && before.connections.get(key) == Some(&false))
+        })
     }
 }
 

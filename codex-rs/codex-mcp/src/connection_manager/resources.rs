@@ -220,6 +220,17 @@ fn sanitize_server_collection_error(message: impl Display) -> String {
     summary.short
 }
 
+impl ManagedClient {
+    fn ensure_resource_listing(&self, server: &str) -> Result<(), McpServerAccessError> {
+        let catalog = self.negotiated_catalog()
+            .ok_or_else(|| McpServerAccessError::Unavailable(server.to_owned()))?;
+        if !catalog.server_supports_resources_capability {
+            return Err(McpServerAccessError::ResourcesUnsupported(server.to_owned()));
+        }
+        Ok(())
+    }
+}
+
 impl McpConnectionManager {
     pub async fn list_all_resources(
         &self,
@@ -385,14 +396,10 @@ impl McpConnectionManager {
                 if !client.tool_plugin_provenance.admits(&name) {
                     return Err(McpServerAccessError::WorkspaceDisabled(name).into());
                 }
-                let catalog = managed
-                    .current_catalog()
-                    .ok_or_else(|| anyhow!(super::CATALOG_REFRESHING))?;
-                if !catalog.server_supports_resources_capability {
-                    if explicit {
-                        return Err(McpServerAccessError::ResourcesUnsupported(name).into());
-                    }
-                    return Ok(None);
+                match managed.ensure_resource_listing(&name) {
+                    Ok(()) => {}
+                    Err(McpServerAccessError::ResourcesUnsupported(_)) if !explicit => return Ok(None),
+                    Err(error) => return Err(error.into()),
                 }
                 list(managed, std::sync::Arc::clone(&client.tool_plugin_provenance), name).await.map(Some)
             });
@@ -450,6 +457,7 @@ impl McpConnectionManager {
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListResourcesResult> {
         let managed = self.client_by_name(server).await?;
+        managed.ensure_resource_listing(server)?;
         let timeout = Some(managed.tool_timeout);
 
         let mut result = managed
@@ -470,6 +478,7 @@ impl McpConnectionManager {
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListResourceTemplatesResult> {
         let managed = self.client_by_name(server).await?;
+        managed.ensure_resource_listing(server)?;
         let client = managed.client.clone();
         let timeout = Some(managed.tool_timeout);
 

@@ -3,6 +3,7 @@ pub use crate::auth::RefreshTokenFailedError;
 pub use crate::auth::RefreshTokenFailedReason;
 use crate::protocol::CodexErrorInfo;
 use crate::protocol::ErrorEvent;
+use crate::protocol::ReplayDisposition;
 use codex_async_utils::CancelErr;
 use codex_network_types::RetryAfter;
 use http::StatusCode;
@@ -195,6 +196,11 @@ impl CodexErr {
         }
     }
 
+    /// The request may have reached the provider, so nothing may send it again by itself.
+    pub fn is_outcome_unknown(&self) -> bool {
+        matches!(self, Self::ResponseDispatchOutcomeUnknown { .. })
+    }
+
     /// Whether the response endpoint observed a post-dispatch transport
     /// interruption. Call on stream errors before unwrapping terminal accounting;
     /// a provider terminal result never authorizes continuation or replay.
@@ -357,6 +363,18 @@ impl CodexErr {
         }
     }
 
+    /// Transport diagnostics are not replay advice. Only an explicit stop
+    /// survives the projection; absence does not authorize a new request.
+    fn replay_disposition(&self) -> Option<ReplayDisposition> {
+        match self {
+            Self::ResponseDispatchOutcomeUnknown { .. } => {
+                Some(ReplayDisposition::DoNotReplayOutcomeUnknown)
+            }
+            Self::TerminalResponse { source, .. } => source.replay_disposition(),
+            _ => None,
+        }
+    }
+
     pub fn to_error_event(&self, message_prefix: Option<String>) -> ErrorEvent {
         let error_message = self.to_string();
         let message: String = match message_prefix {
@@ -366,6 +384,7 @@ impl CodexErr {
         ErrorEvent {
             message,
             codex_error_info: Some(self.to_codex_protocol_error()),
+            replay_disposition: self.replay_disposition(),
         }
     }
 

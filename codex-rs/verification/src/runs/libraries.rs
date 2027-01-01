@@ -1,6 +1,7 @@
 //! Owns the libraries and object files that a compiler links: by which name Rust code refers to each,
 //! which sources it holds, and when it was written.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -70,12 +71,19 @@ impl Library {
     }
 
     /// Whether it holds the file. None without a list, where only the build that wrote it can tell.
-    pub(super) fn holds(&self, edit: &Edit, sources: &mut Sources) -> Option<bool> {
+    pub(super) fn holds(
+        &self,
+        edit: &Edit,
+        sources: &mut Sources,
+        libraries: &mut BTreeMap<PathBuf, Option<String>>,
+    ) -> Option<bool> {
         if let Some(listed) = &self.listed {
             return Some(sources.lists((self.path.clone(), self.written), listed, edit));
         }
-        let is_named = self.name.is_some() && edit.package().and_then(library_of).as_ref() == Some(&self.made_as);
-        is_named.then_some(true)
+        self.name.as_ref()?;
+        let package = edit.package()?;
+        let name = libraries.entry(package.to_owned()).or_insert_with(|| library_of(package));
+        (name.as_ref() == Some(&self.made_as)).then_some(true)
     }
 }
 

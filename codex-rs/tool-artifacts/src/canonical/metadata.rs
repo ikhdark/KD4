@@ -106,9 +106,12 @@ pub(crate) struct CanonicalMetadataBudget {
 }
 
 impl CanonicalMetadataBudget {
-    pub(crate) fn new(canonical: &CanonicalToolResult) -> Result<Self, String> {
+    pub(super) fn new(canonical: &CanonicalToolResult, address_budget: u64) -> Result<Self, String> {
         let line_count = canonical_line_count(&canonical.bytes).ok();
-        let invariant_bytes = canonical_invariant_metadata_bytes(canonical, line_count.unwrap_or(0))?;
+        let invariant_bytes = address_budget.saturating_add(line_count.unwrap_or(0) as u64 * 21);
+        if invariant_bytes > MAX_CANONICAL_METADATA_BYTES {
+            return Err(METADATA_TOO_LARGE.into());
+        }
         Ok(Self { invariant_bytes, line_count })
     }
 
@@ -142,10 +145,7 @@ impl CanonicalMetadataBudget {
 }
 
 
-pub(crate) fn canonical_invariant_metadata_bytes(
-    canonical: &CanonicalToolResult,
-    lines: usize,
-) -> Result<u64, String> {
+pub(super) fn canonical_address_budget(canonical: &CanonicalToolResult) -> Result<u64, String> {
     struct Counter(u64);
     impl std::io::Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -159,9 +159,9 @@ pub(crate) fn canonical_invariant_metadata_bytes(
             Ok(())
         }
     }
-    // A newline-dense result is stored without a dense line index, so only an
-    // index that will be stored is budgeted; its bytes remain retainable.
-    let mut bytes = Counter(4096 + 256 + lines as u64 * 21);
+    // These fields are unchanged by prefix staging. Count them once, before
+    // cloning; the storage worker adds only the index it can actually store.
+    let mut bytes = Counter(4096 + 256);
     serde_json::to_writer(&mut bytes, &canonical.json_pointers)
         .map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut bytes, &canonical.sections).map_err(|error| error.to_string())?;

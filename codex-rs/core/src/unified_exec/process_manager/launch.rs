@@ -160,12 +160,17 @@ impl UnifiedExecProcessManager {
         mark_exec_process_spawned();
         drop(spawn_timing);
         drop(spawn_phase);
-        UnifiedExecProcess::from_spawned(
+        let process = UnifiedExecProcess::from_spawned(
             spawned,
+            tty,
             raw_output_artifact,
             pending_spawns,
         )
-        .await
+        .await?;
+        if let Some(timeout) = pending_spawns.runtime_timeout_ms {
+            self.start_runtime_deadline(process_id, &process, timeout);
+        }
+        Ok(process)
     }
 
     pub(in crate::unified_exec) async fn open_session_after_approval(
@@ -173,10 +178,11 @@ impl UnifiedExecProcessManager {
         request: &mut ExecCommandRequest,
         cwd: PathUri,
         context: &UnifiedExecContext,
-        pending_spawns: PendingSpawnRegistration,
+        mut pending_spawns: PendingSpawnRegistration,
     ) -> Result<LaunchedProcess, UnifiedExecError> {
         // Use the same environment as preflight and the attempt fingerprint.
         let env = std::mem::take(&mut request.effective_environment);
+        pending_spawns.runtime_timeout_ms = request.runtime_timeout_ms;
         let mut runtime = UnifiedExecRuntime::new_with_pending_spawns(self, pending_spawns);
 
         let (exec_approval_requirement, approved_powershell_direct_argv) =

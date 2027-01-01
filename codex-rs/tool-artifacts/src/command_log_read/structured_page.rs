@@ -6,7 +6,6 @@ use codex_protocol::artifact::script_pages::serialized_len;
 
 use super::FinishedLog;
 use super::io_error;
-use super::line_index::CommandLogReader;
 use super::line_index::lookup_command_log_index;
 use super::line_index::position_command_jsonl_reader;
 use super::line_index::retain_command_log_index;
@@ -46,7 +45,7 @@ pub(super) fn select_structured(
         retain_command_log_index(identity.clone(), line_index);
         page
     } else {
-        let mut reader = CommandLogReader { file, cancellation };
+        let mut reader = log.reader();
         reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
         crate::structured::select_cancellable(
             BufReader::new(reader), selector.clone(), capture.complete, cancellation, capacity,

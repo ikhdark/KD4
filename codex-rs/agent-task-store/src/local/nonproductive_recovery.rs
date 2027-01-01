@@ -69,13 +69,13 @@ impl LocalAgentTaskStore {
             transaction.commit().await?;
             return Ok(NonproductiveRecovery::NotEligible);
         }
-        let receipt = receipts::abandoned_receipt(
+        let mut receipt = receipts::abandoned_receipt(
             &assignment,
             &attempt,
             format!("assignment abandoned after {idle_seconds} seconds without meaningful progress"),
             now,
         );
-        receipts::insert_receipt_tx(&mut transaction, &receipt).await?;
+        receipts::insert_receipt_tx(&mut transaction, &assignment, &mut receipt).await?;
         let updated = sqlx::query(
             "UPDATE attempts SET state = ?, sealed_at = ?
              WHERE attempt_id = ? AND state = ? AND sealed_at IS NULL",

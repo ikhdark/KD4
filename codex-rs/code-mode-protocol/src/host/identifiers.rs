@@ -18,7 +18,7 @@ use serde::de::Error as _;
 pub struct ProtocolVersion(u32);
 
 impl ProtocolVersion {
-    pub const CURRENT: Self = Self(2);
+    pub const CURRENT: Self = Self(3);
 }
 
 /// Bounded duplicate detection, not an allocator or an active-operation registry.

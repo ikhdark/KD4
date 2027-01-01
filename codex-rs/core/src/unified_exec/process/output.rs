@@ -138,7 +138,7 @@ async fn snapshot_retained_output(buffer: &OutputBuffer) -> (Vec<u8>, bool, Stre
 }
 
 enum ArtifactMessage {
-    Chunk(Arc<Vec<u8>>),
+    Chunk(ProcessOutputChunk),
     Gap,
     Drain,
 }
@@ -155,6 +155,7 @@ impl ProcessArtifactCapture {
         state: Option<Arc<Mutex<RawOutputArtifact>>>,
         ready: CancellationToken,
         target: Option<RawOutputArtifact>,
+        tty: bool,
     ) -> Option<Self> {
         if state.is_none() {
             ready.cancel();
@@ -168,8 +169,11 @@ impl ProcessArtifactCapture {
             task.as_ref()?;
             while let Some(message) = rx.recv().await {
                 match message {
-                    ArtifactMessage::Chunk(bytes) => {
-                        RawOutputArtifactTask::write_chunk_off_executor(&mut task, &bytes).await;
+                    ArtifactMessage::Chunk(chunk) => {
+                        // A PTY presents merged output on the stdout channel.
+                        RawOutputArtifactTask::write_stream_chunk_off_executor(
+                            &mut task, &chunk.bytes, (!tty).then_some(&chunk.stream),
+                        ).await;
                     }
                     ArtifactMessage::Gap => {
                         if let Some(task) = task.as_mut() {
@@ -221,12 +225,12 @@ impl ProcessOutputChunk {
             None
         } else {
             output_progress.send_replace(std::time::Instant::now());
-            artifact.map(|capture| (capture, Arc::clone(&self.bytes)))
+            artifact.map(|capture| (capture, self.clone()))
         };
         let _ = output_tx.send(self);
         output_notify.notify_waiters();
-        if let Some((capture, bytes)) = raw {
-            capture.send(ArtifactMessage::Chunk(bytes)).await;
+        if let Some((capture, chunk)) = raw {
+            capture.send(ArtifactMessage::Chunk(chunk)).await;
         }
     }
 }
@@ -444,6 +448,7 @@ impl UnifiedExecProcess {
         mut stdout_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         mut stderr_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         capture: codex_utils_pty::OutputCapture,
+        tty: bool,
         output_handles: OutputHandles,
         output_tx: broadcast::Sender<ProcessOutputChunk>,
         output_progress: watch::Sender<std::time::Instant>,
@@ -466,6 +471,7 @@ impl UnifiedExecProcess {
                 raw_output_artifact,
                 artifact_ready,
                 raw_output_target,
+                tty,
             );
             let mut stdout_open = true;
             let mut stderr_open = true;

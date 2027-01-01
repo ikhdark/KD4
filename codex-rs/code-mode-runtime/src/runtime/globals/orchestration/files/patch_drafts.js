@@ -24,7 +24,7 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
             rows.some(r => r.expected === item.sha)) uris.add(item.uri);
       }
       const sameSource = uri => uris.size === 1 && uris.has(uri);
-      const observed = (hunk && patch.manifest?.find(entry =>
+      const update = (hunk && patch.manifest?.find(entry =>
         entry.operation === PatchChangeKind.Update && entry.outcome === PatchOutcome.Failed && entry.rolled_back === false &&
         entry.hunk_ordinal === hunk && entry.hunk_ordinals?.[0] === hunk &&
         (patch.patch_input_unchanged === true || sameSource(entry.path)) &&
@@ -34,9 +34,31 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
           d.edits_result_of_hunk == null && sameSource(d.canonical_path) &&
           (hunk === undefined || d.hunk_ordinal === hunk) &&
           patchHash(d.current_content_sha256))?.current_content_sha256;
-      if (!observed) { unknown.push(path); continue; }
-      const changed = rows.filter(r => (r.hunk === undefined || r.hunk === hunk) && r.expected !== observed);
-      if (changed.length) conflicts.push({path, rows:changed.map(r => [r.kind, r.index]), observed});
+      // File guards include implicit removal guards. Require the submitted
+      // pair, not just the same digest, filename or guard position. Neither
+      // prepared candidates nor a truncated excerpt establishes disk bytes.
+      const guards = patch.tool_failure?.details?.revision_guard_conflicts?.conflicts;
+      const observations = new Set(update ? [update] : []);
+      const stale = new Set();
+      if (Array.isArray(guards)) for (const guard of guards) {
+        if (guard?.prepared_preimage !== false || guard.submitted_path !== path ||
+            (patch.patch_input_unchanged !== true && !sameSource(guard.canonical_path)) ||
+            !rows.some(r => (r.kind === "guard" || r.kind === "remove") &&
+              r.expected === guard.expected_source_sha256)) continue;
+        const current = guard.observed;
+        if (current?.state === EndpointState.Absent) observations.add(null);
+        else if (current?.state === EndpointState.Present && patchHash(current.sha256) &&
+            current.sha256 !== guard.expected_source_sha256) observations.add(current.sha256);
+        else continue;
+        stale.add(guard.expected_source_sha256);
+      }
+      // Different observations of one path can straddle an external write.
+      if (observations.size !== 1) { unknown.push(path); continue; }
+      const [observed] = observations;
+      const changed = rows.filter(r => (r.hunk === undefined || r.hunk === hunk) &&
+        r.expected !== observed && (update || (r.hunk === undefined && stale.has(r.expected))));
+      if (changed.length) conflicts.push({path, rows:changed.map(r => [r.kind, r.index]), observed,
+        ...(observed === null && {observed_state:EndpointState.Absent})});
       else unknown.push(path);
     }
     return {conflicts, unknown, adds_unverified:draft.add.length,
@@ -62,15 +84,32 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
   };
 
   const publish = async ({body, draft, updateOrdinals}) => retainRefusal(await apply(body), draft, updateOrdinals);
+  // Even hidden fields would change native receipt identity. Keep the
+  // comparison tied to this exact object in the publishing cell only.
+  const Comparison = Object.freeze({Compared:"compared", Skipped:"skipped", Unavailable:"unavailable"});
+  const automaticReviews = new WeakMap();
   Object.defineProperty(globalThis, "apply_patch_plan", {
     value: async function apply_patch_plan(options, before = undefined) {
       const automatic = arguments.length === 1;
       const {publication, verify} = await prepareReview(options, before, automatic);
       const patch = await publish(publication);
-      if (!verify || (automatic && patch.success !== true)) return patch;
+      if (automatic) {
+        const result = verify && patch.success === true
+          ? {status:Comparison.Compared, ...await verify(patch)}
+          : {status:Comparison.Skipped};
+        automaticReviews.set(patch, result);
+        return patch;
+      }
       if (patch.success !== true) return {patch, review:refusedReview(patch), exact_postimages:false};
-      const result = await verify(patch);
-      return automatic ? patch : {patch, ...result};
+      return {patch, ...await verify(patch)};
+    },
+  });
+  Object.defineProperty(globalThis.apply_patch_plan, "review", {
+    value: function review(patch) {
+      const result = automaticReviews.get(patch);
+      if (result?.status === Comparison.Compared)
+        registerCommandEvidence.nativeReceipt(patch, "apply_patch", "operation_id");
+      return result ? {...result} : {status:Comparison.Unavailable};
     },
   });
   // Scratch ownership and compensation bind their own write receipts before

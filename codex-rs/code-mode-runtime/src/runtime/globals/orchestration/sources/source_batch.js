@@ -1,4 +1,4 @@
-// Render guarded postimages without treating intermediate text as a disk receipt.
+// Project acquired source batches and guarded postimages, never disk receipts.
 function renderRangeUpdates(updates, lines, check) {
   const files = new Map();
   let remaining = 8 * 1024 * 1024;
@@ -62,6 +62,46 @@ function snapshotRelativePath(row) {
       alias.split("/").every(part => part && part !== "." && part !== "..")) return alias;
 }
 
+const ImpactRole = Object.freeze({
+  Definition: "definition", Import: "import", Consumer: "consumer", Reference: "reference",
+});
+const IMPACT_IDENTIFIER = "expected a single identifier of up to 256 UTF-16 units";
+const IMPACT_SOURCE_LIMIT = "impact exceeds 8 MiB of snapshots; split the original batch";
+const IMPACT_ORIGINAL = "snapshot text does not match original source bytes";
+
+// Bounded line-local hints only. In particular, don't join equal spellings
+// across files, resolve aliases, or attribute a call to a particular definition.
+function impactRole(line, start, end, importEnd) {
+  if (start < importEnd) return ImpactRole.Import;
+  const before = line.slice(Math.max(0, start - 96), start);
+  if (/\b(?:fn|struct|enum|trait|type|mod|const|static|let|var|function|class|interface|def)\s+(?:mut\s+)?(?:r#)?$/.test(before))
+    return ImpactRole.Definition;
+  if (/^\s*(?:\??\.\s*)?(?:!\s*)?\(/.test(line.slice(end, end + 96)) ||
+      /\bnew\s+$/.test(before))
+    return ImpactRole.Consumer;
+  return ImpactRole.Reference;
+}
+
+function impactSites(text, offsets, identifier, perRole) {
+  const roles = {};
+  for (let line = 1; line < offsets.length; ++line) {
+    const body = text.slice(offsets[line - 1], offsets[line]);
+    if (!body.includes(identifier)) continue;
+    const importing = /^\s*(?:(?:pub(?:\([^)]*\))?\s+)?use\b|import\b|from\b|export\s*\{)/.test(body);
+    const semicolon = importing ? body.indexOf(";") : 0;
+    const importEnd = semicolon < 0 ? body.length : semicolon;
+    for (const match of body.matchAll(/[$\u200c\u200d\p{ID_Continue}]+/gu)) {
+      if (match[0] !== identifier) continue;
+      const role = impactRole(body, match.index, match.index + identifier.length, importEnd);
+      const group = roles[role] ??= {sites: [], omitted: 0};
+      if (group.sites.length < perRole) group.sites.push({line, column: match.index + 1});
+      else ++group.omitted;
+    }
+  }
+  return roles;
+}
+
+const sourceLineLimit = 250000;
 const SOURCE_LINE_INDEX_OVER_BUDGET =
   "source exceeds the 250000-line index limit; changing a window cannot shrink this index. Use exact line reads for windows or full_read_text for the original snapshot: ";
 const SOURCE_FIND_OVER_BUDGET =
@@ -133,7 +173,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         if (!entry.offsets) {
           const { text } = entry;
           const end = entry.row.value.initial.total_lines;
-          check(end <= 250000, SOURCE_LINE_INDEX_OVER_BUDGET + path);
+          check(end <= sourceLineLimit, SOURCE_LINE_INDEX_OVER_BUDGET + path);
           const span = exactLineSpan({ text, selector: { kind: "lines", start: 1, end } });
           check(span || (end === 0 && text === ""), "inconsistent line count: " + path);
           entry.offsets = span?.offsets ?? [0];
@@ -228,6 +268,33 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             return { ...info, matches: ranges.map(range => ({ ...range,
               text: text.slice(offsets[range.start - 1], offsets[range.end]) })) };
           });
+        },
+        impact(identifier, perRole = 8) {
+          check(typeof identifier === "string" && identifier.length <= 256 &&
+            /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(identifier), IMPACT_IDENTIFIER);
+          integer(perRole, 1, 32, "impact sites per role per file");
+          const files = [], unexamined = [];
+          let remaining = maxSourceBatchBytes;
+          for (const {row, info} of entries.values()) {
+            if (info.state !== SourceState.Full) {
+              unexamined.push({...info});
+              continue;
+            }
+            const {total_lines, canonical_bytes} = row.value.initial;
+            if (total_lines > sourceLineLimit || canonical_bytes > remaining) {
+              unexamined.push({...info, reason: total_lines > sourceLineLimit
+                ? SOURCE_LINE_INDEX_OVER_BUDGET + info.path : IMPACT_SOURCE_LIMIT});
+              continue;
+            }
+            remaining -= canonical_bytes;
+            const {text, offsets} = lines(info.path);
+            if (snapshotBytes(text) !== info.source_sha256) {
+              unexamined.push({...info, reason: IMPACT_ORIGINAL});
+              continue;
+            }
+            files.push({...info, lines_scanned: total_lines, roles: impactSites(text, offsets, identifier, perRole)});
+          }
+          return {identifier, lexical_only: true, files, unexamined};
         },
         focus(requests, context = 0) {
           return focusSource({integer, group:displayGroup, lines, check, isLineWindow, window, bytes}, requests, context);

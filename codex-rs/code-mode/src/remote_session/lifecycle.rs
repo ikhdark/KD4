@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use codex_code_mode_protocol::host::ControlStatus;
+use codex_code_mode_protocol::host::HostRequestError;
 use tokio::sync::watch;
 
 use super::ProcessOwnedCodeModeSession;
@@ -214,10 +216,13 @@ impl SessionInner {
                             .connection
                             .shutdown_session(binding.remote.clone())
                             .await;
-                        if matches!(&result, Err(ControlRequestError::SubmissionTimeout(_)))
-                            || matches!(&result, Err(ControlRequestError::Failed(error))
-                                if error == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING)
-                        {
+                        if matches!(
+                            &result,
+                            Err(ControlRequestError::SubmissionTimeout(_)
+                                | ControlRequestError::Request(HostRequestError::Status(
+                                    ControlStatus::SessionShutdownPending,
+                                )))
+                        ) {
                             // Only re-observe close, never execution. The owned
                             // driver and host lease survive an observer timeout.
                             let ceiling = 100u64.saturating_mul(1u64 << retry.min(5)).min(2_000);

@@ -21,6 +21,8 @@ const GET_AGENT_TASK: &str = concat!(
     "With attempt_id you get that exact result.attempt and its sealed result.receipt; this is history, not acceptance or current gate state. ",
     "Recover omitted fields with read_tool_output, the top-level artifact_id and the supplied JSON pointers; bootstrap_recovery does the same for a worker's own launch capsule. ",
     "A null receipt means unavailable. ",
+    "Report source URIs, raw SHA-256 and inclusive line ranges are in receipt.report_reads.sources. ",
+    "source_freshness.by_source rechecks those revisions in order at lookup; unavailable includes omitted and legacy references. ",
     "task.delegation_coverage separates delivery from root's verdicts on that attempt; ",
     "neither proves integrated correctness, and worker statements are not proof.",
 );

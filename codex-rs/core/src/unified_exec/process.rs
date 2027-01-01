@@ -327,6 +327,7 @@ impl UnifiedExecProcess {
 
     pub(super) async fn from_spawned(
         spawned: SpawnedProcess,
+        tty: bool,
         raw_output_artifact: Option<RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<Self>, UnifiedExecError> {
@@ -347,6 +348,7 @@ impl UnifiedExecProcess {
             stdout_rx,
             stderr_rx,
             capture,
+            tty,
             output_handles,
             managed.output_tx.clone(),
             managed.output_progress.clone(),

@@ -43,35 +43,14 @@ pub(super) enum EventKind {
 
 impl EventKind {
     fn from_type(kind: &str) -> Self {
-        // Keep the names understood by the Responses stream consumer, plus its
-        // diagnostic events. Provider extensions get a single stable tag.
-        match kind {
-            "" => Self::Malformed,
-            "responsesapi.websocket_timing" => Self::ServerTiming,
-            "error" => Self::Failure("error"),
-            "response.failed" => Self::Failure("response.failed"),
-            "response.incomplete" => Self::Failure("response.incomplete"),
-            "message" => Self::Known("message"),
-            "codex.rate_limits" => Self::Known("codex.rate_limits"),
-            "codex.response.metadata" => Self::Known("codex.response.metadata"),
-            "response.metadata" => Self::Known("response.metadata"),
-            "response.created" => Self::Known("response.created"),
-            "response.queued" => Self::Known("response.queued"),
-            "response.in_progress" => Self::Known("response.in_progress"),
-            "response.compaction.compacting" => Self::Known("response.compaction.compacting"),
-            "response.completed" => Self::Known("response.completed"),
-            "response.output_item.done" => Self::Known("response.output_item.done"),
-            "response.output_item.added" => Self::Known("response.output_item.added"),
-            "response.output_text.delta" => Self::Known("response.output_text.delta"),
-            "response.refusal.delta" => Self::Known("response.refusal.delta"),
-            "response.refusal.done" => Self::Known("response.refusal.done"),
-            "response.custom_tool_call_input.delta" => Self::Known("response.custom_tool_call_input.delta"),
-            "response.function_call_arguments.delta" => Self::Known("response.function_call_arguments.delta"),
-            "response.reasoning_summary_text.delta" => Self::Known("response.reasoning_summary_text.delta"),
-            "response.reasoning_summary_text.done" => Self::Known("response.reasoning_summary_text.done"),
-            "response.reasoning_text.delta" => Self::Known("response.reasoning_text.delta"),
-            "response.reasoning_summary_part.added" => Self::Known("response.reasoning_summary_part.added"),
-            _ => Self::Unknown,
+        if kind.is_empty() {
+            return Self::Malformed;
+        }
+        match codex_api::known_response_frame_name(kind) {
+            Some("responsesapi.websocket_timing") => Self::ServerTiming,
+            Some(name @ ("error" | "response.failed" | "response.incomplete")) => Self::Failure(name),
+            Some(name) => Self::Known(name),
+            None => Self::Unknown,
         }
     }
 

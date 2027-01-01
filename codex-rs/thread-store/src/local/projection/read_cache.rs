@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::RolloutItem;
 use tokio::sync::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
@@ -47,7 +46,7 @@ pub(super) async fn initialize_from_store(
             // the writer's barrier has settled its pending projection items.
             // An ordered append may already be on disk; including that tail here
             // could expose it early or replay it again at the next barrier.
-            state.source_partial && state.pending_items.is_empty()
+            state.source_error.is_some() && state.pending_items.is_empty()
         };
         if !can_revalidate {
             cancelled_read.0 = None;
@@ -94,16 +93,8 @@ pub(super) async fn initialize_from_store(
                     "live projection recovery loaded a different thread",
                 ));
             }
-            let degraded = history.items.iter().any(|item| match item {
-                RolloutItem::ResponseItem(item) => {
-                    codex_rollout::is_rollout_reconstruction_notice(item)
-                }
-                RolloutItem::Compacted(item) => item
-                    .replacement_history
-                    .iter()
-                    .any(codex_rollout::is_rollout_reconstruction_notice),
-                _ => false,
-            });
+            let source_error = codex_rollout::ensure_rollout_source_integrity(&history.items).err();
+            let degraded = source_error.is_some();
             // Metadata stamps cannot prove content readability. Even confirmed
             // gaps must retry periodically after transient sharing/I/O failures.
             *projection.gap_retry_after.lock().await = degraded.then(||
@@ -139,6 +130,10 @@ pub(super) async fn initialize_from_store(
             // payloads stayed unchanged. Do not rebuild the same partial index.
             if !has_live_recorder || (!degraded && cacheable) {
                 projection.initialize(history.items).await?;
+            } else if let Some(error) = source_error {
+                // A failed revalidation can identify a different missing body.
+                // Keep the live index fenced but report the newest evidence.
+                projection.state.lock().await.source_error = Some(error);
             }
             *projection.payload_versions.lock().await = dependencies.unwrap_or_default();
             *projection.source_version.lock().await = if cacheable { source_version } else { None };

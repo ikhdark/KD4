@@ -355,6 +355,7 @@ async fn send_user_shell_error(session: &Session, turn_context: &TurnContext, me
             turn_context,
             EventMsg::Error(ErrorEvent {
                 message: message.to_string(),
+                replay_disposition: None,
                 codex_error_info: None,
             }),
         )

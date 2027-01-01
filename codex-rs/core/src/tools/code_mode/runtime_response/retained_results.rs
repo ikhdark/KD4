@@ -13,6 +13,7 @@ use crate::tools::code_mode::nested_results::compact_emitted_native_read;
 use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 use crate::tools::code_mode::packet::CodeModePacketReceipt;
 use crate::tools::code_mode::response_projection::helper_failure_receipt;
+use crate::tools::code_mode::response_projection::script_failure;
 
 use super::plan_status::show_plan_updates;
 use super::recovery_directory::push_recovery_directory;
@@ -30,6 +31,7 @@ pub(in crate::tools::code_mode) struct RetainedResults {
     pub(super) directory_identity: Option<DirectoryIdentity>,
     pub(in crate::tools::code_mode) covered_commands: Vec<usize>,
     pub(in crate::tools::code_mode) preserve_emitted_prefix_offsets: bool,
+    pub(in crate::tools::code_mode) operations: super::operation_status::Recovery,
     /// When only the script's own check failed: the calls before it that may have changed something.
     pub(in crate::tools::code_mode) finished_before_check: Option<Vec<String>>,
 }
@@ -46,7 +48,7 @@ pub(super) fn finished_before_check(
         return None;
     };
     (!observation_failed
-        && codex_code_mode::is_failed_check(error)
+        && codex_code_mode::is_failed_check(&script_failure(error))
         && packet.owner_observed
         && !packet.settled_calls.any_failed
         && packet.settled_calls.count() == packet.nested_calls_admitted

@@ -87,6 +87,7 @@ pub use context_markers::strip_user_message_prefix;
 pub use error_events::CodexErrorInfo;
 pub use error_events::ErrorEvent;
 pub use error_events::NonSteerableTurnKind;
+pub use error_events::ReplayDisposition;
 pub use error_events::StreamErrorEvent;
 pub use item_events::AgentMessageContentDeltaEvent;
 pub use item_events::AgentReasoningSectionBreakEvent;

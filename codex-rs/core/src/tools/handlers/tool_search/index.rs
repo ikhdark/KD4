@@ -1,3 +1,5 @@
+//! Rank retrieval matches separately from positive callable evidence.
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
@@ -251,6 +253,7 @@ impl ToolSearchIndex {
             let terms = source_name
                 .into_iter()
                 .chain(namespace_name)
+                .chain(info.entry.source_labels.iter().map(String::as_str))
                 .flat_map(|name| tokenizer.tokenize(name))
                 .collect::<HashSet<_>>();
             for term in terms {

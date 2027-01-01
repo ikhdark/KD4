@@ -5,8 +5,12 @@ use serde_json::Value as JsonValue;
 use super::code_mode_text_content;
 
 pub(in crate::tools::code_mode) fn helper_failure_receipt(error: &str) -> Option<JsonValue> {
-    serde_json::from_str::<JsonValue>(error).ok()
-        .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1)
+    let mut receipt = serde_json::from_str::<JsonValue>(error).ok()?;
+    // A failed named-state transaction can wrap the script's original helper.
+    if super::store_commit::is_store_commit_failure(&receipt) {
+        receipt = serde_json::from_str(receipt["script_error"].as_str()?).ok()?;
+    }
+    (receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1).then_some(receipt)
 }
 
 pub(in crate::tools::code_mode) fn matches_helper_evidence(receipt: &JsonValue, text: &str) -> bool {

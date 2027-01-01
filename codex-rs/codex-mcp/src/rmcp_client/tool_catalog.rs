@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 use std::sync::Weak;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,7 +17,9 @@ use super::AsyncManagedClient;
 use super::MCP_SANDBOX_STATE_META_CAPABILITY;
 use super::MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC;
 use super::ToolListDuration;
-use crate::connection_manager::LiveDeferredCatalog;
+use super::CatalogRefresh;
+use super::catalog_refresh::Repeats;
+use super::ManagedClient;
 use crate::runtime::emit_duration;
 use crate::tools::ToolFilter;
 use crate::tools::ToolInfo;
@@ -225,7 +228,7 @@ fn mcp_server_info_from_implementation(server_info: Implementation) -> McpServer
 }
 
 pub(crate) enum ManagedCatalogListing {
-    Pending,
+    Pending { supports_resources: bool },
     Unavailable,
     Ready {
         tools: Vec<ToolInfo>,
@@ -236,12 +239,12 @@ pub(crate) enum ManagedCatalogListing {
 impl AsyncManagedClient {
     // Callers decide whether to use a deferred snapshot or wait for startup.
     // A live catalog is only available while its transport is healthy.
-    pub(crate) async fn healthy_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
+    async fn healthy_client(&self) -> Option<ManagedClient> {
         let client = self.client().await.ok()?;
         if !client.client.is_healthy().await {
             return None;
         }
-        client.current_catalog()
+        Some(client)
     }
 
     pub(crate) async fn observe_catalog_listing(&self) -> ManagedCatalogListing {
@@ -255,10 +258,18 @@ impl AsyncManagedClient {
         } else if !self.startup_complete.load(Ordering::Acquire) {
             // The donor can become invalid while building. Reporting pending
             // here avoids blocking this aggregate on a newly started client.
-            return ManagedCatalogListing::Pending;
+            return ManagedCatalogListing::Pending { supports_resources: false };
         } else {
-            let Some(catalog) = self.healthy_catalog().await else {
+            let Some(client) = self.healthy_client().await else {
                 return ManagedCatalogListing::Unavailable;
+            };
+            let Some(catalog) = client.settled_catalog().await else {
+                return match client.negotiated_catalog() {
+                    Some(metadata) => ManagedCatalogListing::Pending {
+                        supports_resources: metadata.server_supports_resources_capability,
+                    },
+                    None => ManagedCatalogListing::Unavailable,
+                };
             };
             (catalog.tools.clone(), catalog.server_supports_resources_capability)
         };
@@ -275,8 +286,7 @@ impl AsyncManagedClient {
             }
             catalog.tools.iter().find(|tool| tool.tool.name == tool_name)?.clone()
         } else {
-            self.healthy_catalog()
-                .await?
+            self.healthy_client().await?.settled_catalog().await?
                 .tools
                 .iter()
                 .find(|tool| tool.tool.name == tool_name)?
@@ -452,6 +462,7 @@ fn tool_info_from_listed_tool(
         callable_name: tool.name.to_string(),
         callable_namespace: server_name.to_string(),
         namespace_description: server_instructions.map(str::to_string),
+        operation_description: tool.description.as_deref().map(str::to_owned),
         tool,
         plugin_display_names: Vec::new(),
     }
@@ -467,6 +478,8 @@ fn is_untrusted_connector_meta_key(key: &str) -> bool {
     UNTRUSTED_CONNECTOR_META_KEYS.contains(&key)
 }
 
+const MAX_IMMEDIATE_RELISTINGS: usize = 2;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_tool_catalog_refresh_worker(
     server_name: String,
@@ -474,22 +487,22 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
     tool_timeout: Duration,
     tool_filter: ToolFilter,
     catalog: Arc<ArcSwap<NegotiatedCatalog>>,
-    tool_catalog_revision: Arc<AtomicU64>,
-    catalog_refresh_cancel: CancellationToken,
+    tool_catalog_refresh: Weak<CatalogRefresh>,
     notifications: Receiver<()>,
-    live_deferred_catalog: Option<Weak<LiveDeferredCatalog>>,
+    catalog_refresh_cancel: CancellationToken,
 ) {
+    // How many listings in a row an invalidation outran, and what the last of them found.
+    let outrun = Mutex::new((0, Vec::<ToolInfo>::new()));
     tokio::spawn(async move {
-        run_tool_catalog_refresh_worker(&server_name, notifications, || async {
+        run_tool_catalog_refresh_worker(&server_name, notifications, &tool_catalog_refresh, || async {
             let client = client.upgrade()?;
+            let tool_catalog_refresh = tool_catalog_refresh.upgrade()?;
             let refresh: Result<()> = async {
-                let deferred_refresh = live_deferred_catalog
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .map(|source| {
-                        let revision = source.registration.revision();
-                        (source, revision)
-                    });
+                let Some(generation) = tool_catalog_refresh.pending_generation() else {
+                    return Ok(());
+                };
+                tool_catalog_refresh.set_backing_off(false);
+                let confirms = tool_catalog_refresh.is_doubtful();
                 let previous = catalog.load_full();
                 let refreshed = if previous.server_supports_tools_capability {
                     let mut remaining = tool_timeout;
@@ -508,16 +521,30 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
                     return Err(anyhow!("MCP client shut down during tool discovery"));
                 }
                 let refreshed = filter_tools(refreshed, &tool_filter);
-                // Retain compiled output validators and the revision on
-                // equivalent notifications for this connection.
-                if !equivalent_tool_list(&previous.tools, &refreshed) {
-                    catalog.store(Arc::new(previous.with_replaced_tools(refreshed)));
-                    tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
+                let (outruns, before) = std::mem::take(&mut *outrun.lock().unwrap_or_else(PoisonError::into_inner));
+                let is_unchanged = equivalent_tool_list(&previous.tools, &refreshed);
+                let repeats = if confirms && is_unchanged {
+                    Repeats::ServedTools
+                } else if outruns > 0 && equivalent_tool_list(&before, &refreshed) {
+                    Repeats::LastListing
+                } else {
+                    Repeats::Nothing
+                };
+                // Equivalent content retains the compiled contracts, not the
+                // previous generation's authority to serve or dispatch.
+                let replacement = (!is_unchanged)
+                    .then(|| Arc::new(previous.with_replaced_tools(refreshed.clone())));
+                let is_published = tool_catalog_refresh.publish(generation, repeats, || {
+                    if let Some(replacement) = replacement {
+                        catalog.store(replacement);
+                    }
+                });
+                if is_published {
+                    return Ok(());
                 }
-                if let Some((source, revision)) = deferred_refresh {
-                    source.refreshed_revision.store(revision, Ordering::Release);
-                }
-                Ok(())
+                *outrun.lock().unwrap_or_else(PoisonError::into_inner) = (outruns + 1, refreshed);
+                // The invalidation that outran it has queued the next listing.
+                if outruns < MAX_IMMEDIATE_RELISTINGS { Ok(()) } else { Err(anyhow!("the tool list changes during every listing")) }
             }.await;
             Some(refresh)
         })
@@ -533,6 +560,7 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
 async fn run_tool_catalog_refresh_worker<F, Fut>(
     server_name: &str,
     notifications: Receiver<()>,
+    catalog_refresh: &Weak<CatalogRefresh>,
     mut refresh: F,
 ) where
     F: FnMut() -> Fut,
@@ -569,6 +597,9 @@ async fn run_tool_catalog_refresh_worker<F, Fut>(
                 );
                 retry = Some(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(30));
+                if let Some(catalog_refresh) = catalog_refresh.upgrade() {
+                    catalog_refresh.set_backing_off(true);
+                }
             }
         }
     }

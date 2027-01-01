@@ -95,6 +95,7 @@ pub(super) async fn report_stream_error(
     // but we notify the client.
     let turn_error = TurnError {
         message: ev.message,
+        replay_disposition: None,
         codex_error_info: ev.codex_error_info.map(V2CodexErrorInfo::from),
         additional_details: ev.additional_details,
     };

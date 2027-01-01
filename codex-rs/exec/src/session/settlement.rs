@@ -50,11 +50,12 @@ impl ExecSession {
                 outcome.stream_error.get_or_insert(message);
             }
         }
-        if outcome.unsubscribe && let Err(error) = interrupts.wait_for(
-            request_shutdown(&client, request_ids, thread_id),
-            || None
-        ).await.and_then(std::convert::identity) {
-            warn!(target: crate::EXEC_LOG_TARGET, "thread/unsubscribe failed during shutdown: {error}");
+        if outcome.unsubscribe {
+            match interrupts.wait_for(request_shutdown(&client, request_ids, thread_id), || None).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(target: crate::EXEC_LOG_TARGET, "during shutdown: {error}"),
+                Err(error) => warn!(target: crate::EXEC_LOG_TARGET, "thread/unsubscribe interrupted during shutdown: {error}"),
+            }
         }
 
         // Submit cleanup exactly once and retain its owner even if observation

@@ -23,10 +23,26 @@ pub(crate) const DEFAULT_LIST_KEYS_LIMIT: u64 = 32;
 /// Public so the tool contract can state the real number to the model.
 pub const MAX_LIST_KEYS_LIMIT: u64 = 64;
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ValueType {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
 /// A session value and the serialized size of its entry, measured once when
 /// stored so later cells and commits never reserialize it.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredValue {
+    /// The actual stored JSON type, after serialization (including toJSON).
+    pub(super) value_type: ValueType,
+    pub(super) sources: Arc<[JsonValue]>,
+    /// Stamped by the session commit owner. Old checkpoints may lack it.
+    pub(crate) producer_cell: Option<Arc<str>>,
     /// Trusted display edit recipes captured from the tool-owned projector.
     /// Plain JSON values never infer or synthesize these registrations.
     pub(crate) presentation: Option<Arc<JsonValue>>,
@@ -45,8 +61,12 @@ pub(crate) struct StoredValue {
 
 impl StoredValue {
     pub(crate) fn new(key: &str, value: JsonValue) -> Self {
+        Self::from_json(key, &value)
+    }
+
+    pub(crate) fn from_json(key: &str, value: &JsonValue) -> Self {
         let serialized: Option<Arc<serde_json::value::RawValue>> =
-            serde_json::value::to_raw_value(&value).ok().map(Arc::from);
+            serde_json::value::to_raw_value(value).ok().map(Arc::from);
         let bytes = serialized
             .as_ref()
             .and_then(|json| {
@@ -57,6 +77,16 @@ impl StoredValue {
             .unwrap_or(usize::MAX);
         Self {
             bytes,
+            value_type: match value {
+                JsonValue::Null => ValueType::Null,
+                JsonValue::Bool(_) => ValueType::Boolean,
+                JsonValue::Number(_) => ValueType::Number,
+                JsonValue::String(_) => ValueType::String,
+                JsonValue::Array(_) => ValueType::Array,
+                JsonValue::Object(_) => ValueType::Object,
+            },
+            producer_cell: None,
+            sources: Arc::default(),
             presentation: None,
             serialized,
             deleted: false,
@@ -70,8 +100,13 @@ impl StoredValue {
         value
     }
 
-    pub(crate) fn with_presentation(mut self, presentation: Option<JsonValue>) -> Self {
+    pub(crate) fn with_presentation(
+        mut self,
+        value: &JsonValue,
+        presentation: Option<JsonValue>,
+    ) -> Self {
         if let Some(presentation) = presentation {
+            self.sources = super::storage_callbacks::source_refs(value, &presentation);
             let mut counter = JsonByteCounter::default();
             let bytes = serde_json::to_writer(&mut counter, &presentation)
                 .map_or(usize::MAX, |()| counter.bytes);

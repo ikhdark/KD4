@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::attempt_result::INLINE_RECEIPT_BYTES;
 use crate::agent::attempt_result::receipt_matches_binding;
 use crate::agent::attempt_result::stored_attempt_locator;
-use crate::agent::attempt_result::take_host_manifest;
+use crate::agent::attempt_result::SourceLists;
 
 const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
@@ -171,7 +171,7 @@ impl ChildCompletionWait {
     }
 }
 
-/// Leaves out every receipt that a message carries, and the host's file hashes from the others.
+/// Leaves out every receipt that a message carries, and the source lists from the others.
 /// Keeps those whole while they fit one result; an oversized one leaves its space to later
 /// outcomes. Returns the exact receipts that did not fit.
 fn fit_receipts(outcomes: &mut [ChildOutcome], in_messages: &HashSet<AttemptId>) -> Vec<AgentReceipt> {
@@ -183,12 +183,12 @@ fn fit_receipts(outcomes: &mut [ChildOutcome], in_messages: &HashSet<AttemptId>)
         if outcome.delivered_as_message {
             continue;
         }
-        let manifest = take_host_manifest(&mut receipt);
+        let lists = SourceLists::take(&mut receipt);
         if let Some(bytes) = encoded_size_at_most(&receipt, budget) {
             budget -= bytes;
             outcome.receipt = Some(receipt);
         } else {
-            (receipt.handoff_source_manifest, receipt.host_layouts) = manifest;
+            lists.restore(&mut receipt);
             omitted.push(*receipt);
         }
     }

@@ -60,6 +60,7 @@ pub use parser::UpdateLineKind;
 pub use parser::parse_patch;
 use preflight::MAX_CONFLICT_BYTES;
 use preflight::PreflightConflicts;
+pub use preflight::RevisionGuardConflicts;
 pub use preflight::endpoints::mutation_continuity_identity;
 pub use preflight::verify_apply_patch_args;
 pub use source_hash::SourceHashRef;

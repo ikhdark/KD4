@@ -23,6 +23,7 @@ pub async fn thread_rollback(
             id: sub_id,
             msg: EventMsg::Error(ErrorEvent {
                 message: "num_turns must be >= 1".to_string(),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
             }),
         })
@@ -42,6 +43,7 @@ pub async fn thread_rollback(
             id: sub_id,
             msg: EventMsg::Error(ErrorEvent {
                 message: "Cannot rollback while a turn is in progress.".to_string(),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
             }),
         })
@@ -70,6 +72,7 @@ pub async fn thread_rollback(
                 message: format!(
                     "failed to commit rollback marker; no rollback success was published: {err}"
                 ),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
             }),
         })

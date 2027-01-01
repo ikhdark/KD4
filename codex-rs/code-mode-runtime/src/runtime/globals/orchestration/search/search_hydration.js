@@ -1,4 +1,34 @@
+// Hydrate and verify the requested search rows within the native selection limits.
 const {EnclosureStatus, StructuralExtensions} = statuses;
+const maxHydratedFiles = 8;
+// A hit takes at most two of the native owner's 64 selectors.
+const maxHydratedMatches = 32;
+
+async function hydrateSearch(sorted, hydrationHits, {enclosing, context_lines}, read = capability("read_file")) {
+  const hydration = { complete: true, truncated: false, files_read: 0,
+    max_files: maxHydratedFiles, max_matches_per_file: maxHydratedMatches,
+    max_bytes_per_file: 1024 * 1024 };
+  const encoder = new TextEncoder();
+  // Reserve slots before dispatch. A failed read never discards a
+  // sibling or changes the selected file set.
+  const hydrateFile = createSearchHydrator({hydrationHits, enclosing, context_lines, read, encoder});
+  const selected = new Set();
+  for (const entry of sorted) {
+    if (selected.size >= maxHydratedFiles) break;
+    if (!entry.binary && entry.path && hydrationHits.get(entry)?.length) selected.add(entry);
+  }
+  hydration.files_read = selected.size;
+  // All started native calls settle before propagating an unexpected
+  // processing error. Ordinary per-file read errors remain in the rows.
+  // At most eight are in flight; a slot refills as soon as its read ends.
+  await __codex_bounded_in_order(sorted, maxHydratedFiles,
+    entry => hydrateFile(entry, selected.has(entry)));
+  for (const entry of sorted) {
+    hydration.complete &&= entry.hydration.complete;
+    hydration.truncated ||= entry.hydration.truncated;
+  }
+  return hydration;
+}
 
 function supportsEnclosure(path) {
   const dot = path.lastIndexOf(".");

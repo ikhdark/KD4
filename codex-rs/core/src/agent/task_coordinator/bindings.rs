@@ -56,7 +56,6 @@ impl AgentTaskCoordinator {
             .required_store()?
             .amend_agent_task_with_binding(self.root_actor()?, assignment_id, amendment)
             .await?;
-        self.start_attempt_writes(attempt.attempt_id);
         self.advance_task_metric_attempt(assignment_id, attempt.attempt_id);
         if let Some(binding) = binding {
             self.remember_binding(binding);
@@ -85,7 +84,6 @@ impl AgentTaskCoordinator {
             .remove_agent_task_binding_checked(self.root_actor()?, assignment_id, attempt_id)
             .await?;
         // Even an already-absent binding requires this exact attempt to be sealed.
-        self.forget_attempt_writes(attempt_id);
         if let Some(attempt) = terminal_attempt {
             self.mark_attempt_terminal(assignment_id, attempt);
         }
@@ -384,9 +382,6 @@ impl AgentTaskCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = bindings.by_assignment.remove(&binding.assignment_id) {
             bindings.by_agent_path.remove(&previous.agent_path);
-            if previous.attempt_id != binding.attempt_id {
-                bindings.attempt_writes.remove(&previous.attempt_id);
-            }
             if previous.attempt_id != binding.attempt_id || previous.thread_id != binding.thread_id {
                 bindings.pending_terminal_dispatches.remove(&previous.attempt_id);
             }

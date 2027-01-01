@@ -56,6 +56,7 @@ pub fn turn_start_acknowledgment(turn_id: String) -> Turn {
 pub fn turn_error_from_event(payload: ErrorEvent) -> TurnError {
     TurnError {
         message: payload.message,
+        replay_disposition: payload.replay_disposition.map(Into::into),
         codex_error_info: payload.codex_error_info.map(Into::into),
         additional_details: None,
     }

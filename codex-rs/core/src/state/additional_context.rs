@@ -1,3 +1,5 @@
+//! Admission, delivery and replay of client-owned additional-context snapshots.
+
 use crate::context::AdditionalContextDeveloperFragment;
 use crate::context::AdditionalContextUserFragment;
 use crate::context::ContextualUserFragment;
@@ -438,6 +440,8 @@ impl<'a> EffectiveContext<'a> {
     }
 }
 
+// Only snapshot envelopes carry replacement semantics. A legacy unmarked value
+// can be a real client source; do not infer runtime origin from its key or JSON.
 fn source_and_body(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
     let (source, rest, open, close) =

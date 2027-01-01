@@ -12,17 +12,17 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use codex_code_mode_protocol::ExecuteRequest;
+use codex_code_mode_protocol::host::ControlStatus;
 use codex_code_mode_protocol::host::HostRequest;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
-use codex_code_mode_protocol::host::REQUEST_CAPACITY;
 use codex_code_mode_protocol::host::RecentIds;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::RequestKind;
-use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireExecuteRequest;
 use codex_code_mode_protocol::host::WireToolCatalog;
@@ -99,12 +99,12 @@ impl HostState {
             // A refused close leaves storage owned, and the client fails every
             // session on the connection for any other close error. Report it as
             // pending so the client observes the same close again.
-            let error = if matches!(request, HostRequest::ShutdownSession { .. }) {
-                codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING.to_string()
+            let status = if matches!(request, HostRequest::ShutdownSession { .. }) {
+                ControlStatus::SessionShutdownPending
             } else {
-                REQUEST_CAPACITY.to_string()
+                ControlStatus::RequestCapacity
             };
-            self.respond(request_id, Err(error));
+            self.respond(request_id, Err(HostRequestError::Status(status)));
             self.finish_request(request_id);
             return Ok(());
         };
@@ -114,7 +114,7 @@ impl HostState {
                 let execute = match self.prepare_execute(request_id, session_id, request) {
                     Ok(execute) => execute,
                     Err(error) => {
-                        self.respond(request_id, Err(error));
+                        self.respond(request_id, Err(error.into()));
                         self.finish_request(request_id);
                         return Ok(());
                     }
@@ -168,7 +168,7 @@ impl HostState {
         if !self.closing.load(Ordering::Acquire) {
             return false;
         }
-        self.respond(request_id, Err(HOST_SHUTTING_DOWN.to_string()));
+        self.respond(request_id, Err(HOST_SHUTTING_DOWN.to_string().into()));
         true
     }
 
@@ -206,14 +206,14 @@ impl HostState {
             }
             Ok(None) => Some((catalog.revision, turn)),
             Err(error) => {
-                self.respond(request_id, Err(error));
+                self.respond(request_id, Err(error.into()));
                 return;
             }
         };
         let Ok(active_cell_permit) = Arc::clone(&self.active_cell_permits).try_acquire_owned() else {
             self.respond(
                 request_id,
-                Err("code-mode host has too many active cells".to_string()),
+                Err("code-mode host has too many active cells".to_string().into()),
             );
             return;
         };
@@ -331,29 +331,28 @@ impl HostState {
                         }
                         Err(err) => {
                             tracing::warn!(target: super::TRACE_TARGET, %err, %session_id, "session close observation expired; retaining storage custody");
-                            Err(codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING
-                                .to_string())
+                            Err(HostRequestError::Status(ControlStatus::SessionShutdownPending))
                         }
                     },
-                    None => Err(session_id.unknown_session_error()),
+                    None => Err(session_id.unknown_session_error().into()),
                 };
                 self.respond(request_id, result);
             }
         }
     }
 
-    fn open_session(&self, session_id: SessionId) -> Result<(), String> {
+    fn open_session(&self, session_id: SessionId) -> Result<(), HostRequestError> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if sessions.contains_key(&session_id) {
             return Err(format!(
                 "code-mode session ID `{session_id}` is already open"
-            ));
+            ).into());
         }
         if self.closing.load(Ordering::Acquire) {
-            return Err(HOST_SHUTTING_DOWN.to_string());
+            return Err(HOST_SHUTTING_DOWN.to_string().into());
         }
         if sessions.len() >= MAX_OPEN_SESSIONS {
-            return Err(SESSION_OPEN_CAPACITY.to_string());
+            return Err(HostRequestError::Status(ControlStatus::SessionOpenCapacity));
         }
         if !self
             .seen_session_ids
@@ -361,7 +360,7 @@ impl HostState {
             .unwrap_or_else(PoisonError::into_inner)
             .remember(session_id.clone())
         {
-            return Err(format!("code-mode session ID `{session_id}` was reused"));
+            return Err(format!("code-mode session ID `{session_id}` was reused").into());
         }
         let delegate = Arc::new(RemoteDelegate::new(
             session_id.clone(),
@@ -394,7 +393,7 @@ impl HostState {
             .ok_or_else(|| session_id.unknown_session_error())
     }
 
-    fn respond(&self, id: RequestId, result: Result<HostResponse, String>) {
+    fn respond(&self, id: RequestId, result: Result<HostResponse, HostRequestError>) {
         self.peer.respond(id, result);
     }
 

@@ -16,7 +16,7 @@ use super::recording::is_tool_output;
 use super::tool_side::ToolLog;
 
 const REAL_TOOLS: &str = "Real tools ran in the workspace. Calls whose arguments name a path outside it were refused. Commands had no operating system sandbox, so a program could still reach other files or the network.";
-const RECORDED_TOOLS: &str = "No tool ran. Results came from the recording, and only its plan updates were applied to the real plan. File changes of the recorded turn were not repeated, so checks that depend on them saw none.";
+const RECORDED_TOOLS: &str = "No tool ran. Accepted calls used recorded results, and only their plan updates were applied to the real plan. File changes of the recorded turn were not repeated, so checks that depend on them saw none.";
 const NESTED_CALL_TOOL: &str = "code_mode_tool_call";
 /// Request members that identify one run or connection.
 const RUN_IDENTITY_FIELDS: [&str; 4] =

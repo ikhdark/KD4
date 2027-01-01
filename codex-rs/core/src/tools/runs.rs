@@ -10,7 +10,7 @@ use std::time::Duration;
 use codex_command_analysis::launch::cargo_packages;
 use codex_command_analysis::run_blocking_command_analysis;
 use codex_shell_command::launch::FoundCommand;
-use codex_verification::rerun::Repeated;
+use codex_verification::ledger::ExpectedCase;
 use codex_verification::runs::Edit;
 use codex_verification::runs::End;
 use codex_verification::runs::Judgement;
@@ -37,7 +37,7 @@ async fn runs(session: &Session) -> Arc<Runs> {
 
 /// Agents number their calls independently.
 fn key(session: &Session, call_id: &str) -> String {
-    format!("{}/{call_id}", session.thread_id)
+    Runs::call_key(session.thread_id, call_id)
 }
 
 /// Its functions read files.
@@ -71,6 +71,7 @@ pub(crate) async fn launching(
     call_id: &str,
     environment: &HashMap<String, String>,
     edited: Vec<PathBuf>,
+    expected_case: Option<ExpectedCase>,
 ) {
     let call = key(session, call_id);
     let around = Surroundings {
@@ -81,7 +82,7 @@ pub(crate) async fn launching(
             Some(Packages { packages: inputs.packages, directories: inputs.directories })
         },
     };
-    with_runs(session, move |runs| runs.launched(call, around)).await;
+    with_runs(session, move |runs| runs.launched(call, around, expected_case)).await;
 }
 
 /// Coalesce notifications without reading files on Windows' shared job thread.
@@ -119,21 +120,21 @@ pub(crate) async fn printed(session: &Session, call_id: &str, output: &[u8]) {
     }
 }
 
-/// `exit_code` is absent for a command that was stopped. A verification case can state another
-/// exit code than zero as its right result. `changed` are the files that the command names and
-/// has changed.
+/// An incomplete case has no usable exit. Keep its native identity even then,
+/// so that a similar launch cannot settle a different case. `changed` names
+/// the files changed by the command.
 pub(crate) async fn ended(
     session: &Session,
     call_id: &str,
     command: &[String],
     exit_code: Option<i32>,
-    expected: Option<i32>,
+    expected_case: Option<ExpectedCase>,
     output: &[u8],
     changed: Vec<PathBuf>,
 ) {
     let (call, command, output) = (key(session, call_id), command.join(" "), text(output));
-    let end = end(exit_code, expected.unwrap_or_default());
-    with_runs(session, move |runs| runs.ended(&call, &command, end, expected.unwrap_or_default(), &output, changed)).await;
+    let end = end(exit_code, expected_case.map_or(0, |case| case.exit));
+    with_runs(session, move |runs| runs.ended(&call, &command, end, expected_case, &output, changed)).await;
 }
 
 /// The model sent input to the program of this call and saw what it did with it.
@@ -142,21 +143,11 @@ pub(crate) async fn received_input(session: &Session, call_id: &str) {
 }
 
 /// A tool outside KD4 answered. A browser or a request can have used a program that runs.
-pub(crate) async fn used_by_tool(session: &Session, name: &str, arguments: &str, content: &[serde_json::Value]) {
+pub(crate) async fn used_by_tool(session: &Session, name: &str, arguments: &str, content: &[serde_json::Value], started: std::time::SystemTime) {
     if let Some(visit) = Visit::by_tool(name, arguments) {
         let output = content.iter().filter_map(|item| item.get("text")?.as_str()).collect::<Vec<_>>().join("\n");
-        with_runs(session, move |runs| runs.visited(&visit, &output)).await;
+        with_runs(session, move |runs| runs.visited_since(&visit, &output, started)).await;
     }
-}
-
-/// KD4 ran these programs again itself, after they were rebuilt.
-pub(crate) async fn repeated(session: &Session, started: std::time::SystemTime, repeats: Vec<Repeated>) {
-    with_runs(session, move |runs| {
-        for Repeated { program, text, exit_code } in repeats {
-            runs.repeated(started, &program, text, end(exit_code, 0));
-        }
-    })
-    .await;
 }
 
 pub(crate) async fn judge(session: &Session, edits: Vec<Edit>) -> Judgement {

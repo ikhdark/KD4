@@ -1042,6 +1042,7 @@ dependencies = [
  "anyhow",
  "async-io",
  "codex-exec-server",
+ "codex-file-system",
  "codex-utils-path-uri",
  "codex-utils-string",
  "hex",
@@ -1257,9 +1258,9 @@ version = "0.0.0"
 dependencies = [
  "codex-code-mode-protocol",
  "codex-protocol",
+ "codex-tool-artifacts",
  "codex-utils-output-truncation",
  "deno_core_icudata",
- "fs2",
  "futures",
  "hex",
  "serde",
@@ -1666,7 +1667,7 @@ dependencies = [
  "bytes",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
- "fs2",
+ "dirs",
  "futures",
  "ignore",
  "serde",
@@ -2147,6 +2148,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "codex-file-system",
  "codex-protocol",
  "codex-utils-home-dir",
  "libsqlite3-sys",
@@ -2154,12 +2156,14 @@ dependencies = [
  "owo-colors",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "strum",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2436,6 +2440,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tree-sitter",
+ "tree-sitter-powershell",
  "windows-sys 0.101.0",
 ]
 
@@ -3297,16 +3303,6 @@ checksum = "a04345776ae19baebbe9ecb2b4a64fb48bb1ec460f730e263e598c2c6795b0da"
 dependencies = [
  "num",
  "num-bigint",
-]
-
-[[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]

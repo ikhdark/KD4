@@ -313,8 +313,11 @@ pub(super) async fn load_history_at_known_path(
     // An indexed rollout can lose its session metadata later. What is left of it is no
     // conversation to continue.
     if !items.iter().any(|item| matches!(item, RolloutItem::SessionMeta(_)))
-        && let Some(rollout) = codex_rollout::unreadable_rollout(path).await
+        && let Some(mut rollout) = codex_rollout::unreadable_rollout(path).await
     {
+        if let Err(error) = codex_rollout::ensure_rollout_source_integrity(&items) {
+            rollout.cause = format!("{}; {error}", rollout.cause);
+        }
         return Err(ThreadStoreError::RolloutUnreadable(rollout));
     }
     if loaded_id != Some(thread_id) {

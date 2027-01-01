@@ -21,6 +21,8 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "sync"] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-powershell = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

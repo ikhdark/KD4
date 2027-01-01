@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.build import rust_tool_env as shared_rust_tool_env
-from scripts.build.cargo_resources import cargo_home_path, run_build
+from scripts.build.cargo_config import cargo_config_layers, cargo_config_paths
+from scripts.build.cargo_resources import run_build
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import repository_lock
@@ -460,7 +461,7 @@ def build_ripgrep(
         build_env=env,
         target_dir=target_dir,
         build_dir=target_dir / "build",
-        extra_args=("--manifest-path", str(manifest), "--locked", "--features", "pcre2"),
+        extra_args=("--manifest-path", str(manifest), "--features", "pcre2"),
     )
     output_dir = cargo_profile_output_dir(spec, RIPGREP_PROFILE, target_dir=target_dir)
     binary = output_dir / spec.rg_name
@@ -485,6 +486,34 @@ def portable_target_config(spec: TargetSpec) -> str:
     )
 
 
+def cargo_build_command(
+    cargo: str, spec: TargetSpec, profile: str, target_dir: Path, env: dict[str, str],
+    *, build_dir: Path | None = None, binaries=(), extra_args=(),
+) -> list[str]:
+    cmd = [
+        resolve_command(cargo, env=env) or cargo,
+        "build",
+        "--locked",
+        "--target-dir",
+        str(target_dir),
+        "--target",
+        spec.target,
+        "--profile",
+        profile,
+        "--config",
+        portable_target_config(spec),
+    ]
+    if build_dir is not None:
+        # --target-dir alone does not isolate a configured Cargo build-dir.
+        # Older Cargo uses the fresh target dir for both outputs and intermediates.
+        build_dir_value = json.dumps(str(build_dir), ensure_ascii=False)
+        cmd.extend(["--config", f"build.build-dir={build_dir_value}"])
+    for binary in binaries:
+        cmd.extend(["--bin", binary])
+    cmd.extend(extra_args)
+    return cmd
+
+
 def run_cargo_build(
     cargo: str,
     spec: TargetSpec,
@@ -505,26 +534,10 @@ def run_cargo_build(
             spec, profile, target_dir=target_dir, release_version=release_version
         )
     )
-    cmd = [
-        resolve_command(cargo, env=cargo_env) or cargo,
-        "build",
-        "--target-dir",
-        str(target_dir),
-        "--target",
-        spec.target,
-        "--profile",
-        profile,
-        "--config",
-        portable_target_config(spec),
-    ]
-    if build_dir is not None:
-        # --target-dir alone does not isolate a configured Cargo build-dir.
-        # Older Cargo uses the fresh target dir for both outputs and intermediates.
-        build_dir_value = json.dumps(str(build_dir), ensure_ascii=False)
-        cmd.extend(["--config", f"build.build-dir={build_dir_value}"])
-    for binary in binaries:
-        cmd.extend(["--bin", binary])
-    cmd.extend(extra_args)
+    cmd = cargo_build_command(
+        cargo, spec, profile, target_dir, cargo_env,
+        build_dir=build_dir, binaries=binaries, extra_args=extra_args,
+    )
 
     print("+", " ".join(cmd))
     start = time.perf_counter()
@@ -921,6 +934,7 @@ def cargo_build_env(
             if lld_link:
                 env[linker_env_name] = lld_link
     env.update(shared_rust_tool_env.direct_compiler_env(env))
+    env.update(shared_rust_tool_env.RUSTUP_NO_INSTALL)
     return env
 
 
@@ -1299,18 +1313,9 @@ def build_recipe_fingerprint(
         environment[name] = {
             "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest()
         }
-    effective_command = [
-        cargo,
-        "build",
-        "--target-dir",
-        str(target_dir),
-        "--target",
-        spec.target,
-        "--profile",
-        profile,
-        "--config",
-        portable_target_config(spec),
-    ]
+    # Fingerprint the common recipe. The stamp tracks individual binary
+    # outputs separately; an isolated staging directory is not a reuse key.
+    effective_command = cargo_build_command(cargo, spec, profile, target_dir, effective_env)
 
     cargo_identity = command_identity(
         cargo, "--version", "--verbose", env=effective_env, rust_tool="cargo"
@@ -1362,6 +1367,7 @@ def build_recipe_fingerprint(
             (
                 REPO_ROOT / "scripts" / "build" / "package_cargo.py",
                 REPO_ROOT / "scripts" / "build" / "cargo_resources.py",
+                REPO_ROOT / "scripts" / "build" / "cargo_config.py",
                 REPO_ROOT / "scripts" / "codex_package" / "targets.py",
                 REPO_ROOT / "scripts" / "build" / "rust_tool_env.py",
                 REPO_ROOT / "scripts" / "build" / "common-rust-env.ps1",
@@ -1378,74 +1384,16 @@ def build_recipe_fingerprint(
     }
 
 
-def cargo_config_paths(env: dict[str, str]) -> tuple[Path, ...]:
-    # Cargo searches from its invocation directory to the filesystem root,
-    # then CARGO_HOME (including the default home when the variable is unset).
-    cwd = CODEX_RS_ROOT.resolve()
-    home = cargo_home_path(env, cwd)
-    directories = [path / ".cargo" for path in (cwd, *cwd.parents)]
-    directories.append(home)
-    return tuple(
-        directory / name
-        for directory in directories
-        for name in ("config", "config.toml")
-    )
-
-
-def active_cargo_config_paths(env):
-    paths = cargo_config_paths(env)
-    for legacy, modern in zip(paths[::2], paths[1::2]):
-        # Cargo prefers the legacy file at the same location. The search
-        # order is nearest first; CARGO_HOME has lowest priority.
-        path = legacy if legacy.is_file() else modern
-        if path.is_file():
-            yield path
-
-
 def read_cargo_config_graph(env):
     """Read participating layers in descending Cargo precedence and bind their bytes."""
     configs = []
     fingerprint = {"status": "ok", "files": []}
-
-    def read_layer(path: Path, ancestors: frozenset[Path], *, optional=False):
-        identity = path.resolve()
-        if identity in ancestors:
-            raise ValueError(f"Cargo configuration include cycle at {path}")
-        try:
-            raw = path.read_bytes()
-        except (FileNotFoundError, NotADirectoryError):
-            if optional:
-                return
-            raise
-        fingerprint["files"].append(
-            {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
-        )
-        document = tomllib.loads(raw.decode("utf-8-sig"))
-        configs.append((path, document))
-        includes = document.get("include", [])
-        if not isinstance(includes, list):
-            raise ValueError(f"Cargo configuration includes must be an array: {path}")
-        # The including file wins, then later includes before earlier ones.
-        for include in reversed(includes):
-            optional_child = False
-            if isinstance(include, dict) and not set(include) - {"path", "optional"}:
-                optional_child = include.get("optional", False)
-                include = include.get("path")
-            if (
-                not isinstance(include, str)
-                or not include.endswith(".toml")
-                or not isinstance(optional_child, bool)
-            ):
-                raise ValueError(f"Invalid Cargo configuration include in {path}")
-            read_layer(
-                Path(os.path.abspath(path.parent / include)),
-                ancestors | {identity},
-                optional=optional_child,
-            )
-
     try:
-        for path in active_cargo_config_paths(env):
-            read_layer(path, frozenset())
+        for path in cargo_config_paths(env, CODEX_RS_ROOT.resolve()):
+            for layer in cargo_config_layers(path, optional=True, strict=True):
+                if layer.raw is not None:
+                    fingerprint["files"].append({"path": str(layer.path), "sha256": layer.sha256})
+                    configs.append((layer.path, layer.document))
     except (OSError, ValueError, RuntimeError) as error:
         fingerprint.update(status="unavailable", reason=str(error))
     return configs, fingerprint
@@ -1705,7 +1653,7 @@ def command_identity(
     if executable is None:
         return {"path": command, "status": "unavailable", "error": "tool not found"}
     probe_env = dict(os.environ if env is None else env)
-    probe_env["RUSTUP_AUTO_INSTALL"] = "0"
+    probe_env.update(shared_rust_tool_env.RUSTUP_NO_INSTALL)
     try:
         completed = run_owned(
             [executable, *args],
@@ -1791,7 +1739,7 @@ def selected_tool_payload(identity: dict) -> dict:
 
 def identify_rust_tool_payload(path: Path, identity: dict, env: dict, tool: str) -> None:
     """Bind known Rustup proxies to their selected native toolchain on Windows."""
-    probe_env = {**env, "RUSTUP_AUTO_INSTALL": "0"}
+    probe_env = {**env, **shared_rust_tool_env.RUSTUP_NO_INSTALL}
     probe_env.pop("RUSTUP_COMPLETE", None)
 
     def probe(executable, *args):

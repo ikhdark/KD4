@@ -4,6 +4,10 @@ use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::unified_exec::write_stdin::WriteStdinArgs;
 
+const INDEXED_STREAM_RECOVERY: &str = concat!(
+    "No exact inline streams; try read_tool_output with :stdout or :stderr appended to raw_output_artifact_id. ",
+    "Legacy, PTY or unindexed logs may provide only mixed output.",
+);
 const SEPARATE_STREAMS_NOT_RETAINED: &str =
     "exact separate streams were not retained or have expired; the mixed log is not a substitute";
 
@@ -46,7 +50,12 @@ pub(in crate::tools::handlers::unified_exec::write_stdin) fn completed_process_o
     // historical result may contain only a mixed log or checkpoint metadata.
     if args.recover_streams && result["streams_complete"] != true {
         result["streams_complete"] = false.into();
-        result["stream_recovery_status"] = SEPARATE_STREAMS_NOT_RETAINED.into();
+        let status = if result["raw_output_artifact_id"].is_string() {
+            INDEXED_STREAM_RECOVERY
+        } else {
+            SEPARATE_STREAMS_NOT_RETAINED
+        };
+        result["stream_recovery_status"] = status.into();
     }
     let cancelled = facts.cancelled() && !facts.failure;
     let mut retained_signal = result.as_object_mut()

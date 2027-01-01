@@ -48,6 +48,8 @@ pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
 pub use payload::WireWaitOutcome;
 pub use payload::WireWaitRequest;
+pub use admission_limits::ControlStatus;
+pub use admission_limits::HostRequestError;
 pub use admission_limits::MAX_CONTROL_REQUESTS;
 pub use admission_limits::MAX_IN_FLIGHT_REQUESTS;
 pub use admission_limits::MAX_OPEN_SESSIONS;

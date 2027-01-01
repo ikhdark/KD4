@@ -2,6 +2,7 @@
 
 mod pending_spill;
 mod storage_failure;
+pub(crate) use storage_failure::quota_rejection;
 mod termination_receipt;
 
 use std::collections::HashMap;
@@ -107,7 +108,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
     )]
     async fn commit_completion(
         &self,
-        stored_value_writes: HashMap<String, StoredValue>,
+        mut stored_value_writes: HashMap<String, StoredValue>,
         event: CellEvent,
         pending_initial_yield_items: Option<Vec<OutputItem>>,
         cell_state: Arc<CellState>,
@@ -208,12 +209,21 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         } else {
             storage_rejected_event(event)
         };
+        let accept_writes = writes_fit && !conflicting_write && !conflicting_read;
+        if accept_writes && !stored_value_writes.is_empty() {
+            // Stamp both the staged journal and the in-memory transaction from
+            // the same host identity, never from script text or printed output.
+            let producer = Arc::<str>::from(self.cell_id.as_str());
+            for value in stored_value_writes.values_mut() {
+                value.producer_cell = Some(Arc::clone(&producer));
+            }
+        }
         let durable = self.inner.durable_state.get().cloned();
         let event = Arc::new(event);
         let pending_initial_yield_items = pending_initial_yield_items.map(Arc::new);
         let staged = if let Some(durable) = durable.clone() {
             let values = stored_values.clone();
-            let writes = if writes_fit && !conflicting_write && !conflicting_read {
+            let writes = if accept_writes {
                 stored_value_writes.clone()
             } else {
                 HashMap::new()
@@ -353,7 +363,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 } else {
                     event
                 };
-                if writes_fit && !conflicting_write && !conflicting_read {
+                if accept_writes {
                     crate::runtime::apply_stored_value_writes(
                         &mut stored_values,
                         stored_value_writes,

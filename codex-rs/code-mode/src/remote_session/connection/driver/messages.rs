@@ -14,6 +14,7 @@ use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::host::DelegateRequestId;
 use codex_code_mode_protocol::host::DelegateResponse;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::HostToClient;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::RequestKind;
@@ -38,7 +39,7 @@ pub(in crate::remote_session::connection) enum DriverCommand {
         delegate: Arc<dyn CodeModeSessionDelegate>,
         cleanup: SessionCleanup,
         caller_cancellation: CancellationToken,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     },
     Execute {
         session: RemoteSession,
@@ -62,7 +63,7 @@ pub(in crate::remote_session::connection) enum DriverCommand {
     },
     ShutdownSession {
         session: RemoteSession,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     },
 }
 
@@ -175,7 +176,7 @@ pub(super) enum PendingRequest {
         delegate: Arc<dyn CodeModeSessionDelegate>,
         cleanup: SessionCleanup,
         cancellation: CancellableRequest,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     },
     Execute {
         session: RemoteSession,
@@ -202,7 +203,7 @@ pub(super) enum PendingRequest {
     },
     ShutdownSession {
         session: RemoteSession,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     },
 }
 
@@ -226,7 +227,7 @@ impl PendingRequest {
     pub(super) fn fail(self, reason: String) {
         match self {
             Self::OpenSession { response_tx, .. } | Self::ShutdownSession { response_tx, .. } => {
-                let _ = response_tx.send(Err(reason));
+                let _ = response_tx.send(Err(reason.into()));
             }
             Self::Execute { response_tx, on_possible_execution, .. } => {
                 // Transport loss is not proof that an accepted request never ran.

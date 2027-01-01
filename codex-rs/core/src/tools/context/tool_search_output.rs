@@ -12,6 +12,7 @@ use serde_json::Value as JsonValue;
 #[derive(Clone)]
 pub struct ToolSearchOutput {
     pub search_complete: bool,
+    pub(crate) reason_codes: Vec<JsonValue>,
     pub tools: Vec<JsonValue>,
     pub omitted_result_count: usize,
     pub activated_omitted_tools: Vec<String>,
@@ -58,6 +59,9 @@ impl ToolOutput for ToolSearchOutput {
             self.tools.clone(),
             Some(self.omitted_result_count),
         );
+        if !self.reason_codes.is_empty() {
+            result["reason_codes"] = JsonValue::Array(self.reason_codes.clone());
+        }
         if !self.activated_omitted_tools.is_empty() {
             result["activated_omitted_tools"] = serde_json::json!(self.activated_omitted_tools);
             result["resolution"] = serde_json::json!({"helper":"resolve_tool", "argument": RESOLVE_OMITTED_TOOL_ARGUMENT});

@@ -5,6 +5,13 @@ use std::borrow::Cow;
 
 macro_rules! frame_kinds {
     ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Only names recognized by the stream decoder may become telemetry tags.
+        pub fn known_response_frame_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($name => Some($name),)+
+                _ => None,
+            }
+        }
         #[derive(Debug, PartialEq, Eq)]
         pub(crate) enum FrameKind<'a> {
             $($variant,)+

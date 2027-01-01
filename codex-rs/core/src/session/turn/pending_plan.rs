@@ -146,8 +146,8 @@ async fn build_pure_pending_turn_plan(
     // Start MCP inventory only when a mentioned plugin can consume it.
     let mentioned_plugins =
         collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
-    let mcp_tools = time_planning_step("mcp_catalog", || async {
-        if !mentioned_plugins.is_empty() {
+    if !mentioned_plugins.is_empty() {
+        time_planning_step("mcp_catalog", || async {
             let mentioned_server_names = step_context
                 .mcp
                 .config()
@@ -166,19 +166,39 @@ async fn build_pure_pending_turn_plan(
                 .manager()
                 .wait_for_startup_for_servers(&mentioned_server_names)
                 .or_cancel(cancellation_token)
-                .await?;
-            step_context.mcp_tools().or_cancel(cancellation_token).await
-        } else {
-            Ok(&[][..])
-        }
-    })
-    .await?;
-    let mut injection_items = build_plugin_injections(
-        &mentioned_plugins,
-        mcp_tools,
-        &step_context.mcp.config().mcp_server_catalog,
-    );
-    let history = sess.clone_history().await;
+                .await
+        })
+        .await?;
+    }
+
+    // General plugin guidance also needs the final registered surface. Give
+    // context preparation a routed clone, not the sampling step's one-shot slot.
+    let router = time_planning_step("tool_router", || built_tools_for_pending_turn(
+        sess.as_ref(),
+        &step_context,
+        planning_generation,
+        cancellation_token,
+    ));
+    let (first_router, prepared_context_update) = if step_context.needs_plugin_router() {
+        let first_router = router.await?;
+        let routed = step_context.as_ref().clone();
+        routed.set_tool_router(Arc::clone(&first_router))
+            .map_err(|_| planning_failure("pending step already has a tool router"))?;
+        let prepared = time_planning_step("context_update", || sess.prepare_context_update(&routed)).await;
+        (first_router, prepared)
+    } else {
+        let (router, prepared) = tokio::join!(
+            router,
+            time_planning_step("context_update", || sess.prepare_context_update(&step_context)),
+        );
+        (router?, prepared)
+    };
+    if sess.services.planning_generation() != planning_generation {
+        return Ok(PendingTurnPlanBuild::Stale);
+    }
+    let history = prepared_context_update.history();
+    let mut injection_items =
+        build_plugin_injections(&mentioned_plugins, &step_context, &first_router).await;
     for item in &mut injection_items {
         mark_trusted_stable_context_item(item);
     }
@@ -187,24 +207,8 @@ async fn build_pure_pending_turn_plan(
             filter_unchanged_stable_context_items(history.raw_items(), injection_items);
     }
 
-    // Final DAG leaves build the router and immutable context candidate concurrently,
-    // then validate the generation before accepting either.
-    let (first_router, prepared_context_update) = tokio::join!(
-        time_planning_step("tool_router", || built_tools_for_pending_turn(
-            sess.as_ref(),
-            &step_context,
-            planning_generation,
-            cancellation_token,
-        )),
-        time_planning_step("context_update", || sess
-            .prepare_context_update(step_context.as_ref())),
-    );
-    let first_router = first_router?;
-    if sess.services.planning_generation() != planning_generation {
-        return Ok(PendingTurnPlanBuild::Stale);
-    }
     let warnings = first_router.planning_warnings().to_vec();
-    let initial_context = !sess.has_reference_context_item().await;
+    let initial_context = !history.has_reference_context_item();
     let mut pending_token_estimate = estimate_pending_tokens(
         input,
         &injection_items,
@@ -225,10 +229,12 @@ async fn build_pure_pending_turn_plan(
     pending_token_estimate.body_growth_tokens = pending_token_estimate
         .body_growth_tokens
         .saturating_add(context_tokens);
-    let projected_prompt_pressure = time_planning_step("prompt_pressure", || {
-        projected_prompt_pressure(sess, turn_context, first_router.as_ref(), pending_token_estimate)
+    let Some(projected_prompt_pressure) = time_planning_step("prompt_pressure", || {
+        projected_prompt_pressure(sess, turn_context, first_router.as_ref(), pending_token_estimate, history)
     })
-    .await;
+    .await else {
+        return Ok(PendingTurnPlanBuild::Stale);
+    };
     Ok(PendingTurnPlanBuild::Ready(Box::new(PendingTurnPlan {
         planning_generation,
         step_context,

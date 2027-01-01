@@ -1,5 +1,14 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ExecOutputStream": {
+      "enum": [
+        "stdout",
+        "stderr"
+      ],
+      "type": "string"
+    }
+  },
   "properties": {
     "cursor": {
       "description": "Omit for the first page. Continue with the cursor from the same command.",
@@ -10,6 +19,17 @@
     },
     "itemId": {
       "type": "string"
+    },
+    "stream": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ExecOutputStream"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Omit for combined output. A stream requires a retained pipe index."
     },
     "threadId": {
       "type": "string"

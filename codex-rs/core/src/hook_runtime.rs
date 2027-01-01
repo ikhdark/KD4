@@ -389,6 +389,7 @@ impl HookRuntimeOutcome {
                 turn_context,
                 EventMsg::Error(codex_protocol::protocol::ErrorEvent {
                     message: format!("Could not record SessionStart hook context: {error}"),
+                    replay_disposition: None,
                     codex_error_info: None,
                 }),
             )

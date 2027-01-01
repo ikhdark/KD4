@@ -7,10 +7,12 @@ use codex_analytics::CompactionReason;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::client::ModelClientSession;
+use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::context_window;
 use crate::session::session::Session;
@@ -182,6 +184,43 @@ async fn maybe_run_model_transition_compact(
         "{MAINTENANCE_OBSERVATION}"
     );
     Ok(true)
+}
+
+impl Session {
+    /// Check the actual replacement, including any newly retained context,
+    /// before writing the durable checkpoint. An impossible transition must
+    /// leave the source history available for the next turn.
+    pub(crate) fn validate_transition_checkpoint(
+        turn: &TurnContext,
+        reason: CompactionReason,
+        source: &ContextManager,
+        items: &[ResponseItem],
+    ) -> CodexResult<()> {
+        match reason {
+            CompactionReason::ContextLimit | CompactionReason::UserRequested => return Ok(()),
+            CompactionReason::ModelDownshift | CompactionReason::CompHashChanged => {}
+        }
+        let mut replacement = source.clone();
+        replacement.replace(items.to_vec());
+        let tokens = replacement
+            .estimate_prepared_token_count_with_base_instructions(
+                &turn.model_info.input_modalities,
+                &turn.base_instructions,
+            )
+            .ok_or(CodexErr::ContextWindowExceeded)?;
+        // Recomputing usage after installation establishes a new prefill
+        // only for BodyAfterPrefix. The physical window always counts it.
+        let (growth, prefill) = match turn.config.model_auto_compact_token_limit_scope {
+            AutoCompactTokenLimitScope::Total => (tokens, None),
+            AutoCompactTokenLimitScope::BodyAfterPrefix => (0, Some(tokens)),
+        };
+        let (_, exceeded) =
+            context_window::prepared_context_window_limits_reached(turn, tokens, growth, prefill);
+        if exceeded {
+            return Err(CodexErr::ContextWindowExceeded);
+        }
+        Ok(())
+    }
 }
 
 /// Check the next request after the checkpoint commits. Pending planning and

@@ -2,6 +2,7 @@
 
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
@@ -41,8 +42,18 @@ impl PlanScopeInputs {
     ) -> Self {
         let quote = quote.map(as_spoken).filter(|words| !words.is_empty());
         let mut inputs = Self::default();
+        let mut previous = None;
         for item in items {
-            let Some((id, input)) = native_input(item) else { continue };
+            let Some((id, input)) = native_input(item) else {
+                if quote.is_some() && !matches!(item, ResponseItem::Message { role, .. }
+                    if role == "developer" || role == "user")
+                {
+                    previous = Some(item);
+                }
+                continue;
+            };
+            let prior = previous.take();
+            inputs.prior_answer = None;
             inputs.input_ids.push(id.to_string());
             let content = match input {
                 NativeInput::Answer(decision) => {
@@ -73,6 +84,20 @@ impl PlanScopeInputs {
             // A part boundary, like a line break, cannot detach a negation.
             if let Some(words) = &quote {
                 inputs.look_for(words, id, &parts.join("\n"));
+                if this_turn && matches!(&inputs.quoted, Quoted::Whole(source) if source.input_id == id.as_str())
+                    && let Some(answer) = prior
+                    && let ResponseItem::Message {
+                        role, content, phase: Some(MessagePhase::FinalAnswer), ..
+                    } = answer
+                    && role == "assistant"
+                    && let Some(previous_turn) = answer.turn_id().filter(|turn| *turn != turn_id)
+                    && let Some(answer_id) = answer.id()
+                    && let [ContentItem::OutputText { text }] = content.as_slice()
+                {
+                    inputs.prior_answer = Some(PriorAnswer {
+                        id: answer_id.to_string(), turn: previous_turn.to_owned(), text: text.clone(),
+                    });
+                }
             }
         }
         inputs
@@ -115,6 +140,16 @@ pub struct PlanScopeInputs {
     pub(super) turn_inputs: Vec<AcceptedInput>,
     pub(super) input_ids: Vec<String>,
     pub(super) quoted: Quoted,
+    pub(super) prior_answer: Option<PriorAnswer>,
+}
+
+/// Only the terminal answer immediately preceding the quoted current request.
+/// Never interpret an answer, a quote or a source reference as a permission.
+#[derive(Debug)]
+pub(super) struct PriorAnswer {
+    pub(super) id: String,
+    pub(super) turn: String,
+    pub(super) text: String,
 }
 
 #[derive(Debug, Default)]

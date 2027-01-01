@@ -7,6 +7,13 @@ use super::super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::super::RuntimeState;
 use super::super::value::throw_type_error;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryState {
+    Committed,
+    Staged,
+}
+
 const LIST_KEYS_OPTIONS: &str =
     "listKeys accepts only {after?: string, limit?: number}. For the next page use listKeys({after: page.next_after}); stop at null.";
 
@@ -99,13 +106,25 @@ pub(in crate::runtime) fn list_keys_callback(
     // Use admission's cached byte counts, including display recipes. Recovery
     // must not deserialize every retained result just to discover its cost.
     // Align sizes with keys instead of duplicating potentially large key text.
-    let entry_bytes = keys
-        .iter()
-        .map(|key| state.stored_values[key].bytes)
-        .collect::<Vec<_>>();
+    let (entry_bytes, entries): (Vec<_>, Vec<_>) = keys.iter().map(|key| {
+        let value = &state.stored_values[key];
+        let status = if state.stored_value_writes.contains_key(key) {
+            EntryState::Staged
+        } else {
+            EntryState::Committed
+        };
+        let entry = serde_json::json!({
+            "type": value.value_type,
+            "state": status,
+            "producer_cell": value.producer_cell,
+            "sources": value.sources,
+        });
+        (value.bytes, entry)
+    }).unzip();
     let result = serde_json::json!({
         "next_after": if more { keys.last().cloned() } else { None }, "keys": keys,
         "entry_bytes": entry_bytes,
+        "entries": entries,
         "usage": {"entries": state.stored_values.len(), "bytes": state.total_stored_value_bytes,
             "entry_limit": MAX_SESSION_STORED_VALUES, "byte_limit": MAX_SESSION_STORED_VALUE_BYTES},
     });

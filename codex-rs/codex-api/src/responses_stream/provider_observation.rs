@@ -348,6 +348,7 @@ impl ResponsesStreamEvent<'_> {
             // A timing frame without usable metrics stays explicit rather than absent.
             server_timing_invalid: phase == ProviderPhase::ServerTiming && (incomplete || server_timing.is_none()),
             server_timing,
+            ingress_process_us: None,
             phase: phase.as_str(), response_id: response_id.map(str::to_owned), created_at, completed_at,
             response_service_tier: response_service_tier.map(str::to_owned),
             response_service_tier_invalid: raw_tier.is_some() && response_service_tier.is_none(),

@@ -78,7 +78,7 @@ const GROUPS: &[Group] = &[
     ),
     (
         "manage_process",
-        "Interact with one owned process or wait for a group of owned processes.",
+        "Interact with an owned process, wait for a group or observe managed builds in the current checkout.",
         TypedToolClass::Shell,
         &[("interact", "write_stdin"), ("wait", "wait_processes")],
     ),

@@ -1,9 +1,17 @@
+//! Reconcile durable invocations and results; bound previews without shortening lookup keys.
 use super::*;
+use crate::session::resume_inventory::InvocationOccurrence;
 use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
 use crate::tool_history::UNSETTLED_TOOLS_LOCATOR_PREFIX;
 
 const UNSETTLED_TOOLS_GUIDANCE: &str =
-    "Handler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path; this reads retained history, never repeats an operation.";
+    concat!(
+        "Handler return is not durable result delivery. ",
+        "These retained invocations have no available durable result; they may or may not have executed. ",
+        "Inspect affected targets before retrying. Arguments are deliberately redacted. ",
+        "Use resume_filter.occurrence on context:resume-state for one exact invocation, never a clipped call_id. ",
+        "If omitted_count is nonzero, use read_file with the recovery_path; this reads retained history, never repeats an operation.",
+    );
 
 /// Recovery is derived from the existing durable invocation/result stream, not
 /// handler-return notifications. A crash after effects but before result append
@@ -149,9 +157,8 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
             } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, false),
             _ => return,
         };
-        // Match the inventory's bounded display identifier, but reconcile
-        // results with the original untruncated identity.
-        if call_filter.is_some_and(|filter| !call_id.chars().take(240).eq(filter.chars())) {
+        // Display prefixes are not lookup keys, even when a prefix is itself a valid call ID.
+        if call_filter.is_some_and(|filter| call_id != filter) {
             return;
         }
         let call_id: Arc<str> = Arc::from(call_id.as_str());
@@ -172,15 +179,16 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
         }
     }
 
-    pub(in crate::session) fn into_entries(mut self) -> impl ExactSizeIterator<Item = serde_json::Value> {
+    pub(in crate::session) fn into_entries(mut self, preview: bool) -> impl ExactSizeIterator<Item = serde_json::Value> {
         self.finish_previous_result(None);
-        self.pending.into_iter().rev().map(|(index, pending)| recovery_entry(index, pending))
+        self.pending.into_iter().rev().map(move |(index, pending)| recovery_entry(index, pending, preview))
     }
 }
 
 fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
     index: usize,
     PendingInvocation { turn, call_id, cwd, response }: PendingInvocation<T>,
+    preview: bool,
 ) -> serde_json::Value {
     use sha2::Digest;
     let bounded = |value: &str| value.chars().take(240).collect::<String>();
@@ -224,8 +232,11 @@ fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
         keys.iter().find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
     };
     let cwd = cwd.as_deref().map(|path| path.to_string_lossy()).unwrap_or_default();
+    let displayed = if preview { bounded(&call_id) } else { call_id.to_string() };
     serde_json::json!({
-        "turn_id": bounded(&turn), "call_id": bounded(&call_id), "rollout_item_index": index,
+        "turn_id": bounded(&turn), "call_id": displayed, "rollout_item_index": index,
+        "call_id_truncated": displayed.len() != call_id.len(),
+        "occurrence": InvocationOccurrence::new(index, &turn, response),
         "tool": bounded(&tool),
         "cwd": redacted_path(field(&["workdir", "cwd"]).unwrap_or(&cwd)),
         "target": field(&["path", "target"]).map(redacted_path),
@@ -243,7 +254,7 @@ pub(in crate::session) fn unsettled_tool_recovery_entries(
     for (index, item) in items.iter().enumerate() {
         recovery.observe(index, item, None, |response| response);
     }
-    recovery.into_entries()
+    recovery.into_entries(true)
 }
 
 impl Session {

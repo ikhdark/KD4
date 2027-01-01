@@ -57,9 +57,6 @@ struct BindingIndex {
     // A finalizer that exhausts its local retries transfers the actual event,
     // not a status-only fence, to the coordinator's recovery pass.
     retry_terminal_dispatches: HashMap<(AttemptId, String), TerminalDispatchRetry>,
-    // Repository paths each attempt's own patches wrote. Present only for an
-    // attempt admitted by this process, so an entry is a complete ledger.
-    attempt_writes: HashMap<AttemptId, std::collections::BTreeSet<String>>,
 }
 
 type AssignmentUpdates = HashMap<AssignmentId, Arc<tokio::sync::Mutex<()>>>;
@@ -266,7 +263,6 @@ impl AgentTaskCoordinator {
             .await?;
         // No fallible await after commit: observer cancellation must leave the
         // same provisional identity available to launch rollback and maintenance.
-        self.start_attempt_writes(admitted.attempt.attempt_id);
         self.remember_binding(AgentTaskBinding {
             assignment_id: admitted.assignment.assignment_id,
             attempt_id: admitted.attempt.attempt_id,

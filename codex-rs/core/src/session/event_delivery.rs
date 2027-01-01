@@ -214,8 +214,9 @@ impl Session {
         }
     }
 
-    /// Offers a live-only event without waiting for a consumer or persisting it.
-    pub(crate) fn try_send_live_event(&self, event: Event) {
+    /// Offers a live-only event without waiting for a consumer or persisting it. Says whether
+    /// the queue took it.
+    pub(crate) fn try_send_live_event(&self, event: Event) -> bool {
         if let Some(status) = agent_status_from_event(&event.msg) {
             self.update_agent_status(&event.id, &event.msg, status);
         }
@@ -223,11 +224,13 @@ impl Session {
         // event; it must not close the stream that required events still use.
         if !codex_mcp::event_queue::event_fits_budget(&event) {
             debug!(target: "codex_core::session", "dropping live event that exceeds the event budget");
-            return;
+            return false;
         }
-        if let Err(err) = self.tx_event.try_send(event) {
+        let sent = self.tx_event.try_send(event);
+        if let Err(err) = &sent {
             debug!(target: "codex_core::session", "dropping live event because channel is unavailable: {err}");
         }
+        sent.is_ok()
     }
 
     /// Records that a consumer asked for `RawResponseItem` events on this thread.

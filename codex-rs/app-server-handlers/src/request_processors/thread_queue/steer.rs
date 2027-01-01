@@ -231,7 +231,7 @@ impl ThreadQueueRequestProcessor {
         let result = self.turn_processor.turn_steer(request_id, params).await;
         // Even if transport delivery fails, the independent queue owner must
         // resolve the claim using the core receipt, not submit the prompt again.
-        let accepted = self.recover_steer(id, &mut queue).await
+        let accepted = self.recover_steer(id, &mut queue, result.as_ref().err()).await
             .map_err(|error| error.after_core_admission(&turn_id))?;
         if result.is_ok() != accepted {
             let error = result.err().unwrap_or_else(|| invalid_request("queued steer receipt unavailable"));

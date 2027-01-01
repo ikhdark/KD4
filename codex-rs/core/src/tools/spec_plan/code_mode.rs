@@ -44,7 +44,7 @@ const WORKER_CAPABILITIES: &str =
     "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n";
 
 const LAZY_MANAGE_PROCESS: &str =
-    "manage_process (interact with one owned process or wait for a group)";
+    "manage_process (interact with one owned process, wait for a group or observe checkout builds)";
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
 const LAZY_UPDATE_PLAN: &str = concat!(
     "update_plan (checklist: create it with {plan:[{step,status},...]}, change it with set_plan_status or advance_plan_step; ",
@@ -193,8 +193,15 @@ fn build_code_mode_executors(
         // Names only: built-ins keep this line stable when external inventories change.
         lazy_builtin_tool_names.sort();
         lazy_builtin_tool_names.dedup();
+        let proposal = if !turn_context.session_source.is_non_root_agent()
+            && lazy_builtin_tool_names.iter().any(|name| name == "update_plan")
+        {
+            codex_tools::builtin_specs::PROPOSAL_HANDOFF
+        } else {
+            ""
+        };
         eager_nested_tool_descriptions.push(format!(
-            "{LAZY_TOOLS_HEADING} {}.",
+            "{LAZY_TOOLS_HEADING} {}.{proposal}",
             lazy_builtin_tool_names
                 .iter()
                 .map(|name| match name.as_str() {

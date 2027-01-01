@@ -27,6 +27,10 @@ const TOOL_SEARCH_REUSE_GUIDANCE: &str =
     The runtime may reuse a complete result only when it matches the current request and discovery context. \
     Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.";
 
+const TOOL_SEARCH_SCOPE_GUIDANCE: &str =
+    "The root's latest <tool_search_sources> lists sources and, when spawn is available, worker eligibility, not grants. \
+    Workers search only their own catalog; `worker_scope` in reason_codes does not confirm that a hidden tool exists.";
+
 fn tool_search_description() -> String {
     format!(
         "# Tool discovery\n\n\
@@ -35,7 +39,7 @@ fn tool_search_description() -> String {
         Discovery never adds top-level tools. \
         Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\n\
         {TOOL_SEARCH_REUSE_GUIDANCE}\n\n\
-        Available sources are listed in the latest <tool_search_sources> context message, not in this stable contract. \
+        {TOOL_SEARCH_SCOPE_GUIDANCE} \
         Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. \
         For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
     )

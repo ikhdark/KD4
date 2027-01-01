@@ -31,8 +31,10 @@ const SERVERS: &[&str] = &[
 /// What a script runs, as far as its text and that of its modules tell.
 #[derive(Default)]
 pub(super) struct Loaded {
+    web_root: Option<PathBuf>,
     pub(super) entry: Option<PathBuf>,
     pub(super) files: BTreeSet<PathBuf>,
+    pub(super) missing: BTreeSet<PathBuf>,
     /// Where the path of a computed import starts, not the whole of every linked package.
     pub(super) folders: BTreeSet<PathBuf>,
     /// It loads more than was followed.
@@ -51,6 +53,10 @@ pub(super) struct Loaded {
 
 impl Loaded {
     pub(super) fn from_file(file: PathBuf) -> Self {
+        Self::from_page(file, None)
+    }
+
+    pub(super) fn from_page(file: PathBuf, web_root: Option<PathBuf>) -> Self {
         let file = std::path::absolute(&file).unwrap_or(file);
         let language = if has_ending(&file, PAGES) {
             ScriptLanguage::JavaScript
@@ -65,7 +71,7 @@ impl Loaded {
         let folder = file.parent().unwrap_or(Path::new(""));
         let name = file.to_string_lossy();
         let code = ScriptCode::File(&name);
-        Self::by(Script { language, code }, folder)
+        Self::read_script(Script { language, code }, folder, web_root)
     }
 
     pub(super) fn is_named_like_a_build(&self) -> bool {
@@ -75,8 +81,12 @@ impl Loaded {
     }
 
     pub(super) fn by(script: Script<'_>, directory: &Path) -> Self {
+        Self::read_script(script, directory, None)
+    }
+
+    fn read_script(script: Script<'_>, directory: &Path, web_root: Option<PathBuf>) -> Self {
         let language = script.language;
-        let mut loaded = Self::default();
+        let mut loaded = Self { web_root, ..Self::default() };
         // The flag distinguishes a bare import for side effects from a call into a module.
         let mut pending = Vec::new();
         match script.code {
@@ -200,8 +210,10 @@ impl Loaded {
             }
         }
         for path in &loads.paths {
-            if let Some(file) = local_file(language, folder, path) {
+            if let Some(file) = local_file(language, folder, path, self.web_root.as_deref()) {
                 add(file);
+            } else if let Some(path) = local_path(folder, path, self.web_root.as_deref()) {
+                self.missing.insert(path);
             }
         }
         let places = match language {
@@ -223,6 +235,12 @@ impl Loaded {
                     let named = python_module(name, folder, directory).or_else(|| {
                         places.iter().find_map(|place| python_module(name, place, place))
                     });
+                    if named.is_none() {
+                        for base in python_bases(name, folder, directory).into_iter().flatten() {
+                            let path = base.join(name.trim_start_matches('.').replace('.', "/"));
+                            self.missing.extend([path.with_extension("py"), path.join("__init__.py")]);
+                        }
+                    }
                     for file in named.unwrap_or_default() {
                         add(file);
                     }
@@ -233,74 +251,48 @@ impl Loaded {
 
     /// A browser executes script tags, not arbitrary file names in the page.
     fn page(&mut self, page: &str, folder: &Path, pending: &mut Vec<(PathBuf, bool)>) {
-        let lower = page.to_ascii_lowercase();
-        let mut remaining = lower.as_str();
         let language = ScriptLanguage::JavaScript;
-        while let Some((_, tag)) = remaining.split_once('<') {
-            if let Some(comment) = tag.strip_prefix("!--") {
-                remaining = comment.split_once("-->").map_or("", |(_, rest)| rest);
-                continue;
-            }
-            remaining = tag;
-            let Some(attributes) = tag.strip_prefix("script").filter(|rest| rest.starts_with('>') || rest.starts_with(char::is_whitespace)) else {
-                continue;
-            };
-            let Some((attributes, body)) = attributes.split_once('>') else { break };
-            let Some((script, after)) = body.split_once("</script") else { break };
-            remaining = after;
-            let offset = page.len() - body.len() - 1 - attributes.len();
-            let (src, kind) = script_attributes(&page[offset..offset + attributes.len()]);
-            if !matches!(kind.to_ascii_lowercase().as_str(), "" | "module" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript") {
-                continue;
-            }
-            if let Some(src) = src {
-                if let Some(file) = local_file(language, folder, src) {
-                    pending.push((file, false));
+        for script in super::page::scripts(page) {
+            match script {
+                super::page::Script::External(src) => {
+                    if let Some(file) = local_file(language, folder, src, self.web_root.as_deref()) {
+                        pending.push((file, false));
+                    } else if let Some(path) = local_path(folder, src, self.web_root.as_deref()) {
+                        self.missing.insert(path);
+                    }
                 }
-            } else {
-                let offset = page.len() - body.len();
-                let source = &page[offset..offset + script.len()];
-                self.follow(language, source, script_loads(language, source), folder, folder, false, pending);
+                super::page::Script::Inline(source) => {
+                    self.follow(language, source, script_loads(language, source), folder, folder, false, pending);
+                }
+                super::page::Script::Handler => {}
             }
         }
     }
-}
-
-/// Attributes may be unquoted or have whitespace on either side of the equals sign.
-fn script_attributes(mut text: &str) -> (Option<&str>, &str) {
-    let (mut src, mut kind) = (None, "");
-    while !text.trim_start().is_empty() {
-        text = text.trim_start();
-        let end = text.find(|ch: char| ch == '=' || ch.is_whitespace()).unwrap_or(text.len());
-        let name = &text[..end];
-        text = text[end..].trim_start();
-        let Some(value) = text.strip_prefix('=') else { continue };
-        let value = value.trim_start();
-        let (value, rest) = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => value[1..].split_once(quote).unwrap_or(("", "")),
-            _ => value.split_once(char::is_whitespace).unwrap_or((value, "")),
-        };
-        text = rest;
-        if name.eq_ignore_ascii_case("src") {
-            src = Some(value.trim());
-        } else if name.eq_ignore_ascii_case("type") {
-            kind = value.trim();
-        }
-    }
-    (src, kind)
 }
 
 /// An otherwise empty module can still start another script via a bare import.
 fn declares_only(loads: &ScriptLoads) -> bool {
     loads.only_defines && (!loads.only_imports || loads.uses_none)
 }
-fn local_file(language: ScriptLanguage, folder: &Path, name: &str) -> Option<PathBuf> {
+fn local_file(language: ScriptLanguage, folder: &Path, name: &str, root: Option<&Path>) -> Option<PathBuf> {
+    resolved(language, &local_path(folder, name, root)?).filter(|file| !is_installed(file))
+}
+
+fn local_path(folder: &Path, name: &str, root: Option<&Path>) -> Option<PathBuf> {
+    if root.is_some() && name.contains([':', '\\']) {
+        return None;
+    }
     let name = name.strip_prefix("file:///").unwrap_or(name);
     let name = name.split(['?', '#']).next()?;
     if name.is_empty() || name.starts_with("//") || name.contains("://") {
         return None;
     }
-    resolved(language, &folder.join(name.replace("%20", " "))).filter(|file| !is_installed(file))
+    let path = match (root, name.strip_prefix('/')) {
+        (Some(root), Some(relative)) => root.join(relative.replace("%20", " ")),
+        _ => folder.join(name.replace("%20", " ")),
+    };
+    let path = std::path::absolute(path).ok()?;
+    root.is_none_or(|root| path.starts_with(root)).then_some(path)
 }
 
 /// The folders that a Python script adds to its search path, from its own folder or the one that it
@@ -365,13 +357,17 @@ fn aliased(name: &str, folder: &Path) -> Option<PathBuf> {
 }
 
 /// The files of a module of the project, with those of the packages around it.
-fn python_module(name: &str, folder: &Path, directory: &Path) -> Option<Vec<PathBuf>> {
+fn python_bases(name: &str, folder: &Path, directory: &Path) -> Option<Vec<PathBuf>> {
     let dots = name.len() - name.trim_start_matches('.').len();
-    let bases = match dots.checked_sub(1) {
+    Some(match dots.checked_sub(1) {
         Some(up) => vec![folder.ancestors().nth(up)?.to_path_buf()],
         None => vec![folder.to_path_buf(), directory.to_path_buf(), directory.join("src")],
-    };
-    bases.into_iter().find_map(|base| {
+    })
+}
+
+fn python_module(name: &str, folder: &Path, directory: &Path) -> Option<Vec<PathBuf>> {
+    let dots = name.len() - name.trim_start_matches('.').len();
+    python_bases(name, folder, directory)?.into_iter().find_map(|base| {
         let mut files = Vec::new();
         let mut path = base;
         for part in name[dots..].split('.').filter(|part| !part.is_empty()) {

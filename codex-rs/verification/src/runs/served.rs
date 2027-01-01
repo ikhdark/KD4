@@ -48,7 +48,8 @@ pub(super) fn deployed(tool: &str, args: &[String], folder: &Path) -> Option<Cod
 pub(super) fn project(server: AppServer, tool: &str, args: &[String], folder: &Path) -> Project {
     let words = || args.iter().filter(|arg| !arg.starts_with('-'));
     // A folder among its arguments is the one that it serves.
-    let served = words().map(|arg| folder.join(arg)).find(|path| path.is_dir());
+    let served = args.iter().find_map(|arg| arg.strip_prefix("--directory=").map(|dir| folder.join(dir)))
+        .or_else(|| words().map(|arg| folder.join(arg)).find(|path| path.is_dir()));
     let is_output = |path: &PathBuf| is_built(&path.strip_prefix(folder).unwrap_or(path).join("file").to_string_lossy());
     let serves_output = words().any(|word| word == "preview")
         || matches!(tool, "next" | "nuxt" | "remix-serve") && !words().any(|word| word == "dev")
@@ -60,7 +61,8 @@ pub(super) fn project(server: AppServer, tool: &str, args: &[String], folder: &P
         let own = output_written(&package);
         built.push(built_part(&package, served.filter(is_output).and_then(|place| newest_below(&place)).max(own)));
     }
-    Project { server, languages: languages(tool), folders: keys(&workspace(&root)), built }
+    let static_only = is_python_launcher(tool) || matches!(tool, "http-server" | "serve" | "live-server");
+    Project { server, languages: languages(tool), folders: keys(&workspace(&root)), root, static_only, built }
 }
 
 fn languages(tool: &str) -> &'static [&'static str] {

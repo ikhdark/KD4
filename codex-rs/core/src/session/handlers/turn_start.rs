@@ -163,6 +163,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
                 id: sub_id.clone(),
                 msg: EventMsg::Error(ErrorEvent {
                     message: message.clone(),
+                    replay_disposition: None,
                     codex_error_info: Some(CodexErrorInfo::InternalServerError),
                 }),
             })
@@ -277,6 +278,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
                 id: sub_id.clone(),
                 msg: EventMsg::Error(ErrorEvent {
                     message: error.to_string(),
+                    replay_disposition: None,
                     codex_error_info: Some(CodexErrorInfo::InternalServerError),
                 }),
             })

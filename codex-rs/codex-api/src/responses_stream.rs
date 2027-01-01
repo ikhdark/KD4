@@ -25,6 +25,7 @@ const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 mod event_decode;
 mod frame_kind;
 mod frame_metadata;
+mod ingress;
 mod provider_observation;
 mod response_lifecycle;
 mod token_receipts;
@@ -38,6 +39,10 @@ use event_decode::process_responses_event;
 use event_decode::provider_error;
 use event_decode::retry_after_from_json_headers;
 pub(crate) use frame_kind::FrameKind;
+pub use frame_kind::known_response_frame_name;
+pub use ingress::ResponseIngress;
+pub use ingress::ResponseIngressTracker;
+pub use ingress::STREAM_STALL_US;
 pub use provider_observation::ProviderPhase;
 pub use provider_observation::ReasoningInputStatus;
 pub use provider_observation::ScopedTokenScope;
@@ -89,6 +94,7 @@ pub(crate) struct ResponsesEventInterpreter {
     scoped_progress: ScopedTokenProgress,
     scoped_receipt_limit: ScopedTokenReceiptLimit,
     token_observation: TokenObservation,
+    pub(crate) ingress: ResponseIngressTracker,
 }
 
 /// A bounded provider identity for receipts, not proof of ownership.
@@ -135,6 +141,7 @@ impl ResponsesEventInterpreter {
             model_progress: false,
             scoped_progress: ScopedTokenProgress::default(),
             scoped_receipt_limit: metadata.scoped_receipt_limit,
+            ingress: ResponseIngressTracker::default(),
             token_observation: TokenObservation {
                 complete: true,
                 text_complete: true,
@@ -212,6 +219,10 @@ impl ResponsesEventInterpreter {
         if event.kind == FrameKind::ServerTiming
             && !self.lifecycle.owns_server_timing_observation(&event)
         {
+            if observe.is_some() {
+                let mut ingress = self.ingress.update();
+                ingress.unattributed_timing_frames = ingress.unattributed_timing_frames.saturating_add(1);
+            }
             return Ok(self.events.drain(..));
         }
         // Stage metadata until the entire frame is admitted. A rejected frame
@@ -372,6 +383,9 @@ impl ResponsesEventInterpreter {
             _ => None,
         };
         if admitted && let Some(mut tokens) = token_observation {
+            if let Ok(Some(event)) = &interpreted {
+                self.ingress.update().record(event, received_at);
+            }
             // Lifecycle returns no item for a legal replay. Only new final text
             // contributes, and callbacks read the same counters we retain.
             if let Some(item) = final_item {
@@ -382,6 +396,9 @@ impl ResponsesEventInterpreter {
         if let (Some(observe), Some(mut observation)) = (observe, provider_observation) {
             self.token_observation.populate_counts(&mut observation);
             if admitted {
+                if terminal_completion || terminal_failure {
+                    observation.ingress_process_us = Some(Box::new(self.ingress.snapshot()));
+                }
                 observation.scoped_token_receipt =
                     scoped_token_receipt.and_then(|packet| serde_json::to_value(packet).ok());
                 observation.scoped_token_receipt_invalid = scoped_token_receipt_invalid;

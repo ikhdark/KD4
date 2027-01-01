@@ -24,6 +24,7 @@ pub struct ErrorNotification {
     pub error: TurnError,
     /// Whether the server will retry automatically. When true, the turn remains
     /// active; clients should not initiate a duplicate retry for this notification.
+    /// False does not authorize resending. Respect `error.replayDisposition`.
     pub will_retry: bool,
     pub thread_id: String,
     pub turn_id: String,

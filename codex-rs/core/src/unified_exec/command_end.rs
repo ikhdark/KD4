@@ -146,11 +146,12 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         process.try_raw_output_artifact()
     };
     let ledger = turn_ref.extension_data.get::<codex_verification::ledger::Ledger>();
-    let expected_exit = match (&source, &ledger) {
-        (ToolCallSource::CodeMode { cell_id, .. }, Some(ledger)) => ledger.expected_exit(cell_id, &call_id),
+    let expected_case = match (&source, &ledger) {
+        (ToolCallSource::CodeMode { cell_id, .. }, Some(ledger)) => ledger.expected_case(cell_id, &call_id),
         _ => None,
     };
     // Capture wakes the workload owner, which can immediately request uncovered edits.
+    // A case needs its complete native receipt, even when its exit was as expected.
     let changed = match &tracker {
         Some(tracker) => crate::tools::command_edits::ended(&session_ref, &turn_ref, tracker, &call_id).await,
         None => Vec::new(),
@@ -159,8 +160,9 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         &session_ref,
         &call_id,
         &command,
-        exit_code.filter(|_| process_exited && shutdown.is_none()),
-        expected_exit,
+        exit_code.filter(|_| process_exited && shutdown.is_none() && (expected_case.is_none()
+            || (eligible && snapshot.stream_digests.is_some() && lifetime.is_some()))),
+        expected_case,
         &snapshot.aggregated_output,
         changed,
     ).await;
@@ -194,9 +196,12 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     }
     crate::tools::reruns::finished(
         &session_ref,
+        &turn_ref,
         &call_id,
-        exit_code.zip(lifetime).filter(|_| eligible && streams_are_exact),
+        expected_case,
+        exit_code.zip(lifetime).filter(|_| eligible && (expected_case.is_none() || observed)),
         &snapshot,
+        || process.environment_receipt(),
     );
     let mut metadata = codex_protocol::items::CommandExecutionOutputMetadata {
         incarnation: Some(process.incarnation().to_string()),

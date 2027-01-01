@@ -6,14 +6,14 @@ pub(crate) use crate::workload::gap_discovery::has_population_gap;
 use sha2::Digest;
 use sha2::Sha256;
 
-fn pointer(s: &str) -> bool {
+pub(super) fn pointer(s: &str) -> bool {
     (s.is_empty() || s.starts_with('/'))
         && s.split('~')
             .skip(1)
             .all(|part| part.starts_with(['0', '1']))
 }
 
-fn scalar(v: &Value) -> bool {
+pub(super) fn scalar(v: &Value) -> bool {
     v.is_string()
         || v.is_boolean()
         || v.as_i64()
@@ -31,6 +31,11 @@ pub(super) fn count(value: &Value) -> Option<u64> {
 impl Binding {
     pub(super) fn validate(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
+        if let Some(id) = &self.obligation_id
+            && (!witness::label(id) || !self.cases.iter().any(|case| case.witness.is_some()))
+        {
+            return Err(witness::INVALID_OBLIGATION.into());
+        }
         if self
             .coverage
             .iter()
@@ -49,6 +54,9 @@ impl Binding {
             {
                 return Err("invalid workload case or observable".into());
             }
+            if let Some(witness) = &c.witness {
+                witness.validate(self, c)?;
+            }
             if !c.states_result() {
                 return Err("state the full expected output or exact observe values".into());
             }
@@ -56,8 +64,12 @@ impl Binding {
         Ok(())
     }
 
-    pub(super) fn evaluate(&self, c: &Case, o: &Observation, row: &mut Value) {
-        let bytes = o.stdout.as_deref();
+    /// Return the stability digest only when a case declares variable observations.
+    pub(super) fn evaluate(&self, c: &Case, o: &Observation, row: &mut Value) -> Option<String> {
+        let bytes = match &c.witness {
+            Some(_) => o.complete_stdout(),
+            None => o.stdout.as_deref(),
+        };
         let text = bytes.and_then(|b| std::str::from_utf8(b).ok());
         let mut misses = Vec::new();
         let mut matches = o.exit_code == c.exit_code;
@@ -78,7 +90,11 @@ impl Binding {
             misses.push(json!({"reason":"unexamined_consumer_bytes"}));
         }
         let mut diagnostics = BTreeSet::new();
-        let report = bytes.and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        let report = if c.witness.as_ref().is_some_and(|w| w.json_lines) {
+            text.and_then(witness::lines)
+        } else {
+            bytes.and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        };
         let mut observed = BTreeMap::new();
         for (key, path) in &self.coverage {
             if let Some(n) = report
@@ -112,13 +128,21 @@ impl Binding {
             row["diagnostics"] = json!(diagnostics);
             if c.control {
                 misses.push(json!({"reason":"dirty_control"}));
+            } else if c.witness.is_some() {
+                misses.push(json!({"reason":"unexpected_witness_diagnostic"}));
             }
+        }
+        if let Some(witness) = &c.witness {
+            matches &= witness.observe(report.as_ref(), row, &mut misses);
         }
         if !misses.is_empty() {
             row["missed"] = Value::Array(misses);
-        } else if matches && self.has_consumer(c, report.as_ref(), text) && o.complete_stdout().is_some() {
+        } else if matches
+            && (c.witness.is_some() || self.has_consumer(c, report.as_ref(), text) && o.complete_stdout().is_some())
+        {
             row["consumer_observed"] = true.into();
         }
         row["matched"] = matches.into();
+        c.witness.as_ref()?.stable_digest(c, report?)
     }
 }

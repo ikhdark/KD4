@@ -105,6 +105,7 @@ fn register_evidence<K: Ord, T>(map: &mut BTreeMap<K, EvidenceSlot<T>>, key: K, 
 #[derive(Default)]
 struct Report {
     commands: Vec<Value>,
+    run_links: Vec<Value>,
     requests: Vec<Value>,
     stages: Vec<Value>,
     calls: Vec<Value>,
@@ -157,9 +158,11 @@ impl Report {
             .sort_by_key(|v| (v["source"].as_u64(), v["line"].as_u64()));
         self.requests
             .sort_by_key(|v| (v["source"].as_u64(), v["start_ms"].as_i64()));
+        native::join_run_links(&self.commands, &mut self.run_links);
         let mut value = json!({"counts":self.counts});
         value["journal"] = journal;
         value["commands"] = Value::Array(self.commands);
+        value["run_links"] = Value::Array(self.run_links);
         value["requests"] = Value::Array(self.requests);
         value["stages"] = Value::Array(self.stages);
         value["calls"] = Value::Array(self.calls);

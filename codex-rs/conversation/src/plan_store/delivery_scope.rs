@@ -16,6 +16,7 @@ impl PlanLineage {
                 id == old_id && row.text == old.text && row.source == old.source
                     && match (&row.inventory, &old.inventory) {
                         (Some(a), Some(b)) => a.spawn == b.spawn
+                            && a.proposal == b.proposal
                             && a.native_followup == b.native_followup
                             && a.unlaunched == b.unlaunched,
                         (None, None) => true,

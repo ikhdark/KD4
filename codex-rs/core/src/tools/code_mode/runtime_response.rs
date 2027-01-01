@@ -13,7 +13,7 @@ use super::ExecContext;
 use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use super::command_control::refresh_ready_command_states;
 use super::command_state::command_owns_work;
-use super::delivery::ValidatedDelivery;
+use super::delivery::DeliveryDecision;
 use super::nested_results::already_shown::reported_failure_ordinal;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
@@ -24,6 +24,7 @@ mod directory_display;
 mod edit_draft;
 mod effect_notices;
 mod lifecycle;
+pub(super) mod operation_status;
 mod plan_status;
 mod preview_deferral;
 mod recovery_directory;
@@ -55,7 +56,7 @@ use silent_failures::push_silent_failures;
 pub(super) type RuntimeResponseOutput = (
     FunctionToolOutput,
     Vec<String>,
-    Result<Option<ValidatedDelivery>, JsonValue>,
+    DeliveryDecision,
 );
 
 pub(super) async fn handle_runtime_response(
@@ -115,7 +116,7 @@ pub(super) async fn handle_runtime_response(
     // consumes the owner's refreshed proof, never a guessed process-exit flag.
     let service = &exec.session.services.code_mode_service;
     let scope = if terminal {
-        service.delivery_scope(cell_id, exec).await
+        service.delivery_scope(&response, exec).await
     } else {
         None
     };
@@ -164,6 +165,11 @@ pub(super) async fn handle_runtime_response(
     // A script stopped by its own check had observed its calls and, as in a
     // clean cell, chose what to print.
     let finished_before_check = finished_before_check(&response, &packet, observation_failed);
+    let operations = if terminal && (!completed_cleanly || packet.first_required_terminal.is_some()) {
+        operation_status::Recovery::from_packet(&packet)
+    } else {
+        operation_status::Recovery::default()
+    };
     let needs_retained_results = (!completed_cleanly && finished_before_check.is_none())
         || script_was_silent;
     let mut retained = if needs_retained_results {
@@ -181,6 +187,8 @@ pub(super) async fn handle_runtime_response(
         RetainedResults::default()
     };
     retained.finished_before_check = finished_before_check;
+    retained.operations = operations;
+    retained.operations.directory = retained.directory_identity.is_some();
     let directory_identity = retained.directory_identity.take();
     // The script handled what it observed. A cancelled wait observed only an
     // error, so the owner's settled outcome must still reach the model, and so

@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -99,17 +100,28 @@ def ensure_runtime_package_installed(
 
     with tempfile.TemporaryDirectory(prefix="codex-python-runtime-") as temp_root_str:
         temp_root = Path(temp_root_str)
-        archive_path = _download_release_archive(
-            requested_version, temp_root, _RUNTIME_ASSETS[platform_tag], deadline, sdk_python_dir
-        )
-        staged_runtime_dir = _stage_runtime_package(
-            sdk_python_dir,
-            requested_version,
-            archive_path,
-            temp_root / "runtime-stage",
-            platform_tag=platform_tag,
-        )
-        staged_payload = staged_runtime_dir / "src" / "codex_cli_bin"
+        package = None
+        if expected is not None:
+            package = _locked_runtime_wheel(
+                sdk_python_dir, normalized_requested, platform_tag, temp_root
+            )
+        if package is None:
+            archive_path = _download_release_archive(
+                requested_version, temp_root, _RUNTIME_ASSETS[platform_tag], deadline, sdk_python_dir
+            )
+            package = _stage_runtime_package(
+                sdk_python_dir,
+                requested_version,
+                archive_path,
+                temp_root / "runtime-stage",
+                platform_tag=platform_tag,
+            )
+            staged_payload = package / "src" / "codex_cli_bin"
+        else:
+            # Verify the locked wheel's native inventory before replacing an installation.
+            with zipfile.ZipFile(package) as wheel:
+                wheel.extractall(temp_root / "payload")
+            staged_payload = temp_root / "payload" / "codex_cli_bin"
         if expected is None:
             # An older SDK cannot prove a same-version installation by metadata.
             # Derive a temporary pin from the verified official release instead.
@@ -121,7 +133,7 @@ def ensure_runtime_package_installed(
             return requested_version
         _install_runtime_package(
             python_executable,
-            staged_runtime_dir,
+            package,
             install_target,
             deadline,
             same_interpreter,
@@ -449,9 +461,9 @@ def _verify_archive_digest(path: Path, expected: str) -> None:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
     except OSError as exc:
-        raise RuntimeSetupError(f"Unable to read downloaded release asset {path.name}.") from exc
+        raise RuntimeSetupError(f"Unable to read runtime archive {path.name}.") from exc
     if digest.hexdigest() != expected:
-        raise RuntimeSetupError(f"SHA-256 mismatch for downloaded release asset {path.name}.")
+        raise RuntimeSetupError(f"SHA-256 mismatch for runtime archive {path.name}.")
 
 
 def _download_release_archive(
@@ -607,6 +619,41 @@ def _write_release_response(url: str, destination: str, accept: str, use_token: 
         raise SystemExit(1) from None
 
 
+def _locked_runtime_wheel(
+    sdk_python_dir: Path, version: str, platform_tag: str, temp_root: Path,
+) -> Path | None:
+    """Snapshot the exact local KD4 wheel from the checkout lock, never a registry candidate."""
+    lock = sdk_python_dir / "uv.lock"
+    if not lock.is_file():
+        return None
+    filename = f"{PACKAGE_NAME.replace('-', '_')}-{version}-py3-none-{platform_tag}.whl"
+    packages = _read_toml(lock).get("package")
+    if not isinstance(packages, list):
+        raise RuntimeSetupError(f"Invalid package list in {lock}.")
+    for package in packages:
+        match package:
+            case {"name": name, "version": pinned, "source": {"path": str(path)}}:
+                if name != PACKAGE_NAME or pinned != version or Path(path).name != filename:
+                    continue
+            case _:
+                continue
+        match package.get("wheels"):
+            case [{"filename": wheel, "hash": str(checksum)}] if wheel == filename:
+                digest = re.fullmatch(r"sha256:([0-9a-f]{64})", checksum)
+            case _:
+                raise RuntimeSetupError(f"Invalid wheel entry for {filename} in {lock}.")
+        if digest is None:
+            raise RuntimeSetupError(f"Missing SHA-256 for {filename} in {lock}.")
+        source = sdk_python_dir / path
+        if not source.is_file():
+            return None
+        snapshot = temp_root / filename
+        shutil.copyfile(source, snapshot)
+        _verify_archive_digest(snapshot, digest[1])
+        return snapshot
+    return None
+
+
 def _stage_runtime_package(
     sdk_python_dir: Path,
     runtime_version: str,
@@ -636,34 +683,43 @@ def _require_unoccupied_target(install_target: Path) -> None:
 
 def _install_runtime_package(
     python_executable: str | Path,
-    staged_runtime_dir: Path,
+    package: Path,
     install_target: Path | None,
     deadline: float,
     same_interpreter: bool,
     sdk_python_dir: Path,
 ) -> None:
     owner = _checkout_process_owner(sdk_python_dir)
-    args = [
-        *_interpreter_args(python_executable, same_interpreter),
-        "-c",
-        _SAFE_COMMAND_PATH
-        + "import runpy; runpy.run_module('pip', run_name='__main__', alter_sys=True)",
-        "install",
-        "--force-reinstall",
-        "--no-deps",
-    ]
+    # uv-managed project environments need not contain pip. Only install the
+    # verified local wheel this way; native release stages still need a build.
+    uv = shutil.which("uv") if package.suffix == ".whl" else None
+    if uv:
+        args = [
+            uv, "pip", "install", "--python", str(python_executable), "--offline",
+            "--no-index", "--no-deps", "--reinstall",
+        ]
+    else:
+        args = [
+            *_interpreter_args(python_executable, same_interpreter),
+            "-c",
+            _SAFE_COMMAND_PATH
+            + "import runpy; runpy.run_module('pip', run_name='__main__', alter_sys=True)",
+            "install",
+            "--force-reinstall",
+            "--no-deps",
+        ]
     if install_target is not None:
         install_target.mkdir(parents=True, exist_ok=True)
         # Retain the late guard: the path may have become occupied during staging.
         _require_unoccupied_target(install_target)
         args.extend(["--target", str(install_target)])
-    args.append(str(staged_runtime_dir))
+    args.append(str(package))
     env = {
         key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "PYTHONHOME"}
     }
     _run_bounded(
         args,
-        f"install {PACKAGE_NAME} into {python_executable} from {staged_runtime_dir}",
+        f"install {PACKAGE_NAME} into {python_executable} from {package}",
         _INSTALL_TIMEOUT,
         deadline,
         env=env,
@@ -798,12 +854,7 @@ def _release_tag(version: str) -> str:
     return f"rust-v{_codex_release_version(version)}"
 
 
-def _source_tree_runtime_dependency_version() -> str | None:
-    """Read the runtime dependency pin when the SDK is running from a checkout."""
-    pyproject_path = Path(__file__).resolve().parent / "pyproject.toml"
-    if not pyproject_path.exists():
-        return None
-
+def _read_toml(path: Path) -> dict[str, object]:
     if sys.version_info >= (3, 11):
         import tomllib
     else:
@@ -812,11 +863,19 @@ def _source_tree_runtime_dependency_version() -> str | None:
         except ModuleNotFoundError as exc:
             raise _missing_parser_dependency("tomli") from exc
     try:
-        with pyproject_path.open("rb") as source:
-            metadata = tomllib.load(source)
+        with path.open("rb") as source:
+            return tomllib.load(source)
     except (OSError, ValueError) as exc:
-        raise RuntimeSetupError(f"Unable to read project metadata in {pyproject_path}.") from exc
+        raise RuntimeSetupError(f"Unable to read project metadata in {path}.") from exc
 
+
+def _source_tree_runtime_dependency_version() -> str | None:
+    """Read the runtime dependency pin when the SDK is running from a checkout."""
+    pyproject_path = Path(__file__).resolve().parent / "pyproject.toml"
+    if not pyproject_path.exists():
+        return None
+
+    metadata = _read_toml(pyproject_path)
     project = metadata.get("project")
     dependencies = project.get("dependencies") if isinstance(project, dict) else None
     if not isinstance(dependencies, list) or not all(isinstance(dep, str) for dep in dependencies):

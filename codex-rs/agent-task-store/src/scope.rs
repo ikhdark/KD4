@@ -103,8 +103,7 @@ pub fn normalize_repo_scopes(
     let mut normalized = Vec::with_capacity(scopes.len());
 
     for scope in scopes {
-        let path = normalize_declared_path(&canonical_root, &scope.path)?;
-        let path = canonical_relative_identity(&canonical_root, &path)?;
+        let path = normalize_under_canonical_root(&canonical_root, &scope.path)?;
         normalized.push(RepoScope {
             path,
             recursive: scope.recursive,
@@ -132,8 +131,14 @@ pub fn normalize_repo_scopes(
 
 pub fn normalize_repo_path(repo_root: &Path, path: &str) -> StoreResult<String> {
     let canonical_root = std::fs::canonicalize(repo_root)?;
-    let normalized = normalize_declared_path(&canonical_root, path)?;
-    canonical_relative_identity(&canonical_root, &normalized)
+    normalize_under_canonical_root(&canonical_root, path)
+}
+
+/// Keep a capture anchored to its original root. Resolve the target afresh
+/// on every call, including the final check after reading a file.
+pub(crate) fn normalize_under_canonical_root(canonical_root: &Path, path: &str) -> StoreResult<String> {
+    let normalized = normalize_declared_path(canonical_root, path)?;
+    canonical_relative_identity(canonical_root, &normalized)
 }
 
 /// `normalize_repo_path` for a patch endpoint. A filesystem failure while resolving

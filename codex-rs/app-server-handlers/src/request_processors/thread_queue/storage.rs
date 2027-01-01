@@ -1,3 +1,5 @@
+//! Owns queue admission locks, payload validation and committed snapshots.
+
 use super::MAX_QUEUE_BYTES;
 use super::PendingStart;
 use super::PendingSteer;
@@ -51,8 +53,17 @@ impl Queue {
             .filter_map(|item| self.task_observations.get(&item.id))
             .filter(|observation| observation.execution_started_at_unix_ms.is_none())
             .count();
+        // Each interrupted handoff may leave a manual-only ID even after
+        // another prompt resumes. Reserve every remaining ID at admission.
+        let manual_ids = self.submissions.len().saturating_sub(self.manual_only.len());
+        let manual_growth = manual_ids * (uuid.len() + 3)
+            + if manual_ids > 0 && self.manual_only.is_empty() {
+                br#","manualOnly":[]"#.len() - 1
+            } else {
+                0
+            };
         let growth = max_digits - self.revision.to_string().len() + usize::from(self.paused)
-            + timestamps * (max_digits - b"null".len());
+            + timestamps * (max_digits - b"null".len()) + manual_growth;
         let start = if self.pending_start.is_some() {
             0
         } else {
@@ -344,9 +355,13 @@ impl ThreadQueueRequestProcessor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .epoch,
         );
-        if !queue.execution_inputs.is_empty() || !queue.task_observations.is_empty() {
+        if !queue.execution_inputs.is_empty()
+            || !queue.task_observations.is_empty()
+            || !queue.manual_only.is_empty()
+        {
             let pending_ids: HashSet<&str> =
                 queue.submissions.iter().map(|item| item.id.as_str()).collect();
+            queue.manual_only.retain(|id| pending_ids.contains(id.as_str()));
             queue
                 .execution_inputs
                 .retain(|id, _| pending_ids.contains(id.as_str()));

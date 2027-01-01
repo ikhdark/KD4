@@ -1,3 +1,5 @@
+//! Allocate bounded compaction space to requests, images, context and agent messages.
+
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -14,6 +16,7 @@ use crate::agent::control::completion::COMPLETE_ATTEMPT;
 use crate::agent::control::completion::PARTIAL_ATTEMPT;
 use crate::agent_communication::completion::RESULT_RECOVERY_LABEL;
 use crate::agent_communication::completion::TYPED_RECEIPT_LABEL;
+use crate::context::{AdditionalContextUserFragment, ContextualUserFragment};
 use crate::context::InterAgentCompletionMessage;
 use codex_conversation::context::FINAL_ANSWER_HEADER;
 
@@ -204,10 +207,22 @@ impl UserMessageCosts {
     }
 }
 
+// Never clip off a context envelope: replay could mistake the fragment for user input.
+fn extra_text(message: &CompactedUserMessage<'_>, wanted: usize, remaining: usize) -> usize {
+    if wanted > remaining && !message.is_request
+        && message.content.iter().all(|part| matches!(part, ContentItem::InputText { text }
+            if AdditionalContextUserFragment::matches_runtime_notice(text)
+                || AdditionalContextUserFragment::matches_text(text)))
+    {
+        return 0;
+    }
+    wanted.min(remaining)
+}
+
 pub(super) fn append_bounded_user_messages(
     indexed_items: &mut Vec<(usize, ResponseItem)>,
     user_messages: &[CompactedUserMessage<'_>],
-) -> (usize, usize) {
+) -> (usize, Vec<(usize, usize)>) {
     let mut costs: Vec<_> = user_messages
         .iter()
         .map(|message| UserMessageCosts::from_parts(&message.content))
@@ -218,9 +233,11 @@ pub(super) fn append_bounded_user_messages(
     // the other anchors, as before. Wrapped image-only input cannot take
     // their place, and a literal unbound tag is still ordinary text.
     let mut anchors = COMPACT_USER_MESSAGE_MAX_TOKENS / 2;
-    let first = costs.iter().position(|cost| cost.text > 0);
-    let latest = costs.iter().rposition(|cost| cost.text > 0);
-    let indices = costs.iter().enumerate();
+    // Notices still share the ordinary remainder and exact omission recovery.
+    let indices = costs.iter().enumerate()
+        .filter(|(index, cost)| user_messages[*index].is_request && cost.text > 0);
+    let first = indices.clone().next().map(|(index, _)| index);
+    let latest = indices.clone().next_back().map(|(index, _)| index);
     let anchor_order = first
         .into_iter()
         .chain(latest.filter(|latest| Some(*latest) != first))
@@ -245,7 +262,7 @@ pub(super) fn append_bounded_user_messages(
         remaining -= budget;
     }
     for (index, cost) in costs.iter().enumerate().rev() {
-        let extra = cost.short_text.saturating_sub(budgets[index]).min(remaining);
+        let extra = extra_text(&user_messages[index], cost.short_text.saturating_sub(budgets[index]), remaining);
         budgets[index] += extra;
         remaining -= extra;
     }
@@ -254,9 +271,9 @@ pub(super) fn append_bounded_user_messages(
     // source order. A rejected group never ties up text quota or image bytes.
     let mut retained_image_count = 0;
     let mut retained_image_bytes: usize = 0;
-    let mut omitted_image_count = 0;
-    for cost in costs.iter_mut().rev() {
-        for image in &mut cost.images {
+    let mut omitted = Vec::new();
+    for (message, cost) in user_messages.iter().zip(&mut costs).rev() {
+        for (ordinal, image) in cost.images.iter_mut().enumerate() {
             let next_bytes = retained_image_bytes.saturating_add(image.bytes);
             if retained_image_count < MAX_RETAINED_USER_IMAGES
                 && next_bytes <= MAX_RETAINED_USER_IMAGE_BYTES
@@ -267,12 +284,12 @@ pub(super) fn append_bounded_user_messages(
                 retained_image_bytes = next_bytes;
                 remaining -= image.binding_tokens;
             } else {
-                omitted_image_count += 1;
+                omitted.push((message.source_index, ordinal));
             }
         }
     }
     for (index, cost) in costs.iter().enumerate().rev() {
-        let extra = cost.text.saturating_sub(budgets[index]).min(remaining);
+        let extra = extra_text(&user_messages[index], cost.text.saturating_sub(budgets[index]), remaining);
         budgets[index] += extra;
         remaining -= extra;
     }
@@ -335,7 +352,7 @@ pub(super) fn append_bounded_user_messages(
         }
     }
 
-    (retained_image_count, omitted_image_count)
+    (retained_image_count, omitted)
 }
 
 fn has_compacted_image_binding(content: &[&ContentItem], index: usize) -> bool {

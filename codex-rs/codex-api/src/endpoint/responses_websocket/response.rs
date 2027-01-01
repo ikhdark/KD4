@@ -42,6 +42,9 @@ pub(super) async fn run_websocket_response_stream(
     let history = std::mem::take(&mut ws_stream.response_history);
     let owns_upgrade = turn_state.as_ref().is_some_and(|state| metadata.owns_upgrade(state));
     let mut interpreter = ResponsesEventInterpreter::new(&metadata, history);
+    if let Some(telemetry) = &telemetry {
+        telemetry.on_response_ingress(interpreter.ingress.clone());
+    }
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;

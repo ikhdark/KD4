@@ -7,5 +7,6 @@ export type ErrorNotification = { error: TurnError,
 /**
  * Whether the server will retry automatically. When true, the turn remains
  * active; clients should not initiate a duplicate retry for this notification.
+ * False does not authorize resending. Respect `error.replayDisposition`.
  */
 willRetry: boolean, threadId: string, turnId: string, };

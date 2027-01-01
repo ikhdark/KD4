@@ -35,6 +35,7 @@ use tokio::time::Instant;
 
 use super::DebugRunTurnCommand;
 use super::ToolSource;
+use super::counterfactual::Refusal;
 use super::document::EndState;
 use super::document::Observed;
 use super::document::RequestKind;
@@ -81,6 +82,10 @@ pub(super) async fn run(
     anyhow::ensure!(workspace.is_dir(), "--workspace {} is not a folder", workspace.display());
     let mut source = TurnSource::load(&command.source, command.turn.as_deref())?;
     let tools = resolve_tools(command.tools, &mut source, &workspace)?;
+    let refusal = command
+        .refuse_call
+        .map(|id| Refusal::select(&source, tools, id))
+        .transpose()?;
     // Only the isolated child owns a runtime home. Select it before any writer starts.
     observations::configure_process(&home);
     let config = load_config(&source, &home, &workspace, config_overrides).await?;
@@ -95,6 +100,7 @@ pub(super) async fn run(
 
     let recorded_answers = match (&mut source.recording, tools) {
         (Some(recording), ToolSource::Recorded) => Some(RecordedAnswers {
+            refusal,
             outputs: std::mem::take(&mut recording.outputs),
             plan_updates: std::mem::take(&mut recording.plan_updates),
         }),
@@ -486,12 +492,14 @@ impl TurnRun {
         let requests = self.observed.sampling_requests();
         if self.end.is_none() && self.source.recording.is_some() {
             let added = std::mem::take(&mut self.added);
+            // A changed decision can end the turn before another request triggers comparison.
+            let history_matched = requests == 0 || self.matches_recording(requests, &added);
             if !self.source.steps.is_empty() {
                 self.end = Some((
                     EndState::Diverged,
                     format!("the turn ended after {requests} requests, but the recording continues"),
                 ));
-            } else if !self.matches_recording(requests, &added) {
+            } else if !history_matched {
                 self.end = Some((
                     EndState::Diverged,
                     "the turn ended differently than the recording; see /recording/first_difference".to_string(),
@@ -504,15 +512,20 @@ impl TurnRun {
         };
         let difference = self.difference;
         let matched = self.matched;
+        let (tool_log, counterfactual) = tool_side.take_log();
         let recording = self.source.recording.map(|recording| {
-            json!({
+            let mut comparison = json!({
                 "turn_id": recording.turn_id,
                 "requests_recorded": recording.requests,
                 "requests_matched": matched,
                 "first_difference": difference,
                 "payload_records_not_read": recording.detached_records,
                 "compared": "tool results and messages that the harness added before each request, without its own context blocks and slow-command notices",
-            })
+            });
+            if let Some(report) = counterfactual {
+                comparison["counterfactual"] = report;
+            }
+            comparison
         });
         let (final_answer, stop_cause, assessment) = match self.completed {
             Some(event) => {
@@ -529,7 +542,7 @@ impl TurnRun {
             detail,
             model: self.source.model.slug,
             tools,
-            tool_log: tool_side.take_log(),
+            tool_log,
             replies_unused: self.source.steps.len(),
             diagnostics,
             final_answer,

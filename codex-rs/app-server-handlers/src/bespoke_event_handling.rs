@@ -242,6 +242,12 @@ pub(crate) async fn apply_bespoke_event_handling(
             report_stream_error(event, event_turn_id, conversation_id, &outgoing).await;
         }
         EventMsg::ItemStarted(event) => {
+            if event.thread_id == conversation_id
+                && event.turn_id == event_turn_id
+                && let codex_protocol::items::TurnItem::CommandExecution(item) = &event.item
+            {
+                command_output.start(&event.turn_id, &item.id);
+            }
             publish_item_started(event, &event_turn_id, conversation_id, conversation, &outgoing).await;
         }
         EventMsg::ItemCompleted(event) => {
@@ -282,6 +288,12 @@ pub(crate) async fn apply_bespoke_event_handling(
             }
         }
         EventMsg::TurnAborted(event) => {
+            {
+                // A command in the background goes on, and with it what it has to show.
+                let state = thread_state.lock().await;
+                let aborted = event.turn_id.as_deref().unwrap_or(&event_turn_id);
+                command_output.retain(|turn, item| turn != aborted || state.has_running_command(turn, item));
+            }
             settle_aborted_turn(
                 event,
                 event_turn_id,
@@ -294,6 +306,10 @@ pub(crate) async fn apply_bespoke_event_handling(
             .await;
         }
         EventMsg::ThreadRolledBack(_rollback_event) => {
+            {
+                let state = thread_state.lock().await;
+                command_output.retain(|turn, item| state.has_running_command(turn, item));
+            }
             answer_rollback(
                 conversation_id,
                 &conversation,
@@ -328,6 +344,7 @@ pub(crate) async fn apply_bespoke_event_handling(
             .await;
         }
         EventMsg::ShutdownComplete => {
+            *command_output = CommandOutputDecoder::default();
             thread_watch_manager
                 .note_thread_shutdown(&conversation_id.to_string())
                 .await;

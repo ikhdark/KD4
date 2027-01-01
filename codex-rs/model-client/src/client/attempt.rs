@@ -31,9 +31,17 @@ use provider_observations::RequestServiceTierStatus;
 use token_receipts::ModelTokenReceipts;
 use token_receipts::TokenReceiptBasis;
 
+#[derive(Debug, Clone)]
+enum AttemptIngress {
+    Live(codex_api::ResponseIngressTracker),
+    Terminal(Box<codex_api::ResponseIngress>),
+}
+
 #[derive(Debug, Default)]
 struct ModelAttemptOffsets {
     provider_observations: Option<ProviderObservations>,
+    ingress: Option<AttemptIngress>,
+    dispatch_ready_unix_us: Option<u64>,
     prompt_cache_comparison_response_id: Option<Option<String>>,
     request_model: Option<String>,
     request_reasoning_effort: Option<ReasoningEffortConfig>,
@@ -122,6 +130,11 @@ impl ModelAttemptClock {
             .map(str::to_owned);
     }
 
+    pub(super) fn track_response_ingress(&self, ingress: codex_api::ResponseIngressTracker) {
+        let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        offsets.ingress = Some(AttemptIngress::Live(ingress));
+    }
+
     pub(super) fn record_provider_observation(
         &self,
         mut observation: codex_api::ProviderObservation,
@@ -180,6 +193,9 @@ impl ModelAttemptClock {
             receipts.reported_output_tokens = observation.reported_output_tokens;
             receipts.complete = observation.token_receipts_complete && !receipts.invalid
                 && observation.reported_output_tokens == Some(receipts.token_count);
+        }
+        if let Some(ingress) = observation.ingress_process_us.take() {
+            offsets.ingress = Some(AttemptIngress::Terminal(ingress));
         }
         let evidence = offsets.provider_observations.get_or_insert_with(|| ProviderObservations {
             version: 1, ..Default::default()
@@ -274,12 +290,17 @@ impl ModelAttemptClock {
 
     pub(super) fn mark_dispatch_ready(&self) {
         let now_us = self.elapsed_us();
+        let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .ok().and_then(|time| u64::try_from(time.as_micros()).ok());
         let mut offsets = self
             .offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         finish_queue_span(&mut offsets, now_us);
-        offsets.dispatch_ready_us.get_or_insert(now_us);
+        if offsets.dispatch_ready_us.is_none() {
+            offsets.dispatch_ready_us = Some(now_us);
+            offsets.dispatch_ready_unix_us = unix_us;
+        }
     }
 
     pub(super) fn mark_queue_started(&self) {

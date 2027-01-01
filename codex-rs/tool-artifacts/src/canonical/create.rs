@@ -187,7 +187,7 @@ fn stage_create_canonical_output_artifact(
     shared_slot: NativeStageSlot,
     backing: Option<String>,
 ) -> Result<StagedCanonicalOutput, CanonicalOutputArtifact> {
-    let metadata_budget = CanonicalMetadataBudget::new(&canonical).map_err(|error| CanonicalOutputArtifact {
+    let metadata_budget = CanonicalMetadataBudget::new(&canonical, stage_admission.address_budget).map_err(|error| CanonicalOutputArtifact {
         id: None,
         retained_bytes: 0,
         complete: false,

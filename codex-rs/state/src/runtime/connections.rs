@@ -38,18 +38,20 @@ fn base_sqlite_options(path: &Path) -> SqliteConnectOptions {
 pub(super) async fn open_state_sqlite(
     path: &Path,
     migrator: &Migrator,
+    initialization: &mut recovery::Initialization,
 ) -> anyhow::Result<SqlitePool> {
     // New state DBs should use incremental auto-vacuum, but retrofitting an
     // existing DB requires a full VACUUM. Do not attempt that during process
     // startup: it is maintenance work that can contend with foreground writers.
-    open_sqlite(path, migrator, STATE_DB).await
+    open_sqlite(path, migrator, initialization, STATE_DB).await
 }
 
 pub(super) async fn open_logs_sqlite(
     path: &Path,
     migrator: &Migrator,
+    initialization: &mut recovery::Initialization,
 ) -> anyhow::Result<SqlitePool> {
-    open_sqlite(path, migrator, LOGS_DB).await
+    open_sqlite(path, migrator, initialization, LOGS_DB).await
 }
 
 // The budget limits retry admission, not the duration of an admitted SQLite operation.
@@ -99,10 +101,11 @@ pub async fn connect_sqlite_pool_with_retry(
 pub(super) async fn open_sqlite(
     path: &Path,
     migrator: &Migrator,
+    initialization: &mut recovery::Initialization,
     spec: RuntimeDbSpec,
 ) -> anyhow::Result<SqlitePool> {
     let started = Instant::now();
-    recovery::require_complete_backup(path).await?;
+    initialization.resume_pending(path).await?;
     let pool_result = open_runtime_sqlite_pool(path, started).await;
     crate::telemetry::record_init_result(
         spec.kind,

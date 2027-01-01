@@ -14,6 +14,8 @@ use coverage::live_file_complete;
 use coverage::set_recovery;
 use coverage::update_range_coverage;
 
+mod citations;
+pub use citations::{LineScan, LiveLineRead};
 mod coverage;
 mod live;
 mod scan;
@@ -65,6 +67,8 @@ pub struct RangeReadOptions<'a> {
     pub if_file_revision: Option<&'a str>,
     pub encoding: Option<ByteEncoding>,
     pub max_bytes: usize,
+    /// Private report-only evidence, never part of a live page or an edit hash.
+    pub line_scan: Option<&'a mut LineScan>,
     /// Additional exact delivery check for direct model responses.
     pub delivery_fits: Option<&'a (dyn Fn(&Value) -> bool + Sync)>,
 }
@@ -151,7 +155,7 @@ pub async fn read_ranges(
         if args.encoding.is_some() {
             return Err(error(ENCODING_NEEDS_BYTES.into()));
         }
-        return live::select(&mut reader, selectors, &args).await.map_err(error);
+        return live::select(&mut reader, selectors, args).await.map_err(error);
     };
     if requested.iter().any(|(start, end)| end <= start) {
         return Err(error(BYTE_RANGE_FORM.into()));

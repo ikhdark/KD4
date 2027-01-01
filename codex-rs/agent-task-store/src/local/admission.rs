@@ -73,9 +73,7 @@ impl LocalAgentTaskStore {
         }
         let dependency_admissions = match validate_dependencies_tx(
             &mut transaction,
-            assignment.assignment_id,
-            Some(&assignment.repository_id),
-            &assignment.dependencies,
+            &assignment,
             &mut false,
         )
         .await

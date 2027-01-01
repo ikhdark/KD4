@@ -94,7 +94,7 @@ fn home_database_kind(name: &str) -> Option<HomeDatabase> {
         (name, HomeDatabase::Main)
     };
     let stem = name.strip_suffix(".sqlite")?;
-    if stem == "workspace-ledger-v1" {
+    if matches!(stem, "workspace-ledger-v1" | "thread-queues") {
         return Some(kind);
     }
     ["state_", "logs_", "bugs_"]

@@ -1,4 +1,9 @@
-//! Owns the instants by which a call must stop observing or hand back a failure.
+//! Owns process lifetime deadlines and the separate bounds on observer calls.
+
+use std::sync::Arc;
+
+use super::cleanup::settle_termination;
+use crate::unified_exec::UnifiedExecProcess;
 
 use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
 use codex_code_mode::command_outcome::OUTPUT_FINALIZATION_RESERVE;
@@ -55,6 +60,40 @@ pub(super) fn failure_handback_bound(nested_deadline: Option<std::time::Instant>
 }
 
 impl UnifiedExecProcessManager {
+    /// Arm on native handoff, before startup reporting can wait. A yielding,
+    /// cancelled or resumed observer neither owns nor resets this timer.
+    pub(super) fn start_runtime_deadline(
+        &self,
+        process_id: u32,
+        process: &Arc<UnifiedExecProcess>,
+        timeout_ms: std::num::NonZeroU32,
+    ) {
+        let deadline = Instant::from_std(process.launch_observed_at)
+            + Duration::from_millis(u64::from(timeout_ms.get()));
+        let exited = process.cancellation_token();
+        let process = Arc::downgrade(process);
+        let owners = Arc::clone(&self.pending_cleanup_owners);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = exited.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+            let Some(process) = process.upgrade() else { return };
+            if !process.request_runtime_timeout(timeout_ms) {
+                return;
+            }
+            // Keep the poll cursor and the ordinary exit/drain publisher.
+            // An uncertain shutdown may not produce an exit wakeup at all.
+            if let Err(error) = settle_termination(
+                &owners, process_id, &process, process.terminate_confirmed(),
+            ).await {
+                tracing::warn!(process_id, %error, "runtime deadline shutdown unconfirmed");
+                process.interaction_requested().notify_waiters();
+            }
+        });
+    }
+
     /// A passive wait must not re-enter during the finalization reserve:
     /// the next observation would already be out of time.
     pub(crate) fn nested_output_wait_exhausted(deadline: Option<std::time::Instant>) -> bool {

@@ -126,7 +126,8 @@ List every concrete follow-up in `next_action`, separating ready work from steps
 For each report_only pass give the outcome, inputs and raw result or locator in criterion_results.evidence.
 On read-only reports, use native file reads for individual read_scope files and every cited path:line or path:line-range. Directory scopes do not require reading every file.
 Cite from the repository root or working directory; use absolute paths across repositories and backticks around paths with spaces.
-A byte_ranges read is not a snapshot. If a required source only supports ranges, report needs_main with the evidence and coverage gap rather than repeating the read.
+A byte_ranges read is not a snapshot. Complete native line selections on oversized UTF-8 files can support report_only line citations; the host rechecks the current file and the delivered lines.
+Complete a UTF-8 line selection with exact text byte continuations on the same revision. Byte-only reads, previews, binary and gaps do not establish line coverage. If whole-file inspection is required but unavailable, report needs_main with the gap.
 Directory-only reports need a successful read, inspection or command result. Read coverage is not acceptance.
 If the host forces a tool-free final answer, report exact coverage, unfinished work, unread ranges and blockers there instead."#;
 

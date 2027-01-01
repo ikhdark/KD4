@@ -107,13 +107,14 @@ fn bounded_receipt_projection_with_proof_limit(
         },
         "criterion_source_inspection_references": inspection_refs,
         "evidence_scope": WORKER_REPORTED,
-        "report_reads": receipt.report_reads,
+        "report_reads": receipt.report_reads.as_ref().map(|reads| reads.counts()),
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
             "proof_references": omitted_proof_references,
             "blockers": receipt.blockers.len(),
             "risks": receipt.risks.len(),
             "criterion_evidence": receipt.criterion_results.len(),
+            "report_sources": receipt.report_reads.as_ref().map_or(0, |reads| reads.sources().len()),
         },
     })
 }
@@ -225,6 +226,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "attempt_id": task.current_attempt.attempt_id,
         "contract_recovery_json_pointers": ["/task/assignment", AMENDMENT],
         "bootstrap_recovery": result.bootstrap_recovery,
+        "source_freshness": result.source_freshness.as_ref().map(|report| &report.counts),
         "assignment_kind": task.assignment.assignment_kind,
         "attempt_state": task.current_attempt.state,
         "delegation_coverage": task.delegation_coverage,
@@ -295,6 +297,13 @@ fn append_blocker_pointers(
     receipt: &AgentReceipt,
     view: &ReceiptView,
 ) {
+    if receipt.report_reads.as_ref().is_some_and(|reads| reads.sources().len() > 0) {
+        push_predetermined_json_pointer(
+            selectors,
+            format!("{}:report-sources", view.id_prefix),
+            format!("{}/report_reads/sources", view.pointer_prefix),
+        );
+    }
     for index in 0..receipt.blockers.len() {
         if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
             return;
@@ -395,6 +404,9 @@ pub(super) fn task_projection_json_pointers(
 ) -> Vec<codex_tools::ToolOutputProjectionJsonPointer> {
     let task = &result.task;
     let mut selectors = Vec::new();
+    if result.source_freshness.is_some() {
+        push_predetermined_json_pointer(&mut selectors, "task:source-freshness", "/source_freshness");
+    }
     if !task.dependency_blockers.is_empty() {
         push_predetermined_json_pointer(&mut selectors, "task:dependency-blockers", DEPENDENCY_BLOCKERS);
     }

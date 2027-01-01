@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.build.rust_tool_env import compiler_creation_flags
+from scripts.common.windows_process import JobProcess
 
 # The PowerShell entrypoint executes this file directly. Resource admission
 # imports this owner too: share cancellation context and exception identities.
@@ -197,7 +198,6 @@ class WindowsJob:
                 [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD],
                 w.BOOL,
             ),
-            "AssignProcessToJobObject": ([w.HANDLE, w.HANDLE], w.BOOL),
             "TerminateJobObject": ([w.HANDLE, w.UINT], w.BOOL),
             "QueryInformationJobObject": (
                 [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID],
@@ -252,18 +252,6 @@ class WindowsJob:
         ):
             self.close()
             raise ctypes.WinError(ctypes.get_last_error())
-
-    def assign_and_resume(self, process, before_resume=None):
-        if not self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if before_resume is not None:
-            before_resume()
-        # Popen closes the initial thread handle. Resume the suspended process
-        # only after the job owns it, so no descendant can escape assignment.
-        resume = ctypes.WinDLL("ntdll").NtResumeProcess
-        resume.argtypes, resume.restype = [ctypes.c_void_p], ctypes.c_long
-        if resume(int(process._handle)) != 0:
-            raise OSError("could not resume owned process")
 
     def stop(self, deadline):
         if not self.api.TerminateJobObject(self.handle, 1):
@@ -345,9 +333,10 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
     try:
         kwargs.pop("start_new_session", None)
         try:
-            process = subprocess.Popen(
+            process = JobProcess(
                 args,
-                creationflags=flags | 0x4 | _no_window_flag(),
+                job_handle=job.handle,
+                creationflags=flags | _no_window_flag(),
                 **kwargs,
             )
         except OSError as primary:
@@ -355,22 +344,15 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
                 with retain_primary_failure(primary, "spawn-error callback"):
                     on_spawn_error()
             raise
+        # The suspended child is already a member of the kill-on-close Job.
+        # Even a hard owner exit before the ready callback cannot strand it.
         try:
-            job.assign_and_resume(process, before_resume=(
-                (lambda: on_job_ready(job)) if on_job_ready is not None else None
-            ))
-        except BaseException as primary:
-            try:
-                process.kill()
-                process.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError) as error:
-                raise _cleanup_failure(
-                    f"cleanup_failed after assignment/setup for process {process.pid}", primary
-                ) from error
-            raise
+            if on_job_ready is not None:
+                on_job_ready(job)
+            process.resume()
+        finally:
+            process.primary_thread.Close()
         process._codex_owned_job = job
-        # Callback errors still pass through process-tree cleanup. A failed Job
-        # assignment has no no-start receipt: possible creation remains spent.
         if on_spawn is not None:
             on_spawn(process)
         yield process
@@ -382,14 +364,16 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         deadline = time.monotonic() + 15
         child_exit = None
         try:
+            if process is not None and not isinstance(primary, CleanupFailed):
+                with contextlib.suppress(OSError):
+                    child_exit = process.poll()
+            if preserve:
+                job.release()
+            else:
+                # Creation may have succeeded even if Popen was interrupted
+                # before it returned. Settle the Job before terminal callbacks.
+                job.stop(deadline)
             if process is not None:
-                if not isinstance(primary, CleanupFailed):
-                    with contextlib.suppress(OSError):
-                        child_exit = process.poll()
-                if preserve:
-                    job.release()
-                else:
-                    job.stop(deadline)
                 process.wait(timeout=max(0.01, deadline - time.monotonic()))
         except (CleanupFailed, OSError, subprocess.SubprocessError) as error:
             raise _cleanup_failure(

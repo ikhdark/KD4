@@ -1,3 +1,5 @@
+//! Captures the environment, tool catalog and instructions for one sampling step.
+
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -14,12 +16,21 @@ use codex_mcp::ToolInfo;
 use codex_protocol::error::Result as CodexResult;
 use tokio::sync::OnceCell;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum McpDiscoveryGap {
+    InventoryPending,
+    InventoryFailed,
+    InventoryUnavailable,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct McpToolSnapshot {
     pub(crate) temporarily_unavailable: bool,
     pub(crate) revision: u64,
     pub(crate) tools: Arc<Vec<ToolInfo>>,
     pub(crate) resources_available: bool,
+    pub(crate) resource_servers: Vec<String>,
     pub(crate) pending_servers: Vec<String>,
     pub(crate) failed_servers: Vec<String>,
 }
@@ -41,6 +52,7 @@ async fn bounded_mcp_snapshot(
                 revision: u64::MAX,
                 tools: Arc::new(Vec::new()),
                 resources_available: false,
+                resource_servers: Vec::new(),
                 pending_servers: Vec::new(),
                 failed_servers: Vec::new(),
             }
@@ -155,6 +167,7 @@ impl StepContext {
                                 revision,
                                 tools: Arc::clone(&observed.tools),
                                 resources_available: observed.resources_available,
+                                resource_servers: observed.resource_servers.clone(),
                                 pending_servers: observed.pending_servers.clone(),
                                 failed_servers: observed.failed_servers.clone(),
                             };
@@ -167,16 +180,23 @@ impl StepContext {
             .await
     }
 
-    pub(crate) async fn mcp_tools(&self) -> &[ToolInfo] {
-        self.mcp_tool_snapshot().await.tools.as_ref()
-    }
-
-    pub(crate) fn mcp_discovery_complete(&self) -> bool {
-        self.mcp_tool_snapshot.get().is_some_and(|snapshot| {
-            !snapshot.temporarily_unavailable
-                && snapshot.pending_servers.is_empty()
-                && snapshot.failed_servers.is_empty()
-        })
+    /// Cache and report the gaps in the same snapshot used for this request.
+    /// Pending discovery and failures can coexist; neither identifies a server.
+    pub(crate) fn mcp_discovery_gaps(&self) -> Vec<McpDiscoveryGap> {
+        let Some(snapshot) = self.mcp_tool_snapshot.get() else {
+            return vec![McpDiscoveryGap::InventoryUnavailable];
+        };
+        let mut gaps = Vec::new();
+        if snapshot.temporarily_unavailable {
+            gaps.push(McpDiscoveryGap::InventoryUnavailable);
+        }
+        if !snapshot.pending_servers.is_empty() {
+            gaps.push(McpDiscoveryGap::InventoryPending);
+        }
+        if !snapshot.failed_servers.is_empty() {
+            gaps.push(McpDiscoveryGap::InventoryFailed);
+        }
+        gaps
     }
 
     pub(crate) fn set_tool_router(

@@ -82,9 +82,11 @@ use database_files::STATE_DB;
 #[derive(Clone)]
 pub struct StateRuntime {
     codex_home: PathBuf,
+    resumed_backups: Vec<RuntimeDbBackup>,
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
     logs_pool: SqlitePool,
+    queue_pool: SqlitePool,
     deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
     thread_updated_at_millis: Arc<AtomicI64>,
@@ -128,15 +130,18 @@ impl StateRuntime {
                 home,
                 Some(&database_path),
                 "recover_for_fresh_start",
-                move |_| async move {
+                move |_, mut initialization| async move {
                     let path = recovery_path.as_path();
-                    if let Err(error) = Self::recheck_runtime_database(path, spec).await {
+                    if let Err(error) =
+                        Self::recheck_runtime_database(path, spec, &mut initialization).await
+                    {
                         if !is_sqlite_corruption_error(&error) {
                             return Err(error);
                         }
-                        backups.extend(recovery::backup_runtime_db_files(path).await?);
-                        Self::recheck_runtime_database(path, spec).await?;
+                        initialization.backup(path).await?;
+                        Self::recheck_runtime_database(path, spec, &mut initialization).await?;
                     }
+                    backups.extend(initialization.backups);
                     Ok(backups)
                 },
             )
@@ -147,12 +152,16 @@ impl StateRuntime {
         result
     }
 
-    async fn recheck_runtime_database(path: &Path, spec: RuntimeDbSpec) -> anyhow::Result<()> {
+    async fn recheck_runtime_database(
+        path: &Path,
+        spec: RuntimeDbSpec,
+        initialization: &mut recovery::Initialization,
+    ) -> anyhow::Result<()> {
         let migrator = match spec.kind {
             DbKind::State => runtime_state_migrator(),
             DbKind::Logs => runtime_logs_migrator(),
         };
-        let pool = open_sqlite(path, &migrator, spec).await?;
+        let pool = open_sqlite(path, &migrator, initialization, spec).await?;
         let result = if matches!(spec.kind, DbKind::State) {
             read_initialized_state(&pool, path).await.map(|_| ())
         } else {
@@ -162,7 +171,10 @@ impl StateRuntime {
         result
     }
 
-    async fn init_inner(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
+    async fn init_inner(
+        codex_home: PathBuf,
+        mut state_init: recovery::Initialization,
+    ) -> anyhow::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&codex_home).await?;
 
         let state_migrator = runtime_state_migrator();
@@ -171,9 +183,10 @@ impl StateRuntime {
         let logs_path = LOGS_DB.path(codex_home.as_path());
         // Await both independent openers so failure cleanup can close
         // the pool that succeeded concurrently.
+        let mut logs_init = state_init.clone();
         let (state, logs) = tokio::join!(
-            open_state_sqlite(&state_path, &state_migrator),
-            open_logs_sqlite(&logs_path, &logs_migrator),
+            open_state_sqlite(&state_path, &state_migrator, &mut state_init),
+            open_logs_sqlite(&logs_path, &logs_migrator, &mut logs_init),
         );
         if state.is_err() || logs.is_err() {
             for pool in [state.as_ref().ok(), logs.as_ref().ok()].into_iter().flatten() {
@@ -192,10 +205,20 @@ impl StateRuntime {
             };
         let thread_updated_at_millis = thread_updated_at_millis.unwrap_or(0);
         let thread_recency_at_millis = thread_recency_at_millis.unwrap_or(0);
+        let queue_pool = match thread_queues::open_queue_pool(&codex_home, &pool).await {
+            Ok(queues) => queues,
+            Err(err) => {
+                close_sqlite_pools(&[pool.as_ref(), &logs_pool]).await;
+                return Err(err);
+            }
+        };
+        state_init.backups.extend(logs_init.backups);
         let runtime = Arc::new(Self {
+            resumed_backups: state_init.backups,
             pool,
             input_receipts_pool: Default::default(),
             logs_pool,
+            queue_pool,
             deleted_thread_log_cleanup: Default::default(),
             closing: Default::default(),
             codex_home,
@@ -205,6 +228,11 @@ impl StateRuntime {
         });
         runtime.schedule_deleted_thread_log_cleanup();
         Ok(runtime)
+    }
+
+    /// Quarantines completed on restart, including any moves made before the interruption.
+    pub fn resumed_backups(&self) -> &[RuntimeDbBackup] {
+        &self.resumed_backups
     }
 
     /// Return the configured Codex home directory for this runtime.
@@ -227,6 +255,7 @@ impl StateRuntime {
         if let Some(pool) = self.input_receipts_pool.get_or_init(|| async { None }).await {
             pool.close().await;
         }
+        self.queue_pool.close().await;
         self.logs_pool.close().await;
         self.pool.close().await;
     }
@@ -236,7 +265,7 @@ async fn run_owned_initialization<T, Fut>(
     home: PathBuf,
     database: Option<&Path>,
     operation: &'static str,
-    initialize: impl FnOnce(PathBuf) -> Fut + Send + 'static,
+    initialize: impl FnOnce(PathBuf, recovery::Initialization) -> Fut + Send + 'static,
 ) -> anyhow::Result<T>
 where
     T: Send + 'static,
@@ -251,8 +280,7 @@ where
     // The owned task retains exclusion through pool cleanup even if its
     // caller stops waiting during a migration.
     tokio::spawn(async move {
-        let _owners = owners;
-        initialize(home).await
+        initialize(home, recovery::Initialization::new(owners)).await
     })
     .await?
 }

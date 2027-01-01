@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use std::time::SystemTime;
 
-const COMMAND_EDITS: &str = "command_edits";
+use super::super::COMMAND_EDITS;
 
 /// A command's rollout item records what ran, not which files actually changed.
 /// Keep just the changed endpoint identities, never their bodies or the whole inventory.
@@ -39,10 +39,18 @@ pub(crate) async fn save_command_edits(
         return;
     }
     let judgement = crate::tools::runs::judge(session, moves.iter().map(|(edit, ..)| edit.clone()).collect()).await;
-    let covered = moves.into_iter().filter_map(|(old, path, hash)| {
-        (!judgement.not_run.iter().any(|open| open.edit.path == old.path)).then_some((path, Some(hash)))
-    });
-    super::super::work(turn).record_runs(covered.collect(), Default::default());
+    let work = super::super::work(turn);
+    let moves = moves.into_iter().map(|(old, path, hash)| (old.path, (path, hash))).collect::<std::collections::BTreeMap<_, _>>();
+    let contents = moves.values().map(|(path, hash)| (path.clone(), Some(hash.clone()))).collect();
+    let prior = moves.iter().map(|(path, (_, hash))| (path.clone(), Some(hash.clone()))).collect();
+    let prior = work.record_runs(&prior, &Default::default(), judgement.outcomes, |_| true);
+    let outcomes = prior.outcomes.into_iter().filter_map(|mut run| {
+        let (destination, _) = moves.get(&run.path)?;
+        run.linked_path.get_or_insert(run.path);
+        run.path = destination.clone();
+        Some(run)
+    }).collect();
+    work.record_runs(&contents, &Default::default(), outcomes, |_| true);
 }
 
 /// Find the last saved inventory and only the unrecorded suffix to replay. The

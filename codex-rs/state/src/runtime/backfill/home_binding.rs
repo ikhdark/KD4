@@ -4,7 +4,12 @@ use std::path::Path;
 
 use super::super::*;
 
-const BOUND_TO_OTHER_HOME: &str = "state database is already bound to rollout home";
+fn bound_to_other_home(bound: &str) -> String {
+    format!(
+        "state database is already bound to rollout home {bound}; {} beside it has the same binding and the queued prompts, so a new state database takes it over again",
+        crate::runtime::thread_queues::QUEUE_DATABASE,
+    )
+}
 
 impl StateRuntime {
     /// Bind this database to one canonical rollout home. A separate SQLite
@@ -22,7 +27,7 @@ impl StateRuntime {
             .fetch_one(self.pool.as_ref())
             .await?
         {
-            anyhow::ensure!(bound == root, "{BOUND_TO_OTHER_HOME} {bound}");
+            anyhow::ensure!(bound == root, bound_to_other_home(&bound));
             return Ok(());
         }
 
@@ -31,7 +36,7 @@ impl StateRuntime {
             .fetch_one(&mut *tx)
             .await?
         {
-            anyhow::ensure!(bound == root, "{BOUND_TO_OTHER_HOME} {bound}");
+            anyhow::ensure!(bound == root, bound_to_other_home(&bound));
             tx.commit().await?;
             return Ok(());
         }

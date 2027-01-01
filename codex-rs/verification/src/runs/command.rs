@@ -2,17 +2,19 @@
 
 use codex_utils_pty::ProcessDetails;
 use codex_utils_pty::StartedProgram;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
 use super::End;
+use crate::ledger::ExpectedCase;
 use super::launch::Launch;
 use super::launch::Surroundings;
 use super::output::Printed;
 use super::reader;
+use super::visit::Target;
 use super::visit::Visitor;
 
 /// Windows sets the start of a process by a clock that is this coarse.
@@ -34,9 +36,9 @@ pub(super) struct Process {
     pub(super) end: Option<(SystemTime, i32)>,
     /// The ports that it was seen to listen on.
     pub(super) ports: BTreeSet<u16>,
-    /// When somebody was last seen to connect to one of them.
-    pub(super) reached_at: Option<SystemTime>,
-    pub(super) asked: Option<Asked>,
+    /// Outgoing client PID and listener port, never a process-wide last connection.
+    pub(super) connected: BTreeMap<(u32, u16), SystemTime>,
+    pub(super) asked: Vec<Arc<Asked>>,
     /// Where it went has been followed.
     pub(super) is_followed: bool,
 }
@@ -44,11 +46,24 @@ pub(super) struct Process {
 /// Something used a program while it ran.
 #[derive(Clone, Debug)]
 pub(super) struct Asked {
-    /// By a program that reads the answer.
+    pub(super) occurrence: u64,
+    /// Index of the actual listener in this command, even for a wrapping project server.
+    pub(super) listener: usize,
+    pub(super) by: Visitor,
+    pub(super) target: Target,
+    /// Keep both bounds. An edit during a client operation cannot be assumed to have loaded.
+    pub(super) started: SystemTime,
     pub(super) at: SystemTime,
-    /// By one that also runs the code of a page.
-    pub(super) browser_at: Option<SystemTime>,
     pub(super) response: Response,
+    /// The files of the requested page, by canonical path and exact revision. None if the address
+    /// does not name a file.
+    pub(super) served: Option<BTreeMap<String, String>>,
+}
+
+impl Asked {
+    pub(super) fn got(&self, key: &str) -> bool {
+        self.served.as_ref().is_some_and(|served| served.contains_key(key))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,12 +81,16 @@ pub(super) enum Outcome {
     Failed(i32),
     /// Its reader had seen enough and closed the output.
     Cut,
+    /// The registered workload has no complete terminal receipt yet.
+    Unproven,
     /// It still runs, or somebody stopped it.
     Open,
 }
 
 #[derive(Clone)]
 pub(super) struct Command {
+    pub(super) occurrence: u64,
+    pub(super) environment_sha256: String,
     pub(super) call: Option<String>,
     pub(super) at: SystemTime,
     pub(super) surroundings: Arc<Surroundings>,
@@ -79,8 +98,9 @@ pub(super) struct Command {
     programs: Option<Programs>,
     pub(super) processes: Vec<Process>,
     pub(super) end: Option<(SystemTime, End)>,
-    /// Beside zero, the exit code that is its right result.
-    expected: i32,
+    /// An expectation belongs only to the root of the registered workload.
+    pub(super) workload: Option<ExpectedCase>,
+    pub(super) expected: i32,
     pub(super) printed: Printed,
     /// When output of its programs last reached the model.
     pub(super) printed_at: Option<SystemTime>,
@@ -89,7 +109,7 @@ pub(super) struct Command {
     /// The model sent something to its programs.
     pub(super) got_input: bool,
     /// Files that it wrote with the code of an edited file inside: the key of that one, and the file.
-    pub(super) wholes: Vec<(String, PathBuf)>,
+    pub(super) wholes: Vec<(String, super::copies::Staged)>,
 }
 
 impl Process {
@@ -100,8 +120,8 @@ impl Process {
             launch: Arc::new(launch),
             end: None,
             ports: BTreeSet::new(),
-            reached_at: None,
-            asked: None,
+            connected: BTreeMap::new(),
+            asked: Vec::new(),
             is_followed: false,
         }
     }
@@ -115,21 +135,20 @@ impl Process {
     pub(super) fn lived_at(&self, time: SystemTime) -> bool {
         self.details.started <= time + CLOCK_STEP && self.end.is_none_or(|(ended, _)| time <= ended + CLOCK_STEP)
     }
-
-    fn is_shell(&self) -> bool {
-        self.launch.shell.is_some()
-    }
 }
 
 impl Command {
     pub(super) fn new(call: Option<String>, surroundings: Surroundings) -> Self {
         Self {
+            occurrence: super::next_occurrence(),
+            environment_sha256: super::environment_sha256(&surroundings),
             call,
             at: SystemTime::now(),
             surroundings: Arc::new(surroundings),
             programs: None,
             processes: Vec::new(),
             end: None,
+            workload: None,
             expected: 0,
             printed: Printed::default(),
             printed_at: None,
@@ -189,33 +208,31 @@ impl Command {
         std::iter::successors(self.processes[index].parent, |index| self.processes[*index].parent)
     }
 
-    /// Something used this program, and with it everything that keeps it running.
-    pub(super) fn is_asked(&mut self, server: usize, by: Visitor, at: SystemTime, response: Response) {
-        let all = std::iter::once(server).chain(self.ancestors(server)).collect::<Vec<_>>();
-        for index in all {
-            let process = &mut self.processes[index];
-            if process.is_shell() {
-                break;
-            }
-            let at = at.max(process.details.started);
-            let before = process.asked.as_ref().and_then(|asked| asked.browser_at);
-            let browser_at = if by == Visitor::Browser { Some(at) } else { before };
-            let response = match response {
-                Response::ReturnedToParent if index != server => Response::Used,
-                other => other,
-            };
-            process.asked = Some(Asked { at, browser_at, response });
-        }
-    }
-
     pub(super) fn outcome(&self, process: &Process) -> Outcome {
+        let root = self.processes.first().is_some_and(|first| std::ptr::eq(first, process));
+        if self.workload.is_some() {
+            match self.end {
+                None | Some((_, End::Stopped)) => return Outcome::Unproven,
+                Some((_, End::Failed(code))) if root => return Outcome::Failed(code),
+                Some((_, End::Passed)) if root => return match process.end {
+                    Some((_, code)) if code == self.expected => Outcome::Passed,
+                    Some((_, code)) => Outcome::Failed(code),
+                    None => Outcome::Unproven,
+                },
+                Some((_, End::Passed | End::Failed(_))) => {}
+            }
+        }
         let Some((at, code)) = process.end else { return Outcome::Open };
+        // Windows can report the exit before the host publishes the case expectation.
+        if root && self.end.is_none() {
+            return Outcome::Unproven;
+        }
         // KD4 stops all programs of a command at once.
         let root_end = self.processes.first().and_then(|root| root.end);
         let is_stopped = matches!(self.end, Some((_, End::Stopped))) && root_end.is_some_and(|(root, _)| root <= at + CLOCK_STEP);
         match code {
             code if STOPPED.contains(&code) || (code == 1 && is_stopped) => Outcome::Open,
-            code if code == 0 || code == self.expected => Outcome::Passed,
+            0 => Outcome::Passed,
             code if code == PYTHON_CUT && codex_shell_command::launch::is_python_launcher(
                 &codex_shell_command::launch::program_name(&process.details.image.to_string_lossy())
             ) || self.printed.is_cut => Outcome::Cut,

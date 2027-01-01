@@ -41,7 +41,8 @@ pub enum OtelExporterKind {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OtelConfigToml {
-    /// Log user prompt in traces
+    /// Include prompt text in the `codex.user_prompt` log event (default: false).
+    /// The corresponding trace event records prompt length and input counts, not text.
     pub log_user_prompt: Option<bool>,
 
     /// Mark traces with environment (dev, staging, prod, test). Defaults to dev.

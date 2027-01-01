@@ -142,9 +142,6 @@ function installPatchHunks({hunkHeader, sectionList}) {
         const preservation = preservationMap(original, current, captured);
         if (preservation) view.preservation = preservation;
       }
-      // Bind only after all fields are final: the display and store recipes
-      // intentionally opt out when a caller modifies the view.
-      if (!view.complete) registerCommandEvidence.boundReviewDisplay(view);
     }
     return view;
   };

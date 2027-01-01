@@ -209,72 +209,39 @@ function Get-VerifiedFileHashObservation {
     }
 }
 
-function Get-LocalPublishCargoConfigPaths {
-    param([string]$CodexRs)
+function Get-LocalPublishCargoConfig {
+    param([string]$CodexRs, [string]$ConfigPath, [switch]$VerifySelection,
+        [System.Collections.Generic.List[string]]$TargetSelection)
 
-    for ($directory = [IO.Path]::GetFullPath($CodexRs); $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
-        Join-Path $directory ".cargo/config"
-        Join-Path $directory ".cargo/config.toml"
+    # Only the source publisher needs Python. Read the same active files and
+    # included bytes as the build owner; leave standalone installation alone.
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $arguments = @("-I", "-B", (Join-Path $PSScriptRoot "../build/cargo_config.py"))
+    if ($ConfigPath) { $arguments += $ConfigPath }
+    $probe = Invoke-CodexPublishProbe -Executable $python -Arguments $arguments -WorkingDirectory $CodexRs
+    if ($probe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($probe.Stdout)) {
+        throw "Could not read Cargo configuration for publication: $($probe.Stderr)"
     }
-    $cargoHome = if ($env:CARGO_HOME) {
-        if ([IO.Path]::IsPathRooted($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $CodexRs $env:CARGO_HOME }
-    }
-    elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" }
-    if ($cargoHome) {
-        Join-Path $cargoHome "config"
-        Join-Path $cargoHome "config.toml"
-    }
-}
-
-function Add-LocalPublishCargoConfigFingerprint {
-    param([string]$Path, [System.Collections.Specialized.OrderedDictionary]$Configs, [switch]$Optional,
-        [switch]$VerifySelection, [System.Collections.Generic.List[string]]$TargetSelection)
-
-    $pathKey = [IO.Path]::GetFullPath($Path)
-    if ($Configs.Contains($pathKey)) { return }
-    if (-not [IO.File]::Exists($pathKey)) {
-        if (-not $Optional -or [IO.Directory]::Exists($pathKey)) {
-            throw "Missing or invalid Cargo configuration input: $pathKey"
+    $configs = [ordered]@{}
+    $graph = ConvertFrom-Json -InputObject $probe.Stdout
+    foreach ($layer in $graph.layers) {
+        $path = $layer.path
+        $digest = if ($null -eq $layer.sha256) { "<missing>" } else { $layer.sha256 }
+        if ($configs.Contains($path) -and $configs[$path] -cne $digest) {
+            throw "Cargo configuration changed while reading $path."
         }
-        $Configs[$pathKey] = "<missing>"
-        return
-    }
-
-    # Resolve include paths from the exact bytes being fingerprinted. Reject
-    # unsupported spellings rather than silently omitting an input.
-    $bytes = [IO.File]::ReadAllBytes($pathKey)
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try { $Configs[$pathKey] = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant() }
-    finally { $sha256.Dispose() }
-    $contents = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xfeff)
-    $contents = $contents -creplace '(?m)^[ \t]*#[^\r\n]*', ''
-    $key = '[ \t]*(?:include|"include"|''include'')'
-    $pathValue = '(?:"(?<path>[^"\\\r\n]+)"|''(?<path>[^''\r\n]+)'')'
-    $record = '\{\s*path\s*=\s*' + $pathValue + '(?:\s*,\s*optional\s*=\s*(?<optional>true|false))?\s*\}'
-    $item = '(?:' + $pathValue + '|' + $record + ')'
-    $gap = '(?:[ \t\r\n]|#[^\r\n]*)*'
-    $assignment = '(?m)^' + $key + '[ \t]*=[ \t]*(?<items>' + $pathValue +
-        '|\[' + $gap + '(?:' + $item + '(?:' + $gap + ',' + $gap + $item + ')*' + $gap + ',?' + $gap + ')?\])' +
-        '[ \t]*(?:#[^\r\n]*)?\r?$'
-    $declarations = [regex]::Matches($contents, '(?m)^' + $key + '(?=[ \t]*[=.])')
-    $includeEntries = [regex]::Matches($contents, $assignment)
-    if ($declarations.Count -ne $includeEntries.Count -or $contents -cmatch '\\[uU][0-9a-fA-F]') {
-        throw "Cannot establish the Cargo configuration include graph at $pathKey."
-    }
-    if ($VerifySelection) { Add-PublishCargoConfigSelection -Path $pathKey -Contents $contents -TargetSelection $TargetSelection }
-    foreach ($include in $includeEntries) {
-        # Strip comments without interpreting '#' inside a path string.
-        $items = [regex]::Replace($include.Groups["items"].Value, '"[^"\r\n]*"|''[^''\r\n]*''|#[^\r\n]*',
-            { param($token) if ($token.Value.StartsWith("#")) { "" } else { $token.Value } })
-        foreach ($entry in [regex]::Matches($items, '(?:' + $record + '|' + $pathValue + ')')) {
-            $includePath = $entry.Groups["path"].Value
-            if (-not [IO.Path]::IsPathRooted($includePath)) {
-                $includePath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($pathKey), $includePath)
+        $configs[$path] = $digest
+        if ($VerifySelection -and $layer.hasRustc -and -not ($env:RUSTC -or $env:CARGO_BUILD_RUSTC)) {
+            throw "Cargo config build.rustc requires an explicit RUSTC or CARGO_BUILD_RUSTC for publisher compiler proof. Config: $path"
+        }
+        if ($null -ne $TargetSelection -and $null -ne $layer.targets) {
+            if ($layer.targets.Count -ne 1 -or $layer.targets[0] -cnotin @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")) {
+                throw "Unsupported Cargo config build.target in $path. Publisher requires one literal Windows MSVC target."
             }
-            Add-LocalPublishCargoConfigFingerprint -Path $includePath -Configs $Configs -Optional:($entry.Groups["optional"].Value -ceq "true") `
-                -VerifySelection:$VerifySelection -TargetSelection $TargetSelection
+            $TargetSelection.Add($layer.targets[0])
         }
     }
+    return $configs
 }
 
 function Get-LocalPublishCompilerPath {
@@ -284,46 +251,10 @@ function Get-LocalPublishCompilerPath {
     return $command.Path
 }
 
-function Add-PublishCargoConfigSelection {
-    param([string]$Path, [string]$Contents, [System.Collections.Generic.List[string]]$TargetSelection)
+function Invoke-LocalPublishRustProbe {
+    param([string]$Executable, [string[]]$Arguments)
 
-    # Track literal Windows target declarations from the same configuration
-    # graph used in the build receipt. Decline differing declarations rather
-    # than guess at precedence between configs/includes; Cargo can merge arrays.
-    $build = '(?:build|"build"|''build'')'
-    $table = '(?m)^[ \t]*\[[ \t]*' + $build + '[ \t]*\](?<body>(?s:.*?))(?=^[ \t]*\[[^\r\n\]]+\][ \t]*(?:#[^\r\n]*)?\r?$|\z)'
-    $inline = '(?m)^[ \t]*' + $build + '[ \t]*=[ \t]*\{(?<body>[^\r\n]*)\}'
-    foreach ($name in @("target", "rustc")) {
-        if ($name -eq "target" -and $null -eq $TargetSelection) { continue }
-        $member = '(?:' + $name + '|"'+ $name + '"|''' + $name + ''')[ \t]*=[ \t]*'
-        $values = [System.Collections.Generic.List[string]]::new()
-        foreach ($match in [regex]::Matches($Contents, '(?m)^[ \t]*' + $build + '[ \t]*\.[ \t]*' + $member + '(?<value>[^\r\n#]*)')) {
-            $values.Add($match.Groups["value"].Value.Trim())
-        }
-        foreach ($tableMatch in [regex]::Matches($Contents, $table)) {
-            foreach ($match in [regex]::Matches($tableMatch.Groups["body"].Value, '(?m)^[ \t]*' + $member + '(?<value>[^\r\n#]*)')) {
-                $values.Add($match.Groups["value"].Value.Trim())
-            }
-        }
-        foreach ($inlineMatch in [regex]::Matches($Contents, $inline)) {
-            foreach ($match in [regex]::Matches($inlineMatch.Groups["body"].Value, '(?:^|,)[ \t]*' + $member + '(?<value>\[[^\]\r\n]*\]|[^,\r\n]+)')) {
-                $values.Add($match.Groups["value"].Value.Trim())
-            }
-        }
-        if ($values.Count -gt 0 -and $name -eq "rustc" -and -not ($env:RUSTC -or $env:CARGO_BUILD_RUSTC)) {
-            throw "Cargo config build.rustc requires an explicit RUSTC or CARGO_BUILD_RUSTC for publisher compiler proof. Config: $Path"
-        }
-        if ($name -eq "target") {
-            $literal = '(?:"(?<triple>x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)"|''(?<triple>x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)'')'
-            foreach ($value in $values) {
-                $match = [regex]::Match($value, '^(?:' + $literal + '|\[\s*' + $literal + '\s*,?\s*\])$')
-                if (-not $match.Success) {
-                    throw "Unsupported Cargo config build.target in $Path. Publisher requires one literal Windows MSVC target."
-                }
-                $TargetSelection.Add($match.Groups["triple"].Value)
-            }
-        }
-    }
+    return Invoke-CodexPublishProbe -Executable $Executable -Arguments $Arguments -EnvironmentOverrides @{ RUSTUP_AUTO_INSTALL = "0" }
 }
 
 function Resolve-PublishCargoConfigTarget {
@@ -352,7 +283,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
     $codexRs = Join-Path $RepoRoot "codex-rs"
     $identity = [ordered]@{
         schemaVersion = 7
-        command = "cargo build -p codex-cli -p codex-code-mode-host --profile <profile>"
+        command = "cargo build --locked -p codex-cli -p codex-code-mode-host --profile <profile>"
         searchCommand = "cargo build --locked --manifest-path third_party/ripgrep/Cargo.toml --bin rg --release"
         noSccache = [bool]$NoSccache
         cargo = $null
@@ -389,7 +320,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
             if (-not $commandPath) {
                 throw "Could not resolve local publish tool: $($tool.Name)"
             }
-            $probe = Invoke-CodexPublishProbe -Executable $commandPath -Arguments $tool.Arguments
+            $probe = Invoke-LocalPublishRustProbe -Executable $commandPath -Arguments $tool.Arguments
             if ($probe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($probe.Stdout)) {
                 throw "Could not identify local publish tool $($tool.Name): $($probe.Stderr)"
             }
@@ -458,7 +389,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
             if ($linkerPath -and $selected["path"] -eq $linkerPath) {
                 # Just may have populated the override itself. Keep the version
                 # probe: a Scoop shim can stay byte-identical while LLVM changes.
-                $probe = Invoke-CodexPublishProbe -Executable $selected.path -Arguments @("--version")
+                $probe = Invoke-LocalPublishRustProbe -Executable $selected.path -Arguments @("--version")
                 if ($probe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($probe.Stdout)) {
                     throw "Could not identify local publish linker: $($probe.Stderr)"
                 }
@@ -530,10 +461,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
     }
     # Follow Cargo's include graph from the same discovery roots as the child.
     $targetSelection = if ($null -eq $env:CARGO_BUILD_TARGET -and $Profile -ne "pgo") { ,([System.Collections.Generic.List[string]]::new()) }
-    foreach ($configPath in (Get-LocalPublishCargoConfigPaths -CodexRs $codexRs)) {
-        Add-LocalPublishCargoConfigFingerprint -Path $configPath -Configs $identity.cargoConfig -Optional `
-            -VerifySelection -TargetSelection $targetSelection
-    }
+    $identity.cargoConfig = Get-LocalPublishCargoConfig -CodexRs $codexRs -VerifySelection -TargetSelection $targetSelection
     if ($null -ne $targetSelection -and
         (Resolve-PublishCargoConfigTarget -TargetSelection $targetSelection) -cne (Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile $Profile)) {
         throw "Cargo config build.target changed while preparing publication; rerun publish."
@@ -806,10 +734,7 @@ function Get-LocalPublishBuildTarget {
             $cacheKey = "config-target:$RepoRoot"
             if (-not $script:LocalPublishBuildTargetCache.ContainsKey($cacheKey)) {
                 $targets = [System.Collections.Generic.List[string]]::new()
-                $configs = [ordered]@{}
-                foreach ($path in (Get-LocalPublishCargoConfigPaths -CodexRs (Join-Path $RepoRoot "codex-rs"))) {
-                    Add-LocalPublishCargoConfigFingerprint -Path $path -Configs $configs -Optional -VerifySelection -TargetSelection $targets
-                }
+                $null = Get-LocalPublishCargoConfig -CodexRs (Join-Path $RepoRoot "codex-rs") -VerifySelection -TargetSelection $targets
                 $script:LocalPublishBuildTargetCache[$cacheKey] = Resolve-PublishCargoConfigTarget -TargetSelection $targets
             }
             return $script:LocalPublishBuildTargetCache[$cacheKey]
@@ -930,252 +855,11 @@ function Format-UtcTimestamp {
 }
 
 
-function Add-PublishProbeSupportType {
-    if (([System.Management.Automation.PSTypeName]'CodexPublisher.BoundedProcess').Type) {
-        return
-    }
-
-    Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Collections;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using Microsoft.Win32.SafeHandles;
-
-namespace CodexPublisher
-{
-    public sealed class UnconfirmedProbeCleanup : InvalidOperationException
-    {
-        public UnconfirmedProbeCleanup(string message) : base(message) { }
-    }
-
-    public static class BoundedProcess
-    {
-        // Assign the job at creation: no child can run (or survive interruption)
-        // outside the job between CreateProcess and a later manual assignment.
-        private const int JobList = 0x0002000D;
-        private const int HandleList = 0x00020002;
-        private const uint ExtendedStartupInfo = 0x00080000;
-        private const uint NoWindow = 0x08000000;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecurityAttributes
-        {
-            public int Length;
-            public IntPtr SecurityDescriptor;
-            public int InheritHandle;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StartupInfo
-        {
-            public int Size;
-            public IntPtr Reserved, Desktop, Title;
-            public uint X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute, Flags;
-            public ushort ShowWindow, ReservedSize;
-            public IntPtr ReservedData, Stdin, Stdout, Stderr;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StartupInfoEx
-        {
-            public StartupInfo Info;
-            public IntPtr Attributes;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ProcessInformation
-        {
-            public IntPtr Process, Thread;
-            public uint ProcessId, ThreadId;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BasicAccounting
-        {
-            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
-            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, IntPtr info, uint length);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool QueryInformationJobObject(SafeFileHandle job, int infoClass, out BasicAccounting info, uint length, IntPtr returnLength);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
-        [DllImport("kernel32.dll")]
-        private static extern void DeleteProcThreadAttributeList(IntPtr list);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes sa, uint creation, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern bool CreateProcessW(string executable, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string workingDirectory, ref StartupInfoEx startup, out ProcessInformation process);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
-
-        private static void Check(bool ok)
-        {
-            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-
-        private static void CheckJobStatus(bool ok)
-        {
-            if (!ok)
-                throw new UnconfirmedProbeCleanup("Could not confirm the Codex publisher probe job state: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
-        }
-
-        private static bool IsEmpty(SafeFileHandle job)
-        {
-            BasicAccounting info;
-            CheckJobStatus(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(BasicAccounting)), IntPtr.Zero));
-            return info.ActiveProcesses == 0;
-        }
-
-        private static void SetAttribute(IntPtr list, int attribute, IntPtr value, int size)
-        {
-            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(attribute), value, new IntPtr(size), IntPtr.Zero, IntPtr.Zero));
-        }
-
-        private static string QuoteArgument(string argument)
-        {
-            // Windows argv rules include backslashes before quotes and before
-            // the closing quote, e.g. for paths that end in a separator.
-            var quoted = new StringBuilder("\"");
-            int slashes = 0;
-            foreach (char c in argument)
-            {
-                if (c == '\\') { ++slashes; continue; }
-                quoted.Append('\\', c == '"' ? 2 * slashes + 1 : slashes);
-                quoted.Append(c);
-                slashes = 0;
-            }
-            return quoted.Append('\\', 2 * slashes).Append('"').ToString();
-        }
-
-        public static int Run(string executable, string[] arguments, string workingDirectory, string output, string error, IDictionary overrides, int timeoutMilliseconds)
-        {
-            var sa = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = 1 };
-            using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
-            using (var stdout = CreateFileW(output, 0x40000000, 1, ref sa, 5, 0x80, IntPtr.Zero))
-            using (var stderr = CreateFileW(error, 0x40000000, 1, ref sa, 5, 0x80, IntPtr.Zero))
-            using (var nul = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0x80, IntPtr.Zero))
-            {
-                Check(!job.IsInvalid && !stdout.IsInvalid && !stderr.IsInvalid && !nul.IsInvalid);
-                return RunInJob(job, stdout, stderr, nul, executable, arguments, workingDirectory, overrides, timeoutMilliseconds);
-            }
-        }
-
-        private static int RunInJob(SafeFileHandle job, SafeFileHandle stdout, SafeFileHandle stderr, SafeFileHandle nul, string executable, string[] arguments, string workingDirectory, IDictionary overrides, int timeoutMilliseconds)
-        {
-            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Keep all other limits unset.
-            // A 64-bit OS can also run the 32-bit PowerShell host.
-            int limitsSize = IntPtr.Size == 8 ? 144 : 112;
-            var limits = new byte[limitsSize];
-            limits[17] = 0x20; // BasicLimitInformation.LimitFlags = KILL_ON_JOB_CLOSE (0x2000).
-            IntPtr bytes = IntPtr.Zero;
-            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
-            Check(bytes != IntPtr.Zero);
-            IntPtr attributes = Marshal.AllocHGlobal(bytes);
-            IntPtr handles = IntPtr.Zero;
-            IntPtr jobHandle = IntPtr.Zero;
-            IntPtr limitBuffer = IntPtr.Zero;
-            IntPtr environment = IntPtr.Zero;
-            bool initialized = false;
-            try
-            {
-                limitBuffer = Marshal.AllocHGlobal(limitsSize);
-                Marshal.Copy(limits, 0, limitBuffer, limitsSize);
-                Check(SetInformationJobObject(job, 9, limitBuffer, (uint)limitsSize));
-                Check(InitializeProcThreadAttributeList(attributes, 2, 0, ref bytes));
-                initialized = true;
-                handles = Marshal.AllocHGlobal(3 * IntPtr.Size);
-                jobHandle = Marshal.AllocHGlobal(IntPtr.Size);
-                Marshal.WriteIntPtr(handles, stdout.DangerousGetHandle());
-                Marshal.WriteIntPtr(handles, IntPtr.Size, stderr.DangerousGetHandle());
-                Marshal.WriteIntPtr(handles, 2 * IntPtr.Size, nul.DangerousGetHandle());
-                Marshal.WriteIntPtr(jobHandle, job.DangerousGetHandle());
-                SetAttribute(attributes, HandleList, handles, 3 * IntPtr.Size);
-                SetAttribute(attributes, JobList, jobHandle, IntPtr.Size);
-
-                var startup = new StartupInfoEx { Attributes = attributes };
-                startup.Info.Size = Marshal.SizeOf(typeof(StartupInfoEx));
-                startup.Info.Flags = 0x100; // STARTF_USESTDHANDLES.
-                startup.Info.Stdin = nul.DangerousGetHandle();
-                startup.Info.Stdout = stdout.DangerousGetHandle();
-                startup.Info.Stderr = stderr.DangerousGetHandle();
-                var command = new StringBuilder(QuoteArgument(executable));
-                foreach (string argument in arguments) command.Append(' ').Append(QuoteArgument(argument));
-
-                if (overrides != null && overrides.Count > 0)
-                {
-                    var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
-                        variables[(string)entry.Key] = (string)entry.Value;
-                    foreach (DictionaryEntry entry in overrides)
-                        variables[(string)entry.Key] = (string)entry.Value;
-                    var block = new StringBuilder();
-                    foreach (var entry in variables)
-                        block.Append(entry.Key).Append('=').Append(entry.Value).Append('\0');
-                    block.Append('\0');
-                    environment = Marshal.StringToHGlobalUni(block.ToString());
-                }
-                ProcessInformation child;
-                var timer = Stopwatch.StartNew();
-                Check(CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, ExtendedStartupInfo | NoWindow | 0x400, environment, workingDirectory, ref startup, out child));
-                using (var process = new SafeFileHandle(child.Process, true))
-                using (var thread = new SafeFileHandle(child.Thread, true))
-                {
-                    do
-                    {
-                        if (IsEmpty(job))
-                        {
-                            uint code;
-                            Check(GetExitCodeProcess(process, out code));
-                            return unchecked((int)code);
-                        }
-                        Thread.Sleep(20);
-                    } while (timer.ElapsedMilliseconds < timeoutMilliseconds);
-
-                    CheckJobStatus(TerminateJobObject(job, 1));
-                    timer.Restart();
-                    while (!IsEmpty(job))
-                    {
-                        if (timer.ElapsedMilliseconds >= 5000)
-                            throw new UnconfirmedProbeCleanup("Could not confirm termination of the Codex publisher probe tree: " + executable);
-                        Thread.Sleep(20);
-                    }
-                    throw new TimeoutException("Codex publisher probe exceeded " + timeoutMilliseconds + " ms: " + executable);
-                }
-            }
-            finally
-            {
-                if (initialized) DeleteProcThreadAttributeList(attributes);
-                Marshal.FreeHGlobal(attributes);
-                Marshal.FreeHGlobal(handles);
-                Marshal.FreeHGlobal(jobHandle);
-                Marshal.FreeHGlobal(limitBuffer);
-                Marshal.FreeHGlobal(environment);
-            }
-        }
-    }
-}
-'@
-}
-
 function Invoke-CodexPublishProbe {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
         [int]$TimeoutMilliseconds = 30000, [hashtable]$EnvironmentOverrides)
 
-    Add-PublishProbeSupportType
+    Add-BoundedProcessSupportType
     if (-not $WorkingDirectory) { $WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath }
     $stdoutPath = $null
     $stderrPath = $null
@@ -3566,7 +3250,7 @@ function Get-CargoLockPackageVersion {
 
 function Get-WindowsRustyV8Target {
     try {
-        $probe = Invoke-CodexPublishProbe -Executable (Get-LocalPublishCompilerPath) -Arguments @("-Vv")
+        $probe = Invoke-LocalPublishRustProbe -Executable (Get-LocalPublishCompilerPath) -Arguments @("-Vv")
         $rustcVersion = $probe.Stdout -split "\r?\n"
         if ($probe.ExitCode -eq 0) {
             foreach ($line in $rustcVersion) {
@@ -4002,34 +3686,24 @@ function Get-LocalPublishCargoObservation {
             $environment[$entry.Name] = $entry.Value
         }
     }
-    $configs = [ordered]@{}
-    $directories = @()
-    for ($directory = $CodexRs; $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
-        $directories += $directory
-    }
-    foreach ($path in (Get-LocalPublishCargoConfigPaths -CodexRs $CodexRs)) {
-        Add-LocalPublishCargoConfigFingerprint -Path $path -Configs $configs -Optional
-    }
+    $configs = Get-LocalPublishCargoConfig -CodexRs $CodexRs -ConfigPath $ConfigPath
     foreach ($key in @($configs.Keys)) {
         if ($configs[$key] -ceq "<missing>") { $configs.Remove($key) }
     }
-    foreach ($directory in $directories) {
+    for ($directory = $CodexRs; $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
         foreach ($name in @("rust-toolchain", "rust-toolchain.toml")) {
             $path = Join-Path $directory $name
             if (Test-Path -LiteralPath $path -PathType Leaf) { $configs[$path] = Get-FileSha256 -Path $path }
         }
     }
-    if ($ConfigPath) {
-        Add-LocalPublishCargoConfigFingerprint -Path $ConfigPath -Configs $configs
-    }
     $compiler = Get-LocalPublishCompilerPath
     $oldErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $rustcProbe = Invoke-CodexPublishProbe -Executable $compiler -Arguments @("-Vv")
+        $rustcProbe = Invoke-LocalPublishRustProbe -Executable $compiler -Arguments @("-Vv")
         $rustc = $rustcProbe.Stdout.Trim()
         if ($rustcProbe.ExitCode -ne 0 -or -not $rustc) { throw "Could not identify the local publish compiler: $compiler" }
-        $cargoProbe = Invoke-CodexPublishProbe -Executable $CommandArgs[0] -Arguments @("--version", "--verbose")
+        $cargoProbe = Invoke-LocalPublishRustProbe -Executable $CommandArgs[0] -Arguments @("--version", "--verbose")
         $cargoVersion = $cargoProbe.Stdout.Trim()
         if ($cargoProbe.ExitCode -ne 0 -or -not $cargoVersion) { throw "Could not identify the local publish Cargo." }
         $linkers = [ordered]@{}
@@ -4042,7 +3716,7 @@ function Get-LocalPublishCargoObservation {
             if (-not $environment[$name]) { continue }
             $selected = Get-LocalPublishToolFileIdentity -Command $environment[$name]
             if ($triple -eq $target -and $selected["path"]) {
-                $probe = Invoke-CodexPublishProbe -Executable $selected.path -Arguments @("--version")
+                $probe = Invoke-LocalPublishRustProbe -Executable $selected.path -Arguments @("--version")
                 $selected["version"] = if ($probe.ExitCode -eq 0) { $probe.Stdout.Trim() }
             }
             $linkers[$name] = $selected
@@ -4093,10 +3767,7 @@ function Invoke-CodexBuild {
     $explicitTarget = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile $Profile
     if ($DryRun) {
         # Live builds check the complete config graph in the prebuild snapshot.
-        $configs = [ordered]@{}
-        foreach ($path in (Get-LocalPublishCargoConfigPaths -CodexRs (Join-Path $RepoRoot "codex-rs"))) {
-            Add-LocalPublishCargoConfigFingerprint -Path $path -Configs $configs -Optional -VerifySelection
-        }
+        $null = Get-LocalPublishCargoConfig -CodexRs (Join-Path $RepoRoot "codex-rs") -VerifySelection
     }
     $cargoConfigArgs = @()
     $publishCargoConfigPath = $null

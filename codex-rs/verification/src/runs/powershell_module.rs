@@ -1,7 +1,11 @@
 //! Owns which functions a PowerShell file defines. Loading such a file runs none of them.
 
+use std::cell::OnceCell;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use super::names;
 
@@ -17,11 +21,12 @@ pub(super) struct Module {
     pub(super) file: PathBuf,
     /// In lower case.
     text: String,
+    declarations: OnceCell<Option<tree_sitter::Tree>>,
 }
 
 impl Module {
     pub(super) fn of(file: PathBuf, source: &str) -> Self {
-        Self { file, text: source.to_lowercase() }
+        Self { file, text: source.to_lowercase(), declarations: OnceCell::new() }
     }
 
     /// The files behind the arguments of an import, by path or by name.
@@ -55,10 +60,38 @@ impl Module {
     pub(super) fn defines(&self, function: &str) -> bool {
         let function = function.to_lowercase();
         ["function", "filter"].into_iter().flat_map(|kind| self.text.match_indices(kind)).any(|(at, word)| {
-            let name = self.text[at + word.len()..].trim_start();
-            name.strip_prefix(function.as_str()).is_some_and(|rest| rest.starts_with(|char: char| char.is_whitespace() || "({".contains(char)))
+            let tail = &self.text[at + word.len()..];
+            let name = tail.trim_start();
+            if name.len() == tail.len() || !name.starts_with(function.as_str()) {
+                return false;
+            }
+            // A lexical hit can be an example in a comment, string or here-string.
+            // Require the grammar's declaration and exact name, not a clean parse of the whole module.
+            let Some(tree) = self.declarations.get_or_init(|| parse(&self.text)) else { return false };
+            let Some(statement) = tree.root_node().named_descendant_for_byte_range(at, at + word.len()) else {
+                return false;
+            };
+            statement.kind() == "function_statement" && statement.start_byte() == at
+                && statement.named_child(0).is_some_and(|node| {
+                    node.kind() == "function_name" && !node.is_missing() && !node.has_error()
+                        && &self.text[node.byte_range()] == function.as_str()
+                })
         })
     }
+}
+
+fn parse(source: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_powershell::LANGUAGE.into()).ok()?;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut cancel = |_: &tree_sitter::ParseState| {
+        if Instant::now() >= deadline { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    };
+    parser.parse_with_options(
+        &mut |offset, _| &source.as_bytes()[offset..],
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancel)),
+    )
 }
 
 pub(super) fn read(file: &Path) -> Option<String> {

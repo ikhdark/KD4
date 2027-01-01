@@ -34,18 +34,26 @@ impl Observation {
 }
 
 /// A field that reports that something ended, not what it did.
-fn status_field(key: &str) -> bool {
+pub(super) fn status_field(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
         "ok" | "success" | "status" | "exit" | "exit_code" | "args" | "inputs"
     )
 }
 
-fn unescape(segment: &str) -> String {
+pub(super) fn unescape(segment: &str) -> String {
     segment.replace("~1", "/").replace("~0", "~")
 }
 
 impl Case {
+    pub(super) fn useful(&self, text: &str) -> bool {
+        let text = text.trim();
+        !["", "ok", "success", "passed", "true", "false", "0", "1"]
+            .iter()
+            .any(|status| text.eq_ignore_ascii_case(status))
+            && !self.args.iter().any(|arg| arg == text)
+    }
+
     /// Whether this case says what the program should print, in full or at named places.
     pub(super) fn states_result(&self) -> bool {
         self.expected.is_some() || self.states_values()
@@ -71,20 +79,18 @@ impl Binding {
         report: Option<&Value>,
         text: Option<&str>,
     ) -> bool {
-        let useful = |text: &str| {
-            let text = text.trim();
-            !["", "ok", "success", "passed", "true", "false", "0", "1"]
-                .iter()
-                .any(|status| text.eq_ignore_ascii_case(status))
-                && !case.args.iter().any(|arg| arg == text)
-        };
-        let populated = |value: &Value| match value {
-            Value::Null => false,
-            Value::Object(fields) => !fields.is_empty(),
-            Value::Array(items) => !items.is_empty(),
-            Value::String(text) => useful(text),
-            Value::Bool(_) | Value::Number(_) => true,
-        };
+        let useful = |text: &str| case.useful(text);
+        fn populated(case: &Case, value: &Value) -> bool {
+            match value {
+                Value::Null | Value::Bool(_) => false,
+                Value::Object(fields) => fields.iter().any(|(key, value)| {
+                    !status_field(key) && populated(case, value)
+                }),
+                Value::Array(items) => items.iter().any(|item| populated(case, item)),
+                Value::String(text) => case.useful(text),
+                Value::Number(_) => true,
+            }
+        }
         if text.is_none_or(|s| !useful(s)) {
             return false;
         }
@@ -93,12 +99,12 @@ impl Binding {
             Some(Value::String(s)) => useful(s),
             Some(Value::Object(fields)) => fields.iter().any(|(key, value)| {
                 !status_field(key)
-                    && populated(value)
+                    && populated(case, value)
                     && !self.coverage.values().any(|pointer| {
                         unescape(pointer.split('/').nth(1).unwrap_or_default()) == *key
                     })
             }),
-            Some(value) => self.coverage.is_empty() && populated(value),
+            Some(value) => self.coverage.is_empty() && populated(case, value),
         }
     }
 }

@@ -1,3 +1,5 @@
+//! Loads plugins and revalidates the publications behind cached outcomes.
+
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use crate::LoadedPlugin;
@@ -182,7 +184,7 @@ impl PluginsManager {
                         current.root.clone().unwrap_or_else(|| store.plugin_base_root(&id)) == *root
                             && current.installation_id == *identity
                             && remote_id.as_ref().is_none_or(|expected| {
-                                matches!(store.remote_plugin_id(&id), Ok(Some(id)) if id == *expected)
+                                matches!(current.remote_plugin_id(), Ok(Some(id)) if id == *expected)
                             })));
                 if let Some(current) = current {
                     leases.push(current);

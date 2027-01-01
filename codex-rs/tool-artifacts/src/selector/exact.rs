@@ -153,7 +153,11 @@ pub(crate) fn exact_script_fragment_price(
     }
     let envelope = serialized_len(&frame).ok()?;
     let remaining = budget.saturating_sub(envelope);
-    let fits = envelope <= budget && if utf8 {
+    // Even a control character escaped as \u00XX takes at most six wire
+    // bytes per input byte. Only scan for escapes when they could affect fit.
+    let fits = envelope <= budget && if utf8 && bytes.len() <= remaining / 6 {
+        true
+    } else if utf8 {
         let mut wire_bytes = bytes.len();
         bytes.iter().all(|byte| {
             wire_bytes += codex_utils_string::json_escape_extra_bytes(*byte);

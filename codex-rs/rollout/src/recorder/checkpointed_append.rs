@@ -313,7 +313,7 @@ async fn verify_checkpointed_metadata(
         let expected = serde_json::to_value(&session_meta)?;
         let record = String::from_utf8(record)?;
         let hydrated = match crate::payload_artifact::hydrate_record(
-            &path, record.clone(), true, true, None,
+            &path, record.clone(), true, true, None, &mut None,
         ) {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 // A not-yet-referenced body may have been reclaimed while the
@@ -334,7 +334,7 @@ async fn verify_checkpointed_metadata(
                 {
                     return Ok(false);
                 }
-                crate::payload_artifact::hydrate_record(&path, record, true, true, None)?
+                crate::payload_artifact::hydrate_record(&path, record, true, true, None, &mut None)?
             }
             result => result?,
         };

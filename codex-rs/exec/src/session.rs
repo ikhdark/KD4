@@ -218,7 +218,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
                                 allow_no_prose: allow_no_prose.then_some(true),
                             },
                         },
-                        "turn/start",
                     ),
                     || None
                 ).await

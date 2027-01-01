@@ -1,3 +1,7 @@
+//! Observes owned process groups or this checkout's managed build lifetimes.
+
+mod checkout_build;
+
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -65,9 +69,9 @@ fn unresolved(status: WaitStatus) -> ProcessWaitStatus {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
-    processes: Vec<ProcessHandle>,
-    #[serde(default)]
-    mode: Mode,
+    processes: Option<Vec<ProcessHandle>>,
+    mode: Option<Mode>,
+    checkout_build: Option<checkout_build::Request>,
     timeout_ms: Option<u64>,
 }
 
@@ -130,12 +134,17 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             Some(vec!["session_id".into(), "incarnation".into()]),
             Some(false.into()),
         );
+        let timeout = JsonSchema {
+            minimum: Some(1.into()),
+            maximum: Some(MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.into()),
+            ..JsonSchema::integer(Some(wait_processes_timeout_description()))
+        };
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_processes".into(),
-            description: WAIT_PROCESSES_DESCRIPTION.into(),
+            description: format!("{} {WAIT_PROCESSES_DESCRIPTION}", checkout_build::DESCRIPTION),
             strict: false,
             defer_loading: None,
-            parameters: JsonSchema::object(BTreeMap::from([
+            parameters: JsonSchema::one_of(vec![JsonSchema::object(BTreeMap::from([
                 ("processes".into(), JsonSchema {
                     min_items: Some(1),
                     max_items: Some(MAX_UNIFIED_EXEC_PROCESSES as u64),
@@ -145,17 +154,20 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     enum_values: Some(Mode::ALL.iter().map(|mode| json!(mode)).collect()),
                     ..JsonSchema::string(Some(WAIT_PROCESSES_MODE_DESCRIPTION.into()))
                 }),
-                ("timeout_ms".into(), JsonSchema {
-                    minimum: Some(1.into()),
-                    maximum: Some(MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.into()),
-                    ..JsonSchema::integer(Some(wait_processes_timeout_description()))
-                }),
+                ("timeout_ms".into(), timeout.clone()),
             ]), Some(vec!["processes".into()]), Some(false.into())),
+                checkout_build::parameters(timeout),
+            ], None),
             output_schema: Some(json!({
                 "type": "object",
-                "required": ["mode", "status", "elapsed_ms", "outcomes"],
+                "required": ["status", "elapsed_ms"],
+                "oneOf": [
+                    {"required": ["mode", "outcomes"]},
+                    {"required": ["checkout_build"]}
+                ],
                 "properties": {
                     "mode": {"enum": Mode::ALL},
+                    "checkout_build": {"enum": checkout_build::BuildStatus::ALL},
                     "status": {"enum": WaitStatus::ALL},
                     "elapsed_ms": {"type": "integer", "minimum": 0},
                     "outcomes": {"type": "array", "items": {
@@ -188,24 +200,8 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             };
             let args: Arguments = parse_arguments(arguments)?;
             let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-            if args.processes.is_empty()
-                || args.processes.len() > MAX_UNIFIED_EXEC_PROCESSES
-                || !(1..=MAX_BACKGROUND_TERMINAL_TIMEOUT_MS).contains(&timeout_ms)
-            {
-                return Err(refuse(format!(
-                    "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles and timeout_ms from 1 to {}",
-                    MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
-                )));
-            }
-            let mut ids = HashSet::new();
-            if args
-                .processes
-                .iter()
-                .any(|handle| !ids.insert(handle.session_id))
-            {
-                return Err(refuse(
-                    "manage_process/wait requires distinct session_id values; nothing was waited for".into(),
-                ));
+            if !(1..=MAX_BACKGROUND_TERMINAL_TIMEOUT_MS).contains(&timeout_ms) {
+                return Err(refuse(wait_processes_timeout_description()));
             }
             let crate::unified_exec::BoundedWait { deadline, cut_by_caller } = crate::unified_exec::bounded_wait(
                 started + Duration::from_millis(timeout_ms),
@@ -216,15 +212,36 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             } else {
                 WaitStatus::TimedOut
             };
+            if let Some(request) = args.checkout_build {
+                if args.processes.is_some() || args.mode.is_some() {
+                    return Err(refuse(checkout_build::EXCLUSIVE.into()));
+                }
+                return Ok(checkout_build::observe(
+                    &invocation, request, started, deadline, timeout_status,
+                ).await);
+            }
+            let processes = args.processes.unwrap_or_default();
+            let mode = args.mode.unwrap_or_default();
+            if processes.is_empty() || processes.len() > MAX_UNIFIED_EXEC_PROCESSES {
+                return Err(refuse(format!(
+                    "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles or checkout_build"
+                )));
+            }
+            let mut ids = HashSet::new();
+            if processes.iter().any(|handle| !ids.insert(handle.session_id)) {
+                return Err(refuse(
+                    "manage_process/wait requires distinct session_id values; nothing was waited for".into(),
+                ));
+            }
             let manager = &invocation.session.services.unified_exec_manager;
             let session = &invocation.session;
-            let handles = args.processes.iter()
+            let handles = processes.iter()
                 .map(|handle| (handle.session_id, handle.incarnation))
                 .collect();
             let durable_records = session.durable_process_records(&handles).shared();
             let filter = ProcessEventFilter::exit_only(timeout_ms);
             let mut pending = FuturesUnordered::new();
-            for (index, handle) in args.processes.iter().copied().enumerate() {
+            for (index, handle) in processes.iter().copied().enumerate() {
                 let filter = &filter;
                 let durable_records = durable_records.clone();
                 pending.push(async move {
@@ -295,7 +312,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             // Reuse call-scoped observers, never consuming write_stdin/racing
             // collectors. No spawned task, interaction lock, or output cursor
             // acknowledgment survives cancellation or an early any return.
-            let mut outcomes = vec![None; args.processes.len()];
+            let mut outcomes = vec![None; processes.len()];
             let status = loop {
                 tokio::select! {
                     biased;
@@ -317,7 +334,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                         if pending.is_empty() {
                             break WaitStatus::Completed;
                         }
-                        if matches!(args.mode, Mode::Any) {
+                        if matches!(mode, Mode::Any) {
                             // Keep the timely winner and any timely ready siblings,
                             // but do not start another poll or accept a late result
                             // after the original group deadline.
@@ -336,8 +353,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 }
             };
             drop(pending);
-            let outcomes: Vec<Value> = args
-                .processes
+            let outcomes: Vec<Value> = processes
                 .into_iter()
                 .zip(outcomes)
                 .map(|(handle, value)| {
@@ -351,7 +367,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 })
                 .collect();
             let result = JsonToolOutput::new(json!({
-                "mode": args.mode,
+                "mode": mode,
                 "status": status,
                 "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "outcomes": outcomes,

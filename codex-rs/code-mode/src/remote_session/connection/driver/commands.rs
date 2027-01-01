@@ -10,8 +10,10 @@ use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::host::ClientToHost;
+use codex_code_mode_protocol::host::ControlStatus;
 use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostRequest;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::WireExecuteRequest;
 use codex_code_mode_protocol::host::WireToolCatalog;
@@ -39,10 +41,12 @@ impl ConnectionDriver {
                     // Capacity refusal has no host effects, but storage still
                     // belongs to the session. Keep its existing close observer
                     // and host lease alive until shutdown can be admitted.
-                    let _ = response_tx.send(Err(codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING.into()));
+                    let _ = response_tx.send(Err(HostRequestError::Status(
+                        ControlStatus::SessionShutdownPending,
+                    )));
                 }
                 DriverCommand::OpenSession { response_tx, .. }
-                | DriverCommand::ShutdownSession { response_tx, .. } => { let _ = response_tx.send(Err(error)); }
+                | DriverCommand::ShutdownSession { response_tx, .. } => { let _ = response_tx.send(Err(error.into())); }
                 DriverCommand::Execute { response_tx, .. } => {
                     let _ = response_tx.send(Err(CellStartError::NotStarted(error)));
                 }
@@ -99,19 +103,19 @@ impl ConnectionDriver {
         delegate: Arc<dyn CodeModeSessionDelegate>,
         cleanup: super::cleanup::SessionCleanup,
         caller_cancellation: CancellationToken,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     ) -> bool {
         if self.sessions.contains(&session.id) || self.requests.contains_pending_open(&session) {
             let _ = response_tx.send(Err(format!(
                 "code-mode session {} is already open",
                 session.id
-            )));
+            ).into()));
             return true;
         }
         let request_id = match self.requests.allocate_id() {
             Ok(id) => id,
             Err(err) => {
-                let _ = response_tx.send(Err(err));
+                let _ = response_tx.send(Err(err.into()));
                 return false;
             }
         };
@@ -126,7 +130,7 @@ impl ConnectionDriver {
             Err(err) => {
                 let _ = response_tx.send(Err(format!(
                     "failed to encode code-mode open-session request: {err}"
-                )));
+                ).into()));
                 return true;
             }
         };
@@ -366,10 +370,10 @@ impl ConnectionDriver {
     fn shutdown_session(
         &mut self,
         session: RemoteSession,
-        response_tx: oneshot::Sender<Result<(), String>>,
+        response_tx: oneshot::Sender<Result<(), HostRequestError>>,
     ) -> bool {
         if let Err(err) = self.sessions.begin_shutdown(&session) {
-            let _ = response_tx.send(Err(err));
+            let _ = response_tx.send(Err(err.into()));
             return true;
         }
         self.send_request(

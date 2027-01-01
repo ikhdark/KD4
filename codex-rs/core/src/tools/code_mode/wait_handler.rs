@@ -187,7 +187,7 @@ impl CodeModeWaitHandler {
                 if let Some(signal) = authoritative_wait_signal {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
-                super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery);
+                super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery).await;
                 exec.turn
                     .turn_timing_state
                     .record_code_mode_projection_delivery(&call_id, &delivered_call_ids);

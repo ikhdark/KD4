@@ -57,15 +57,17 @@ pub(super) async fn verified_rollout_identity(path: &Path) -> io::Result<(Thread
             ) =>
         {
             let mut has_valid_item = false;
-            let (id, parse_errors) = RolloutRecorder::for_each_rollout_item(path, |_| {
+            let (id, integrity) = RolloutRecorder::inspect_records(path, false, |_| {
                 has_valid_item = true;
             })
             .await?;
             if has_valid_item
-                && parse_errors > 0
+                && integrity.parse_errors > 0
                 && let Some(id) = id
             {
                 Ok((id, None))
+            } else if let Some(gap) = integrity.first_gap {
+                Err(io::Error::new(error.kind(), format!("{error}; {gap}")))
             } else {
                 Err(error)
             }

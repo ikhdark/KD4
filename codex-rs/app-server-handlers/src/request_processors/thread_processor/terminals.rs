@@ -143,6 +143,7 @@ impl ThreadRequestProcessor {
             thread_id,
             turn_id,
             item_id,
+            stream,
             cursor,
         } = params;
         let thread_id = parse_thread_id_for_request(&thread_id)?;
@@ -156,13 +157,13 @@ impl ThreadRequestProcessor {
             None => (None, None, 0),
             Some(cursor) => {
                 let invalid_cursor = || invalid_request("invalid command output cursor");
-                if cursor.len() > 128 {
+                if cursor.len() > 135 {
                     return Err(invalid_cursor());
                 }
-                let (owner, rest) = cursor.split_once(':').ok_or_else(invalid_cursor)?;
-                let (sha256, offset) = rest.split_once(':').ok_or_else(invalid_cursor)?;
+                let (rest, offset) = cursor.rsplit_once(':').ok_or_else(invalid_cursor)?;
+                let (owner, sha256) = rest.rsplit_once(':').ok_or_else(invalid_cursor)?;
                 let offset = offset.parse::<u64>().map_err(|_| invalid_cursor())?;
-                if owner.len() != 36
+                if owner.is_empty()
                     || sha256.len() != 64
                     || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
                     || offset == 0
@@ -180,6 +181,12 @@ impl ThreadRequestProcessor {
             .await?
         else {
             return Ok(no_data(Unavailable));
+        };
+        use codex_protocol::protocol::ExecOutputStream;
+        let artifact_id = match stream {
+            Some(ExecOutputStream::Stdout) => format!("{artifact_id}:stdout"),
+            Some(ExecOutputStream::Stderr) => format!("{artifact_id}:stderr"),
+            None => artifact_id,
         };
         if cursor_owner.is_some_and(|owner| owner != artifact_id) {
             return Ok(no_data(Incomplete));

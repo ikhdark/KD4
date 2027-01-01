@@ -1,3 +1,4 @@
+//! Publishes the loaded-thread snapshot and joins its ordered listener stream.
 use super::idle::PendingThreadUnloads;
 use super::idle::ThreadConnectionAdmission;
 use super::resume_listener_changed_error;
@@ -42,12 +43,18 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &Arc<PendingThreadUnloads>,
     pending: crate::thread_state::PendingThreadResumeRequest,
+    command_output: &crate::bespoke_event_handling::CommandOutputDecoder,
 ) {
     let needs_stream_prefix = !thread_state_manager
         .subscribed_connection_ids(conversation_id)
         .await
         .contains(&pending.request_id.connection_id);
-    let mut stream_prefix = Vec::new();
+    let snapshot = |state: &ThreadState| {
+        let mut prefix = state.active_stream_replay();
+        command_output.append_display_tail(state, &mut prefix);
+        prefix
+    };
+    let mut stream_prefix = None;
     let mut resume_turns = None;
     let mut listener_usage = None;
     let mut indexed_initial_page = None;
@@ -104,7 +111,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
             };
             if seeded {
                 if needs_stream_prefix {
-                    stream_prefix = state.active_stream_replay();
+                    stream_prefix = Some(snapshot(&state));
                 }
                 Ok(state.active_turn_snapshot())
             } else {
@@ -278,7 +285,20 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
                     )
                     .await?
                 {
-                    ThreadConnectionAdmission::Admitted(publish) => Ok(Some(publish)),
+                    ThreadConnectionAdmission::Admitted(publish) => {
+                        // Membership may change while preparing the response. Only
+                        // the actual insert can distinguish join from refresh.
+                        let prefix = &mut stream_prefix;
+                        Ok(Some(move || {
+                            let guards = publish();
+                            if !guards.2.newly_subscribed {
+                                *prefix = None;
+                            } else if prefix.is_none() {
+                                *prefix = Some(snapshot(&guards.1));
+                            }
+                            guards
+                        }))
+                    }
                     ThreadConnectionAdmission::ThreadClosing => {
                         Err(thread_closing_error(conversation_id))
                     }
@@ -300,10 +320,12 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     // Still on the listener command owner: enqueue the active prefix before
     // consuming any future suffix. These are live starts/deltas, not completed
     // history items. Existing subscribers already own their prefix.
-    for notification in stream_prefix {
-        outgoing
-            .send_server_notification_to_connections(&[connection_id], notification)
-            .await;
+    if let Some(prefix) = stream_prefix {
+        for notification in prefix {
+            outgoing
+                .send_server_notification_to_connections(&[connection_id], notification)
+                .await;
+        }
     }
     // Match cold resume: metadata-only resume should attach the listener without
     // paying the cost of turn reconstruction for historical usage replay.

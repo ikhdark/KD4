@@ -1,3 +1,5 @@
+//! Owns host consent decisions for an MCP tool call.
+
 use crate::hook_runtime::run_permission_request_hooks;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -25,6 +27,8 @@ use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
 use super::McpToolApprovalMetadata;
+
+const ELICITATION_DISABLED: &str = "MCP tool approval requires a prompt disabled by the approval policy.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum McpToolApprovalDecision {
@@ -105,6 +109,14 @@ pub(super) async fn maybe_request_mcp_tool_approval(
             });
         }
         None => {}
+    }
+
+    if sess.services.latest_mcp_runtime().manager()
+        .rejects_elicitation(turn_context.approval_policy.value())
+    {
+        return Some(McpToolApprovalDecision::Decline {
+            message: Some(ELICITATION_DISABLED.to_owned()),
+        });
     }
 
     let tool_params_display = build_mcp_tool_approval_display_params(invocation.arguments.as_ref());

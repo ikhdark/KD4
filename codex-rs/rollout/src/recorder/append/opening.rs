@@ -103,7 +103,7 @@ pub(in crate::recorder) async fn open_rollout_for_append(path: &Path) -> std::io
     Ok((path, writer))
 }
 
-type AppendReplayIntegrity = (Option<ThreadId>, usize, usize);
+type AppendReplayIntegrity = (Option<ThreadId>, crate::history_gap::Integrity);
 
 pub(in crate::recorder) async fn open_rollout_for_append_with_replay<F>(
     path: &Path,
@@ -134,8 +134,8 @@ where
             serde_json::json!({
                 "outcome": if result.is_ok() { "ok" } else { "error" },
                 "total_ns": total_ns,
-                "parse_errors": integrity.map(|(_, errors, ..)| errors),
-                "unresolved_payloads": integrity.map(|(_, _, unresolved)| unresolved),
+                "parse_errors": integrity.map(|(_, status)| status.parse_errors),
+                "unresolved_payloads": integrity.map(|(_, status)| status.unresolved_payloads),
                 "lock_ns": timing.lock.as_nanos(),
                 "preflight_ns": timing.preflight.as_nanos(),
                 "payload_candidates": timing.payload.candidates,
@@ -227,8 +227,8 @@ where
             if error.kind() == ErrorKind::InvalidData
                 && error.to_string() == crate::recorder::EMPTY_SESSION_FILE => None,
         result => {
-            let (id, errors, unresolved, _) = result?;
-            Some((id, errors, unresolved))
+            let (id, integrity, _) = result?;
+            Some((id, integrity))
         }
     };
     if let Some(expected) = expected_thread {

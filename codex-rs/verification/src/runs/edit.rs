@@ -26,7 +26,7 @@ pub(super) const SERVED: &[&str] = &[
     "ex", "exs", "r", "jl",
 ];
 /// Folders whose files a server hands out as they are.
-const STATIC: &[&str] = &["public", "static", "wwwroot"];
+pub(super) const STATIC: &[&str] = &["public", "static", "wwwroot"];
 /// Not part of an application by default. A script that explicitly loads one can still run it.
 const SEPARATE: &[&str] = &["scripts", "tools", "bin", "docs", "examples"];
 
@@ -228,13 +228,18 @@ impl Edit {
         self.is_embedded && script.name_file(&self.path)
     }
 
-    /// Everything that deleted it needs is a run of what used it.
-    pub(super) fn is_gone_for(&self, folder: &String) -> bool {
-        self.deleted && !self.is_compiled() && self.is_near(folder)
+    pub fn is_script_deletion(&self) -> bool {
+        self.deleted && !self.is_compiled()
+    }
+
+    /// A recorded revision can name what we left, or the version before layout-only edits.
+    pub(super) fn matches(&self, revision: &str) -> bool {
+        !self.deleted && (self.before_layout.as_deref() == Some(revision)
+            || self.left.clone().or_else(|| super::program::digest(&self.path)).as_deref() == Some(revision))
     }
 }
 
-fn last_change(path: &Path) -> Option<SystemTime> {
+pub(super) fn last_change(path: &Path) -> Option<SystemTime> {
     let (file, metadata) = open_regular_file_for_read(path).ok()?;
     changed_at(&file, &metadata)
 }

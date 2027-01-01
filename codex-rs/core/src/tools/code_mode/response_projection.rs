@@ -33,6 +33,7 @@ use budget::PacketLimits;
 use budget::fit_packet;
 pub(super) use helper_failure::helper_failure_receipt;
 pub(super) use helper_failure::matches_helper_evidence;
+pub(super) use store_commit::script_failure;
 use failure_guidance::FailedCell;
 use failure_guidance::append_failure_guidance;
 use failure_guidance::next_step_after_failure;
@@ -125,6 +126,7 @@ pub(super) fn format_runtime_response(
         covered_commands,
         preserve_emitted_prefix_offsets,
         finished_before_check,
+        operations,
         ..
     } = retained;
     let continuation_owner_key = response.cell_id().to_string();
@@ -173,10 +175,17 @@ pub(super) fn format_runtime_response(
     // item. Keep its full evidence under the existing canonical artifact owner,
     // independently of the bounded model diagnostic. Never infer this custody
     // from script-printed marker text or from a partial/admission-lost item.
+    // A helper's diagnostic is script-controlled, not a store transaction.
+    let store_commit_failure = store_commit_receipt(script_error.as_deref(), &nested_results);
     let (helper_failure, helper_evidence) =
         extract_helper_evidence(&mut content_items, &mut attribution, &mut script_error);
-
-    let store_commit_failure = store_commit_receipt(script_error.as_deref(), &nested_results);
+    if helper_failure.is_some() && let Some(store) = &store_commit_failure {
+        // The attachment was addressed separately. Keep the actual storage
+        // error and recovery instructions around the compact diagnostic.
+        let mut display = store.clone();
+        display["script_error"] = serde_json::json!(script_error);
+        script_error = Some(display.to_string());
+    }
     let canonical_nested = nested_results
         .iter()
         .map(|result| FunctionCallOutputContentItem::InputText {
@@ -201,7 +210,8 @@ pub(super) fn format_runtime_response(
             execution_unknown,
             observed_terminal_result,
             script_failed: script_error.is_some(),
-            store_commit_failed: store_commit_failure.is_some(),
+            store_commit: store_commit_failure.as_ref().map(store_commit::status),
+            operations,
             no_nested_calls,
             all_nested_calls_without_effects,
             finished_before_check,

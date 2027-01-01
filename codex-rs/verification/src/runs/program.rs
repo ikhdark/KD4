@@ -207,7 +207,7 @@ impl Sources {
     }
 }
 
-fn digest(path: &Path) -> Option<String> {
+pub(super) fn digest(path: &Path) -> Option<String> {
     let (file, _) = codex_file_system::open_regular_file_for_read(path).ok()?;
     let mut reader = BufReader::new(file);
     let mut hash = sha2::Sha256::new();

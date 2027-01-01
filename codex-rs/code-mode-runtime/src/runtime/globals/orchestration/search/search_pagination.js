@@ -153,7 +153,31 @@ const __codex_bounded_in_order = async (items, limit, run) => {
   if (failedAt >= 0) throw failure;
   return results;
 };
-const __codex_paginate_search = (search, {integer, capped}) => {
+// A hydrated page can end early. Assign every row exactly once in the
+// sorted traversal, before fetching context, including a ninth file or
+// the 33rd hit in a file. A read failure never changes these boundaries.
+function hydratedPageEnds(files, size) {
+  const ends = [];
+  let total = 0, used = 0, fileCount = 0;
+  for (const file of files) {
+    let left = file.count;
+    while (left) {
+      const take = Math.min(left, size - used, maxHydratedMatches);
+      total += take;
+      used += take;
+      left -= take;
+      ++fileCount;
+      if (left || used === size || fileCount === maxHydratedFiles) {
+        ends.push(total);
+        used = fileCount = 0;
+      }
+    }
+  }
+  if (used) ends.push(total);
+  return ends;
+}
+
+const __codex_paginate_search = (search, {integer, capped, bytes}) => {
   const prefix = "__search_files_v2_";
   const continuation = (key, index) => `search-v2:${key}:${index}`;
   const ttl = 15 * 60 * 1000;
@@ -364,9 +388,9 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       ignore_case: !semantics.case_sensitive, fixed: semantics.fixed,
       hidden: options.hidden, no_ignore: options.no_ignore ?? false,
       lines: true, max_per_file: options.max_per_file ?? 10,
-      hydrate: options.hydrate ?? false,
+      hydrate: options.enclosing || (options.hydrate ?? false),
       enclosing: options.enclosing ?? false,
-      context_lines: options.context_lines ?? 3, count_only: false,
+      context_lines: capped(options.context_lines ?? 3, 20), count_only: false,
     }, page_size: options.page_size }));
     const opts = request.options;
     const comparisonKey = request => {
@@ -392,7 +416,8 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       }
       if (!Number.isSafeInteger(index) || index < 1 ||
           !validPageSize(state.request?.page_size) || typeof state.request?.options?.hydrate !== "boolean" ||
-          index >= Math.ceil(state.result?.match_count / state.request.page_size) ||
+          state.result?.delivery?.match_records_complete !== true ||
+          index >= (state.ends?.length ?? Math.ceil(state.result.match_count / state.request.page_size)) ||
           continuation(key, index) !== options.cursor)
         return incomplete(pattern, "invalid_cursor");
       // The bound traversal already chose its size and hydration. Omitted
@@ -414,19 +439,60 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       if (state && !same(scope, await inventory(opts))) return incomplete(pattern, "search_scope_changed");
       if (!state) {
         const result = await search(request.pattern, opts, true);
-        if (!result.search_complete) return present({ ...result, success: false, continuation: null,
-          coverage: { ...result.coverage, scope: currentScope },
-          pagination: { consistent: false, reason: "search_incomplete", count_scope: "search" } });
+        if (!result.search_complete) {
+          const page = await materializeSearchPage(result, result.files, opts, bytes);
+          return present({ ...result, ...page, success: false, continuation: null,
+            coverage: { ...result.coverage, scope: currentScope },
+            pagination: { consistent: false, reason: "search_incomplete", count_scope: "search" } });
+        }
+        // Native parsing already deduplicates path/line identities. Sort once,
+        // then retain exact page positions, independent of rg's worker order.
+        for (const entry of result.files) entry.lines.sort((a, b) => a[0] - b[0]);
+        const ends = opts.hydrate && request.page_size > maxHydratedFiles
+          ? hydratedPageEnds(result.files, request.page_size) : undefined;
+        state = { expires_at: Date.now() + ttl, request, scope, sources, result, ends };
+      }
+      if (Date.now() >= state.expires_at) return incomplete(pattern, "traversal_state_expired");
+      const start = index && state.ends ? state.ends[index - 1] : index * request.page_size;
+      const end = state.ends?.[index] ?? Math.min(start + request.page_size, state.result.match_count);
+      let offset = 0;
+      const files = [];
+      for (const entry of state.result.files) {
+        const selected = entry.lines.slice(Math.max(0, start - offset), Math.max(0, end - offset));
+        offset += entry.lines.length;
+        if (selected.length) files.push({ ...entry, lines: selected, count: selected.length,
+          ...(opts.hydrate && selected.length !== entry.count && { hydration_scope: {
+            kind: "page", matching_lines: selected.length, search_matching_lines: entry.count,
+          } }) });
+        if (offset >= end) break;
+      }
+      // A cursor cannot authorize a new path. Bind every requested read to
+      // this inventory before dispatch, then check the returned snapshot or
+      // live identity as well as the actual matching bytes and line numbers.
+      const keyFor = __codex_search_path_key(scope.receipt);
+      const identitiesByPath = new Map(scope.paths.map((path, i) => [keyFor(path), sources[i]]));
+      if (opts.hydrate && files.some(file => !identitiesByPath.has(keyFor(file.path))))
+        return incomplete(pattern, "search_scope_changed");
+      const page = await materializeSearchPage(state.result, files, opts, bytes);
+      if (opts.hydrate) {
+        for (const file of files) {
+          if (file.hydration_scope) file.hydration_scope.page_matches_verified = file.matches_verified ?? null;
+          const expected = identitiesByPath.get(keyFor(file.path));
+          const revision = liveFileRevision(file.source);
+          if (file.hydration.reasons.includes("source_changed") ||
+              (file.source?.source_sha256 && file.source.source_sha256 !== expected.sha256) ||
+              (revision && (revision !== expected.source_identity || file.source.file_bytes !== expected.bytes_hashed)))
+            return incomplete(pattern, "source_changed");
+        }
+      }
+      if (!index) {
         const after = await inventory(opts);
         if (!same(scope, after)) return incomplete(pattern, "search_scope_changed");
         if (!await identitiesMatch(after, sources)) return incomplete(pattern, "source_changed");
-        // Native parsing already deduplicates path/line identities. Sort once,
-        // then retain exact page positions, independent of rg's worker order.
-        for (const entry of result.files) entry.lines.sort((a, b) => a.line - b.line);
-        const now = Date.now(), expires_at = now + ttl;
-        const pages = Math.ceil(result.match_count / request.page_size);
-        state = { expires_at, request, scope, sources, result };
-        if (pages > 1) {
+        const { expires_at } = state;
+        const now = Date.now();
+        if (now >= expires_at) return incomplete(pattern, "traversal_state_expired");
+        if (end < state.result.match_count) {
           try {
             for (const expired of expiredSearchKeys(now)) deleteStored(expired);
             do { key = `${String(expires_at).padStart(13, "0")}_${token()}`; }
@@ -440,27 +506,10 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         }
       }
       if (Date.now() >= state.expires_at) return incomplete(pattern, "traversal_state_expired");
-      const start = index * request.page_size, end = Math.min(start + request.page_size, state.result.match_count);
-      let offset = 0;
-      const files = [];
-      for (const entry of state.result.files) {
-        const selected = entry.lines.slice(Math.max(0, start - offset), Math.max(0, end - offset));
-        offset += entry.lines.length;
-        if (!selected.length) continue;
-        // A page slices lines, not the acquired source and its verification
-        // receipt. Do not present whole-file counts as page checks. An
-        // incomplete selection cannot say which page owns a verified hit.
-        const hydrationScope = entry.hydration && selected.length !== entry.count ? {
-          hydration_scope: {
-            kind: "whole_file_search", matching_lines: entry.count,
-            page_matches_verified: entry.hydration.complete === true &&
-              entry.matches_verified === entry.count ? selected.length : null,
-          },
-        } : {};
-        files.push({ ...entry, ...hydrationScope, lines: selected, count: selected.length,
-          pattern_counts: entry.pattern_counts.map(item => ({ ...item,
-            occurrences: selected.reduce((sum, line) => sum + (line.pattern_counts.find(p => p.id === item.id)?.occurrences ?? 0), 0),
-            matching_lines: selected.filter(line => line.pattern_counts.some(p => p.id === item.id)).length })) });
+      for (const file of files) {
+        file.pattern_counts = file.pattern_counts.map(item => ({ ...item,
+          occurrences: file.lines.reduce((sum, line) => sum + (line.pattern_counts.find(p => p.id === item.id)?.occurrences ?? 0), 0),
+          matching_lines: file.lines.filter(line => line.pattern_counts.some(p => p.id === item.id)).length }));
       }
       const more = end < state.result.match_count;
       // The page fields count only selected rows (including each file row).
@@ -471,10 +520,10 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         matching_lines: files.reduce((sum, file) => sum + file.pattern_counts.find(p => p.id === item.id).matching_lines, 0),
         matching_files: files.filter(file => file.pattern_counts.some(p => p.id === item.id && p.matching_lines > 0)).length,
         complete: coversSearch, lower_bound: !coversSearch }));
-      return present({ ...state.result, semantics, files, file_count: files.length, match_count: end - start,
+      return present({ ...state.result, ...page, semantics, files, file_count: files.length, match_count: end - start,
         pattern_counts, counts: { occurrences: pattern_counts.reduce((sum, p) => sum + p.occurrences, 0),
           matching_lines: end - start, matching_files: files.length, complete: coversSearch, lower_bound: !coversSearch },
-        complete: !more && state.result.complete, search_complete: !more,
+        complete: !more && state.result.complete && page.hydration?.complete !== false, search_complete: !more,
         coverage: { ...state.result.coverage, scope: currentScope, complete: !more, lower_bound: more, consistent: true,
           result_limit_hit: more, reasons: more ? ["page_limit"] : [] },
         continuation: more && storageError === undefined

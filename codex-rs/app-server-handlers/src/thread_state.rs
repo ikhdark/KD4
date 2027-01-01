@@ -1,6 +1,7 @@
 //! A thread's live turn history with its listener binding, settings, state manager.
 
 mod active_stream_replay;
+mod command_output_replay;
 mod listener_command;
 mod pending_replies;
 mod subscriptions;
@@ -8,6 +9,7 @@ mod turn_index;
 mod turn_origin;
 mod turn_start;
 
+pub(crate) use self::command_output_replay::CommandOutputReplay;
 pub(crate) use self::subscriptions::ConnectionCapabilities;
 pub(crate) use self::subscriptions::ResumeSubscriptionFence;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;

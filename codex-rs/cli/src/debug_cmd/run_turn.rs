@@ -3,6 +3,7 @@
 //! The command supervises a child copy of itself. The child gets an isolated home
 //! and no provider settings, and the supervisor can end it when its loop hangs.
 
+mod counterfactual;
 mod document;
 mod normalize;
 mod recording;
@@ -69,6 +70,12 @@ pub(crate) struct DebugRunTurnCommand {
     /// Default: real for a script, recorded for a recording.
     #[arg(long, value_enum)]
     tools: Option<ToolSource>,
+
+    /// In a recorded replay, refuse this function or custom tool call instead of returning
+    /// its result and applying its plan updates. See /recording/counterfactual and
+    /// /recording/first_difference. This does not predict the model's next action.
+    #[arg(long, value_name = "CALL_ID")]
+    refuse_call: Option<String>,
 
     /// End the run after this many seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -148,6 +155,9 @@ async fn supervise(
         .kill_on_drop(true);
     if let Some(turn) = &command.turn {
         child.arg("--turn").arg(turn);
+    }
+    if let Some(call_id) = &command.refuse_call {
+        child.arg("--refuse-call").arg(call_id);
     }
     if let Some(tools) = command.tools {
         child.args(["--tools", match tools {

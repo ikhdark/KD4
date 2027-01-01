@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::history_gap::Cause;
 use super::KIND;
 use super::MAX_PAYLOAD_BYTES;
 use super::PayloadLayout;
@@ -67,7 +68,7 @@ fn read_payload(
         || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         || bytes > MAX_PAYLOAD_BYTES
     {
-        return Err(io::Error::other(super::INVALID_REFERENCE));
+        return Err(io::Error::other(Cause::InvalidReference));
     }
     let payload = time_append_stage(timing.as_mut().map(|t| &mut t.read), || {
         read_payload_bytes(directory, sha256, bytes)
@@ -75,10 +76,8 @@ fn read_payload(
     if let Some(timing) = timing.as_mut() {
         timing.bytes_read += payload.len() as u64;
     }
-    if payload.len() as u64 != bytes
-        || time_append_stage(timing.map(|t| &mut t.sha256), || digest(&payload)) != sha256
-    {
-        return Err(io::Error::other(super::CHECKSUM_MISMATCH));
+    if time_append_stage(timing.map(|t| &mut t.sha256), || digest(&payload)) != sha256 {
+        return Err(io::Error::other(Cause::ChecksumMismatch));
     }
     Ok(payload)
 }
@@ -91,7 +90,7 @@ fn read_payload_bytes(directory: &Path, sha256: &str, bytes: u64) -> io::Result<
 }
 
 pub(crate) fn hydrate_line(path: &Path, line: String) -> io::Result<String> {
-    match hydrate_record(path, line, false, false, None)? {
+    match hydrate_record(path, line, false, false, None, &mut None)? {
         HydratedRecord::Text(line) => Ok(line),
         HydratedRecord::Parsed(_) => unreachable!("text-only hydration"),
     }
@@ -115,17 +114,18 @@ pub(super) fn read_authenticated_payload(
 ) -> io::Result<AuthenticatedPayload> {
     let sha256 = reference["payload"]["sha256"]
         .as_str()
-        .ok_or_else(|| io::Error::other("rollout payload has no hash"))?;
+        .ok_or_else(|| io::Error::other(Cause::InvalidReference))?;
     let bytes = reference["payload"]["bytes"]
         .as_u64()
-        .ok_or_else(|| io::Error::other("rollout payload has no byte length"))?;
+        .ok_or_else(|| io::Error::other(Cause::InvalidReference))?;
     if bytes > max_bytes {
         return Err(io::Error::other(format!(
             "rollout payload exceeds the {max_bytes}-byte limit"
         )));
     }
     let directory = root(path);
-    let PayloadLayout { objects, blocks } = payload_layout(&directory, &reference["payload"])?;
+    let PayloadLayout { objects, blocks } = payload_layout(&directory, &reference["payload"])
+        .map_err(|_| io::Error::other(Cause::InvalidReference))?;
     if max_bytes < u64::MAX && objects.iter().map(|(_, size)| size).sum::<u64>() > max_bytes {
         return Err(io::Error::other(
             "stored rollout payload exceeds byte limit",
@@ -142,7 +142,7 @@ pub(super) fn read_authenticated_payload(
             digest(&data)
         }) != sha256
         {
-            return Err(io::Error::other(super::CHECKSUM_MISMATCH));
+            return Err(io::Error::other(Cause::ChecksumMismatch));
         }
         data
     } else {
@@ -157,6 +157,7 @@ pub(crate) fn hydrate_record(
     enroll: bool,
     decode_value: bool,
     mut timing: Option<&mut AppendPayloadTiming>,
+    observed: &mut Option<crate::history_gap::Reference>,
 ) -> io::Result<HydratedRecord> {
     if !may_be_reference(&line) {
         return Ok(HydratedRecord::Text(line));
@@ -174,6 +175,7 @@ pub(crate) fn hydrate_record(
     if reference["type"] != KIND {
         return Ok(HydratedRecord::Text(line));
     }
+    *observed = Some(crate::history_gap::Reference::from_payload(&reference["payload"]));
     let AuthenticatedPayload { payload, objects } =
         read_authenticated_payload(path, &reference, u64::MAX, timing.as_deref_mut())?;
     // Typed readers need the tree anyway. Check the parsed capture first, not
@@ -295,7 +297,7 @@ fn check_payload_type(
     expected: &serde_json::Value,
 ) -> io::Result<()> {
     if item_type != expected || item_type == KIND {
-        return Err(io::Error::other("rollout payload type mismatch"));
+        return Err(io::Error::other(Cause::TypeMismatch));
     }
     Ok(())
 }

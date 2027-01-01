@@ -105,7 +105,6 @@ async fn list_resume_candidates(
                 search_term: search_term.map(str::to_owned),
             },
         },
-        "thread/list",
     )
     .await
     .map_err(anyhow::Error::msg)

@@ -68,7 +68,10 @@ pub(super) fn delivery_signal(
         {
             signal["provider_exact_read_offer_eligible"] = json!(true);
         }
-        if let Some(receipt) = receipt {
+        if let Some(mut receipt) = receipt {
+            if let Some(decoded) = &origin.decoded_source {
+                receipt["sourceSha256"] = json!(decoded.sha256);
+            }
             complete_read = ordinary_snapshot && successful
                 // Search hydration is measurable, not an exact whole-file read obligation.
                 && delivered["results"].as_array().is_some_and(|rows| {

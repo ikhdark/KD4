@@ -215,9 +215,9 @@ impl RolloutRecorder {
                 }
             })
             .await?;
-        let (_, errors, unresolved_payloads) = integrity
+        let (_, integrity) = integrity
             .ok_or_else(|| IoError::new(ErrorKind::InvalidData, EMPTY_SESSION_FILE))?;
-        Self::append_reconstruction_notice(&mut items, errors, unresolved_payloads);
+        Self::append_reconstruction_notice(&mut items, integrity);
         let recorder = Self::start(
             config,
             RecorderStart::Resume { path, writer, manifests, thread_id: expected_thread },

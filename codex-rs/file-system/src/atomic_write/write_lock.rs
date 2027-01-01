@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ pub struct AtomicWriteLock {
 
 impl Drop for AtomicWriteLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -37,7 +38,7 @@ pub fn atomic_write_lock_path(write_path: &Path) -> io::Result<PathBuf> {
 
 pub fn acquire_atomic_write_lock(write_path: &Path) -> io::Result<AtomicWriteLock> {
     let file = open_atomic_write_lock(write_path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
+    file.lock()?;
     Ok(AtomicWriteLock { file })
 }
 
@@ -78,12 +79,10 @@ pub fn acquire_resolved_atomic_write_lock(
 /// `None` means contention; filesystem errors are still reported to the caller.
 pub fn try_acquire_atomic_write_lock(write_path: &Path) -> io::Result<Option<AtomicWriteLock>> {
     let file = open_atomic_write_lock(write_path)?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
+    match file.try_lock() {
         Ok(()) => Ok(Some(AtomicWriteLock { file })),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 

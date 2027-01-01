@@ -7,7 +7,7 @@ function refusedReview(patch) {
   return registerCommandEvidence.reviewView({
     operation_id:patch.operation_id, outcome:patch.outcome,
     reason:reason.length > 600 ? reason.slice(0, 600).toWellFormed() + "…" : reason,
-    complete:false, changes_complete:false, files:[],
+    complete:false, changes_complete:false, changes_recoverable:false, files:[],
   }, "readbacks", []);
 }
 
@@ -204,6 +204,11 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
         // Only spend unused preview allowance after both raw views are final.
         // Pagination must never change another file's coverage or review flags.
         const files = views.map(({file, changed, compact}) => {
+          // Keep the evidence identity in the hidden view. Bind the display only
+          // once that view is final so intact reviews still round-trip through store.
+          file.changes_recoverable = !!(file.complete || changed.complete || changed.remaining);
+          if (file.changes_recoverable) changed.coverage_sha256 = reviewIdentity(file, changed);
+          if (changed.remaining) registerCommandEvidence.boundReviewDisplay(changed);
           const paged = !file.complete && !!changed.remaining;
           if (paged) startReviewPages(file, changed, changedBudget, reviewBudget);
           return registerCommandEvidence.reviewView(file, "changed", changed, compact || paged);
@@ -216,7 +221,8 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           ...(diagnostics?.length && {diagnostics}),
           ...(absent.length && {absences:removals.value}),
           complete:files.every(file => file.complete),
-          changes_complete:files.every(file => file.changed.complete), files}, "readbacks", readbacks);
+          changes_complete:files.every(file => file.changed.complete),
+          changes_recoverable:files.every(file => file.changes_recoverable), files}, "readbacks", readbacks);
       } catch (cause) {
         const inputChanged = refusal => refusal?.code === ToolFailureCode.StaleInput &&
           refusal.execution_state === ToolExecutionState.NotStarted && refusal.details?.authoring_epoch !== undefined;

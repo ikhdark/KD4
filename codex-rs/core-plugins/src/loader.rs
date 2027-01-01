@@ -237,10 +237,10 @@ async fn load_plugin(
             return (loaded_plugin, installation_retryable);
         }
     };
-    if local_collision && let Ok(id) = &plugin_id {
+    if local_collision {
         // A shared cache name is not an admission credential. Require local
         // provenance under this lease, never a remote or unidentified bundle.
-        if !installation.has_local_source() || !matches!(store.remote_plugin_id(id), Ok(None)) {
+        if !installation.has_local_source() || !matches!(installation.remote_plugin_id(), Ok(None)) {
             loaded_plugin.error = Some("no verified local plugin installation".to_string());
             return (loaded_plugin, false);
         }

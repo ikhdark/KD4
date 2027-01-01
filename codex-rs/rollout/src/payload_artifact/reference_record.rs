@@ -54,7 +54,7 @@ pub(crate) fn is_context_replay_reference(line: &str) -> bool {
         && reference.format_version == codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION
         && !reference.timestamp.is_empty()
         && reference.payload.item_type == "context_replay"
-        && reference.payload.bytes > 0
+        && (1..=super::MAX_PAYLOAD_BYTES).contains(&reference.payload.bytes)
         && reference.payload.sha256.len() == 64
         && reference.payload.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

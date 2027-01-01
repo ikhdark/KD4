@@ -99,6 +99,12 @@ impl TurnLoopState {
             first_router: Some(first_router),
         }
     }
+
+    /// An unknown dispatch must reach the terminal owner before queued input can start a new
+    /// request. Keep that input for explicit admission.
+    pub(super) fn defer_input_after(&mut self, error: &codex_protocol::error::CodexErr) {
+        self.defer_pending_input |= error.is_outcome_unknown();
+    }
 }
 
 pub(super) async fn reset_after_manual_compaction(

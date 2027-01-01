@@ -2,7 +2,7 @@
 use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES};
 use codex_tools::JsonToolOutput;
 use codex_utils_path_uri::PathUri;
-use codex_tool_artifacts::source::ranges::RangeReadOptions;
+use codex_tool_artifacts::source::ranges::{LineScan, RangeReadOptions};
 pub(super) use codex_tool_artifacts::source::ranges::binary_recovery;
 use super::ReadFileArgs;
 use crate::FunctionCallError;
@@ -36,6 +36,8 @@ pub(super) async fn read_ranges(
     };
 
     let fits = |value: &serde_json::Value| super::projection::file_projection_fits(value, invocation);
+    let mut scan = invocation.step_context.turn.agent_task_binding.get()
+        .and_then(Option::as_ref).map(|_| LineScan::default());
     let output = codex_tool_artifacts::source::ranges::read_ranges(
         RangeReadOptions {
             selectors: args.selectors.as_deref(),
@@ -43,12 +45,20 @@ pub(super) async fn read_ranges(
             if_file_revision: args.if_file_revision.as_deref(),
             encoding: args.encoding,
             max_bytes: remaining,
+            line_scan: scan.as_mut(),
             delivery_fits: (!script).then_some(&fits as &(dyn Fn(&serde_json::Value) -> bool + Sync)),
         },
         &invocation.cancellation_token,
         fs, path,
     ).await?;
-    deliver(invocation, output).await
+    let mut result = deliver(invocation, output).await?;
+    if let Some(scan) = scan
+        && result.value()["file_bytes"].as_u64().is_some_and(|size| size > super::MAX_FILE_BYTES as u64)
+        && let Some(read) = scan.delivered(result.value())
+    {
+        result = result.with_sampling_request_signal(serde_json::json!({"live_line_read": read}));
+    }
+    Ok(result)
 }
 
 pub(super) async fn deliver(

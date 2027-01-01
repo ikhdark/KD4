@@ -146,8 +146,8 @@ impl LocalAgentTaskStore {
         if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
             return Err(StoreError::AttemptSealed(attempt.attempt_id));
         }
-        let receipt = receipts::abandoned_receipt(&assignment, &attempt, reason, Utc::now());
-        receipts::seal_active_receipt_tx(&mut transaction, &receipt).await?;
+        let mut receipt = receipts::abandoned_receipt(&assignment, &attempt, reason, Utc::now());
+        receipts::seal_active_receipt_tx(&mut transaction, &assignment, &mut receipt).await?;
         finish_task_actor(&mut transaction, assignment_id).await?;
         append_observation_tx(
             &mut transaction,

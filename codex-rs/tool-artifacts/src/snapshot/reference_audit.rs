@@ -9,7 +9,6 @@ use crate::ArtifactAccessReason;
 use crate::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use crate::ReadToolOutputError;
 use crate::RetentionObservation;
-use crate::ToolOutputArtifactId;
 use crate::capture;
 use crate::metadata_is_reparse_point;
 use crate::run_blocking_artifact_io;
@@ -147,12 +146,12 @@ pub async fn find_other_thread_artifact_owner(
     thread_id: &str,
     artifact_id: &str,
 ) -> Option<String> {
-    let id = ToolOutputArtifactId::parse_canonical(artifact_id)?;
-    let roots = [codex_home.join("tool-output"), codex_home.join("command-output")];
+    let (id, stream) = crate::command_log::parse_handle(artifact_id)?;
+    let roots = [stream.is_none().then(|| codex_home.join("tool-output")), Some(codex_home.join("command-output"))];
     let thread_id = thread_id.to_string();
     let file_name = format!("{id}.log");
     run_blocking_artifact_io(move || {
-        for root in roots {
+        for root in roots.into_iter().flatten() {
             let entries = match std::fs::read_dir(&root) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

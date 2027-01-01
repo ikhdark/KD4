@@ -1,10 +1,47 @@
 //! Observe exact attempt identities for unresolved plan routes; never settles dispatches.
 
+use codex_agent_task_store::AgentTaskBinding;
+use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
+use serde_json::json;
+
 use crate::plan_store::PlanDelegationObservations;
 use crate::plan_store::PlanLineage;
 use crate::session::Session;
 
 impl Session {
+    /// Only a current terminal attempt can point its parent at a live spawn row.
+    /// Follow-ups and inherited plans never acquire that route through mail.
+    pub(crate) async fn spawn_handback(&self, binding: &AgentTaskBinding) -> Option<serde_json::Value> {
+        let coordinator = self.services.agent_control.task_coordinator();
+        let root = coordinator.root_session_id()?;
+        if root != binding.root_session_id {
+            return None;
+        }
+        let attempts = coordinator.store()?.observe_spawn_attempts(&root, &[binding.assignment_id]).await.ok()?;
+        let &(attempt, state) = attempts.get(&binding.assignment_id)?;
+        if attempt != binding.attempt_id || !state.is_terminal() {
+            return None;
+        }
+        let plan = self.services.plan_store.execution_snapshot().await?;
+        let sender = self.thread_id().to_string();
+        let lineage = plan.repair_lineage();
+        let (id, _) = lineage.open_spawn_bindings(&sender)
+            .find(|(_, spawn)| spawn.assignment_id == binding.assignment_id)?;
+        let qualified = format!("{INVENTORY_ID_PREFIX}{id}");
+        let mut observed = PlanDelegationObservations::default();
+        observed.spawns.insert(id.to_owned(), (attempt, state));
+        let rows = lineage.pending_with_delegations(std::slice::from_ref(&qualified), &observed);
+        let row = rows.get(&qualified)?;
+        Some(json!({
+            "expected_revision": plan.revision,
+            "id": qualified,
+            "attempt_id": attempt,
+            "next_operation": row["next_operation"],
+            "required_evidence": row["required_evidence"],
+            "read_assignment": row["owner_recovery"]["read_assignment"],
+        }))
+    }
+
     pub(crate) async fn observe_plan_delegations(
         &self,
         lineage: &PlanLineage,

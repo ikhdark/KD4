@@ -12,7 +12,10 @@ use super::super::ToolHistoryState;
 
 use crate::operation_history::worker_read::{ReadSource, WorkerRead};
 
-type WorkerSourceRanges = BTreeMap<String, BTreeMap<String, Vec<(u64, u64)>>>;
+// Ranges address the canonical text. A decoded origin also binds the original
+// source bytes, even when another encoding produces exactly the same text.
+type SnapshotRevision = (String, Option<String>);
+type WorkerSourceRanges = BTreeMap<String, BTreeMap<SnapshotRevision, Vec<(u64, u64)>>>;
 
 impl ToolHistoryState {
     /// Literal acquisition by one bound attempt, not currentness or semantic review.
@@ -22,10 +25,11 @@ impl ToolHistoryState {
         let mut sources = WorkerSourceRanges::new();
         let mut origins = BTreeMap::new();
         let mut recoveries = Vec::new();
-        let mut add = |uri: &str, read: &WorkerRead| {
-            if !read.ranges.is_empty() {
+        let mut add = |uri: &str, file: &WorkerRead, ranges: &[(u64, u64)]| {
+            if !ranges.is_empty() {
+                let revision = (file.sha256.clone(), file.source_sha256.clone());
                 sources.entry(uri.to_owned()).or_default()
-                    .entry(read.sha256.clone()).or_default().extend_from_slice(&read.ranges);
+                    .entry(revision).or_default().extend_from_slice(ranges);
             }
         };
         for call in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
@@ -34,7 +38,7 @@ impl ToolHistoryState {
             let Some(read) = &observation.read else { continue };
             match &read.source {
                 ReadSource::File { uri, snapshot } => {
-                    add(uri, read);
+                    add(uri, read, &read.ranges);
                     if let Some(id) = snapshot {
                         origins.entry(id).and_modify(|entry| *entry = None)
                             .or_insert(Some((&call.call_id, uri, read)));
@@ -49,7 +53,7 @@ impl ToolHistoryState {
             if let Some((call, uri, file)) = origins.get(artifact).copied().flatten()
                 && origin == call && page.sha256 == file.sha256 && page.bytes == file.bytes
             {
-                add(uri, page);
+                add(uri, file, &page.ranges);
             }
         }
         for ranges in sources.values_mut().flat_map(|hashes| hashes.values_mut()) {

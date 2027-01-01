@@ -1,3 +1,5 @@
+//! Reconcile interrupted queue transfers using durable evidence, never a blind retry.
+
 use super::AcceptedSubmission;
 use super::MAX_ACCEPTED_SUBMISSIONS;
 use super::Queue;
@@ -26,7 +28,12 @@ enum PendingInputOutcome {
 impl ThreadQueueRequestProcessor {
     // The queue lock is still held. The previous holder either settled its
     // owned steer or exited; only a durable core steer receipt transfers custody.
-    pub(super) async fn recover_steer(&self, id: ThreadId, queue: &mut Queue) -> Result<bool, QueueAttemptError> {
+    pub(super) async fn recover_steer(
+        &self,
+        id: ThreadId,
+        queue: &mut Queue,
+        rejection: Option<&JSONRPCErrorError>,
+    ) -> Result<bool, QueueAttemptError> {
         let Some(pending) = &queue.pending_steer else {
             return Ok(false);
         };
@@ -38,6 +45,15 @@ impl ThreadQueueRequestProcessor {
             .filter(|receipt| pending.fingerprint.as_ref().is_none_or(|hash| hash == &receipt.fingerprint))
             .map(|receipt| receipt.turn_id);
         let accepted = owner.is_some();
+        // A live validation refusal proves non-admission. After a crash or
+        // catalog replacement, a missing receipt alone proves nothing.
+        if !accepted && !rejection.is_some_and(|error| matches!(
+            error.code,
+            codex_app_server_protocol_types::INVALID_PARAMS_ERROR_CODE
+                | codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE
+        )) {
+            queue.pause_unconfirmed(pending.submission_id.clone());
+        }
         self.settle_steer(id, queue, owner).await?;
         Ok(accepted)
     }
@@ -82,7 +98,7 @@ impl ThreadQueueRequestProcessor {
     }
 
     pub(super) async fn recover(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
-        self.recover_steer(id, queue).await?;
+        self.recover_steer(id, queue, None).await?;
         let refused = self.origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -177,7 +193,11 @@ impl ThreadQueueRequestProcessor {
         }
         // Never silently replay a rolled-back or unaccepted start, or resume
         // after process death.
-        queue.paused |= outcome != PendingInputOutcome::Recorded || !origin_present;
+        match outcome {
+            PendingInputOutcome::NotRecorded => queue.pause_unconfirmed(pending.submission_id.clone()),
+            PendingInputOutcome::RolledBack => queue.paused = true,
+            PendingInputOutcome::Recorded => queue.paused |= !origin_present,
+        }
         self.save(id, queue).await?;
         if outcome != PendingInputOutcome::NotRecorded {
             self.remove_origin(id, &pending.submission_id);

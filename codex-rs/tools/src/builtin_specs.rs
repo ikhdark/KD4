@@ -27,6 +27,7 @@ pub use multi_agents_spec::wait_agent_tool;
 pub use multi_agents_spec::criterion_evidence_policy_schema;
 pub use plan_spec::PLAN_CLOSING_EXAMPLE;
 pub use plan_spec::UPDATE_PLAN_TOOL_NAME;
+pub use plan_spec::PROPOSAL_HANDOFF;
 pub use plan_spec::create_update_plan_tool_for_role;
 pub use request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 pub use request_user_input_spec::create_request_user_input_tool;

@@ -53,7 +53,7 @@ pub(super) async fn estimate_pending_additional_context_tokens(sess: &Session, i
 pub(super) fn estimate_pending_tokens(
     input: &[TurnInput],
     injection_items: &[ResponseItem],
-    context_update_items: &[ResponseItem],
+    context_update_items: Vec<ResponseItem>,
     router: &ToolRouter,
     initial_context: bool,
 ) -> PendingTokenEstimate {
@@ -102,8 +102,8 @@ pub(super) fn estimate_pending_tokens(
             body_injection_tokens = body_injection_tokens.saturating_add(tokens);
         }
     }
-    let context_update_tokens = context_update_items.iter().fold(0i64, |tokens, item| {
-        tokens.saturating_add(estimate_item_token_count(item))
+    let context_update_tokens = context_update_items.into_iter().fold(0i64, |tokens, item| {
+        tokens.saturating_add(estimate_item_token_count(&item))
     });
     let tool_tokens = i64::try_from(
         router
@@ -134,7 +134,8 @@ pub(super) async fn projected_prompt_pressure(
     turn_context: &TurnContext,
     router: &ToolRouter,
     pending_token_estimate: PendingTokenEstimate,
-) -> ProjectedPromptPressure {
+    planned_history: &crate::context_manager::ContextManager,
+) -> Option<ProjectedPromptPressure> {
     let body_after_prefix = matches!(
         turn_context.config.model_auto_compact_token_limit_scope,
         AutoCompactTokenLimitScope::BodyAfterPrefix
@@ -145,6 +146,11 @@ pub(super) async fn projected_prompt_pressure(
     let instructions = super::super::policy_base_instructions(turn_context);
     let (history, auto_compact_window, calibration) =
         sess.projected_prompt_state(body_after_prefix).await;
+    if !history.matches_retirement_source(planned_history)
+        || history.reference_context_item() != planned_history.reference_context_item()
+    {
+        return None;
+    }
     let (active_context_tokens, committed_history_tokens) = history.projected_token_estimates(
         &instructions,
         &turn_context.model_info.input_modalities,
@@ -234,10 +240,10 @@ pub(super) async fn projected_prompt_pressure(
             local.saturating_sub(prefill).saturating_add(pending_token_estimate.body_growth_tokens),
         );
     }
-    ProjectedPromptPressure {
+    Some(ProjectedPromptPressure {
         total_tokens,
         auto_compact_scope_tokens,
-    }
+    })
 }
 
 fn projected_prompt_tokens_from_estimates(

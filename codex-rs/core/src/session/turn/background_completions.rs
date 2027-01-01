@@ -40,7 +40,6 @@ async fn background_completion_receipts(
     receipts: &[BackgroundCommandCompletion],
 ) -> Vec<ResponseItem> {
     use crate::context::AdditionalContextUserFragment;
-    use crate::context::ContextualUserFragment;
 
     /// With the whole output on display nothing is left to recover, and an
     /// empty field says nothing. An unknown success is a fact of its own.
@@ -57,10 +56,7 @@ async fn background_completion_receipts(
     }
 
     fn fragment(value: String) -> ResponseItem {
-        ContextualUserFragment::into(AdditionalContextUserFragment::new(
-            "background_completion".to_string(),
-            value,
-        ))
+        AdditionalContextUserFragment::runtime_notice("background_completion", &value)
     }
 
     fn set_preview(

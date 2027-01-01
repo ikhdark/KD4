@@ -33,7 +33,8 @@ const RUN_REQUIRED: &str = concat!(
 const WANTED_FAILURE: &str = "If one of these failures is the result that you wanted to see, say so in the answer.";
 /// The first words of the record, for a client that shows it.
 const NOT_RUN: &str = "No run of the changed code was seen after its last relevant edit";
-const NEWEST_RUN_FAILED: &str = "The latest run KD4 linked to the changed code failed, which can be intended:";
+const RUN_FAILED: &str = "A run KD4 linked to the changed code failed, which can be intended:";
+const MAX_LISTED_FAILURES: usize = 3;
 const NOT_PROVEN_BY_CHECKS: &str = "Compiling, checking or testing it does not show that it works.";
 
 const DIRECT_ROUTE: &str = "If permitted, start the file by its plain path or use a consumer that visibly exercises it.";
@@ -151,10 +152,19 @@ fn miss(command: &str, reason: Miss) -> String {
     }
 }
 
-/// For the user, about a failure that need not be a mistake.
-pub(super) fn failure_note(command: &str, reason: Miss) -> String {
-    let detail = miss(command, reason);
-    if matches!(reason, Miss::ServerExit(_)) { detail } else { format!("{NEWEST_RUN_FAILED} {detail}") }
+/// For the user, about failures that need not be mistakes, newest first.
+pub(super) fn failure_notes(failures: &[(String, Miss)]) -> Option<String> {
+    let (exits, failed): (Vec<_>, Vec<_>) = failures.iter().partition(|(_, reason)| matches!(reason, Miss::ServerExit(_)));
+    let listed = |rows: &[&(String, Miss)]| {
+        let mut text = rows.iter().take(MAX_LISTED_FAILURES).map(|(command, reason)| miss(command, *reason)).collect::<Vec<_>>();
+        if let Some(more) = rows.len().checked_sub(MAX_LISTED_FAILURES).filter(|more| *more > 0) {
+            text.push(format!("{more} more did too."));
+        }
+        text.join(" ")
+    };
+    let failed = (!failed.is_empty()).then(|| format!("{RUN_FAILED} {}", listed(&failed)));
+    let exits = (!exits.is_empty()).then(|| listed(&exits));
+    failed.into_iter().chain(exits).reduce(|notes, next| format!("{notes} {next}"))
 }
 
 impl Uncovered {

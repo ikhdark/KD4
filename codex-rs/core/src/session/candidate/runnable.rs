@@ -1,5 +1,6 @@
 //! Owns whether a source file holds anything that runs in the user's program, by its name and content.
 
+use codex_verification::runs::has_script;
 use std::path::Path;
 
 /// TypeScript drops these when it compiles.
@@ -24,14 +25,4 @@ pub(super) fn holds_program_code(path: &Path) -> bool {
         "htm" | "html" => source().is_some_and(|source| has_script(&source)),
         _ => true,
     }
-}
-
-/// Whether a page has code of its own, not only a reference to a script or a block of data.
-fn has_script(page: &str) -> bool {
-    let page = page.to_ascii_lowercase();
-    page.match_indices("<script").any(|(at, tag)| {
-        let Some((attributes, rest)) = page[at + tag.len()..].split_once('>') else { return false };
-        let code = rest.split("</script").next().unwrap_or_default();
-        !code.trim().is_empty() && !["json", "importmap", "text/template", "text/html"].iter().any(|data| attributes.contains(data))
-    })
 }

@@ -122,7 +122,7 @@ impl Index {
     }
 
     pub async fn scan(reader: &mut Reader<'_>, selectors: &[FileSelector], size: u64,
-        mut chunk: Vec<u8>) -> Result<Self, String> {
+        mut chunk: Vec<u8>, mut line_scan: Option<&mut super::LineScan>) -> Result<Self, String> {
         let mut index = Self::default();
         for (i, selector) in selectors.iter().enumerate() {
             match selector {
@@ -132,6 +132,9 @@ impl Index {
                 }
                 _ => {}
             }
+        }
+        if index.boundaries.is_empty() {
+            line_scan = None;
         }
         if index.searches.is_empty() && index.boundaries.is_empty() {
             return Ok(index);
@@ -158,6 +161,9 @@ impl Index {
         let mut utf8 = Vec::new();
         loop {
             let end = pos + chunk.len();
+            if let Some(scan) = line_scan.as_deref_mut() {
+                scan.update(pos as u64, &chunk);
+            }
             utf8.extend_from_slice(&chunk);
             match super::super::encoding::display_page(&utf8, pos == 0, end < size as usize) {
                 super::super::encoding::DisplayPage::Text(text) => {

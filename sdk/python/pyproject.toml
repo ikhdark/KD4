@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   "pydantic>=2.12",
-  "openai-codex-cli-bin==0.149.0",
+  "openai-codex-cli-bin==0.0.0a265342566609426",
   "packaging>=24.2",
   "tomli>=2.0.1; python_version < '3.11'",
 ]
@@ -61,10 +61,14 @@ combine-as-imports = true
 [tool.uv]
 environments = ["sys_platform == 'win32'"]
 exclude-newer = "7 days"
-exclude-newer-package = { openai-codex-cli-bin = "2026-08-21T06:00:00Z" }
 index-strategy = "first-index"
+
+[tool.uv.sources]
+openai-codex-cli-bin = [
+  { path = "../../_build/python/0.0.0-alpha.265342566609426/wheels/openai_codex_cli_bin-0.0.0a265342566609426-py3-none-win_arm64.whl", marker = "platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'arm64'" },
+  { path = "../../_build/python/0.0.0-alpha.265342566609426/wheels/openai_codex_cli_bin-0.0.0a265342566609426-py3-none-win_amd64.whl", marker = "platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64'" },
+]
 
 [tool.uv.pip]
 exclude-newer = "7 days"
-exclude-newer-package = { openai-codex-cli-bin = "2026-08-21T06:00:00Z" }
 index-strategy = "first-index"

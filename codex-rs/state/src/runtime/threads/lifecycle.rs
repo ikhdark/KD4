@@ -239,6 +239,9 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         tx.commit().await?;
         self.schedule_deleted_thread_log_cleanup();
         durable.restore().await;
+        if let Err(error) = self.purge_deleted_thread_queues(&thread_ids_json).await {
+            warn!(target: "codex_state::runtime::threads", %error, "queue purge deferred until state restart");
+        }
 
         Ok(rows_affected)
     }

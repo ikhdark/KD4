@@ -1,12 +1,14 @@
 //! Owns the exact-attempt snapshot shown to a parent agent, and its one locator.
 
 use codex_agent_task_store::AgentReceipt;
+use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::SourceManifest;
 use codex_tools::builtin_specs::AgentAcceptance as Acceptance;
+use codex_verification::delegation::Settlement;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -20,8 +22,8 @@ use crate::session::turn_execution::WaitOwnerAdapter;
 pub(super) const INLINE_RECEIPT_BYTES: usize = 24 * 1024;
 
 /// Its own line, so that the attempt labels stay as compaction knows them.
-pub(crate) const HOST_MANIFESTS_OMITTED: &str =
-    "Left out below: source_manifest, handoff_source_manifest and host_layouts, source evidence that only the host uses. The pinned agent_task/get has them.";
+pub(crate) const SOURCE_LISTS_OMITTED: &str =
+    "Left out below: source_manifest, handoff_source_manifest and host_layouts, source evidence that only the host uses, and report_reads.sources, the file revisions behind the report's citations. The pinned agent_task/get has them and says which files changed since.";
 
 /// The same exact-attempt snapshot for agent_task/get and automatic handoff.
 /// Neither path asserts current gate state or workspace freshness.
@@ -35,13 +37,39 @@ pub(crate) struct AgentAttemptResult {
     #[serde(skip)]
     pub(crate) projected_from: Option<codex_protocol::protocol::AgentStatus>,
     #[serde(skip)]
-    pub(crate) host_manifests_omitted: bool,
+    pub(crate) source_lists_omitted: bool,
+    // Advisory at delivery only, never part of the immutable seal.
+    #[serde(skip)]
+    settlement: Option<Settlement>,
 }
 
-/// Takes the content hashes of the whole write scope out of a copy for the model. They can be
-/// larger than the result itself; the stored receipt keeps them.
-pub(super) fn take_host_manifest(receipt: &mut AgentReceipt) -> (Option<SourceManifest>, codex_agent_task_store::HostLayouts) {
-    (receipt.handoff_source_manifest.take(), std::mem::take(&mut receipt.host_layouts))
+/// The content hashes of the whole write scope and of every file that a report cites. They can be
+/// larger than the result itself, so a copy for the model goes without them.
+pub(super) struct SourceLists {
+    handoff: Option<SourceManifest>,
+    layouts: codex_agent_task_store::HostLayouts,
+    reads: Option<codex_agent_task_store::ReportReads>,
+}
+
+impl SourceLists {
+    pub(super) fn take(receipt: &mut AgentReceipt) -> Self {
+        let counts = receipt.report_reads.as_ref().map(|reads| reads.counts());
+        Self {
+            handoff: receipt.handoff_source_manifest.take(),
+            layouts: std::mem::take(&mut receipt.host_layouts),
+            reads: std::mem::replace(&mut receipt.report_reads, counts),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.handoff.is_none() && self.reads.as_ref().is_none_or(|reads| reads.sources().len() == 0)
+    }
+
+    pub(super) fn restore(self, receipt: &mut AgentReceipt) {
+        receipt.handoff_source_manifest = self.handoff;
+        receipt.host_layouts = self.layouts;
+        receipt.report_reads = self.reads;
+    }
 }
 
 /// The one call that reads a stored task or, with `attempt_id`, an exact attempt and its
@@ -69,22 +97,25 @@ pub(super) fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTas
 impl AgentAttemptResult {
     pub(crate) fn new(attempt: Attempt, receipt: Option<AgentReceipt>) -> Self {
         Self {
-            attempt, receipt, projected_from: None, host_manifests_omitted: false,
+            attempt, receipt, projected_from: None, source_lists_omitted: false,
             acceptance: Acceptance::NotEvaluated,
+            settlement: None,
         }
     }
 
-    /// The snapshot for automatic delivery, without what only the host uses.
+    /// The snapshot for automatic delivery, without the source lists.
     pub(crate) fn delivered(
-        mut attempt: Attempt,
-        mut receipt: Option<AgentReceipt>,
+        task: AgentTask,
         projected_from: Option<codex_protocol::protocol::AgentStatus>,
     ) -> Self {
+        let mut attempt = task.current_attempt;
+        let mut receipt = task.receipt;
         let baseline = attempt.amendment.as_mut().and_then(|amendment| amendment.source_manifest.take());
-        let handoff = receipt.as_mut().and_then(|receipt| take_host_manifest(receipt).0);
+        let lists = receipt.as_mut().map(SourceLists::take);
         Self {
             projected_from,
-            host_manifests_omitted: baseline.is_some() || handoff.is_some(),
+            settlement: task.delegation_coverage.map(|coverage| coverage.settlement),
+            source_lists_omitted: baseline.is_some() || lists.is_some_and(|lists| !lists.is_empty()),
             ..Self::new(attempt, receipt)
         }
     }
@@ -110,10 +141,18 @@ impl AgentAttemptResult {
             .then_some(receipt)
     }
 
+    fn bound_receipt(&self, binding: &AgentTaskBinding) -> Option<&AgentReceipt> {
+        let receipt = self.sealed_receipt()?;
+        receipt_matches_binding(receipt, binding).then_some(receipt)
+    }
+
+    pub(crate) fn bound_settlement(&self, binding: &AgentTaskBinding) -> Option<Settlement> {
+        self.bound_receipt(binding)?;
+        self.settlement
+    }
+
     pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
-        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
-            return None;
-        }
+        self.bound_receipt(binding)?;
         let mut bytes = vec![0; INLINE_RECEIPT_BYTES];
         let mut space = bytes.as_mut_slice();
         serde_json::to_writer(&mut space, self).ok()?;
@@ -125,10 +164,7 @@ impl AgentAttemptResult {
     /// The bound verdict with the changed paths, so that it covers everything the receipt's
     /// own text says.
     pub(crate) fn bound_verdict(&self, binding: &AgentTaskBinding) -> Option<Value> {
-        let receipt = self.sealed_receipt()?;
-        if !receipt_matches_binding(receipt, binding) {
-            return None;
-        }
+        let receipt = self.bound_receipt(binding)?;
         let mut verdict = self.verdict()?;
         let changes = &receipt.declared_changes;
         if !changes.is_empty() {
@@ -154,7 +190,7 @@ impl AgentAttemptResult {
             "status": receipt.status,
             "sealed_at": receipt.sealed_at,
             "summary": receipt.summary,
-            "report_reads": receipt.report_reads,
+            "report_reads": receipt.report_reads.as_ref().map(|reads| reads.counts()),
             "criterion_results": criteria,
             "blockers": receipt.blockers,
             "risks": receipt.risks,

@@ -102,13 +102,15 @@ impl Session {
         if tracked("apps_instructions") {
             world_state.add_section(AppsInstructionsState);
         }
-        if turn_context.model_info.include_plugin_usage_instructions
-            || tracked("plugins_instructions")
-        {
-            world_state.add_section(PluginsInstructionsState::new(
-                turn_context.model_info.include_plugin_usage_instructions
-                    && step_context.mcp.plugins_available(),
-            ));
+        if step_context.needs_plugin_router() {
+            // Before router finalization, leave this section untracked rather
+            // than inferring either availability or removal from a catalog.
+            if let Some(router) = step_context.tool_router() {
+                let available = crate::mcp::visible_plugin_servers(step_context, router).await.next().is_some();
+                world_state.add_section(PluginsInstructionsState::new(available));
+            }
+        } else if turn_context.model_info.include_plugin_usage_instructions || tracked("plugins_instructions") {
+            world_state.add_section(PluginsInstructionsState::new(false));
         }
         if turn_context.persistent() {
             world_state.add_section(turn_context.persistent_guidance());

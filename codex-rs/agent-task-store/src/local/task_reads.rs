@@ -87,7 +87,7 @@ impl LocalAgentTaskStore {
             .map(|(receipt, _)| receipt);
         let gates = load_current_gates_tx(&mut transaction, assignment_id, &current_attempt).await?;
         let validation_calls: Vec<ValidationCall> = sqlx::query(
-            "SELECT body_json FROM validation_calls WHERE attempt_id = ? ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
+            "SELECT body_json FROM validation_call_timeline WHERE attempt_id = ? ORDER BY observation",
         )
         .bind(current_attempt.attempt_id.to_string())
         .fetch_all(&mut *transaction)

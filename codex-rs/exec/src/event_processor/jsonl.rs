@@ -260,9 +260,13 @@ impl EventProcessorWithJsonOutput {
             message,
             ..Default::default()
         };
-        self.last_critical_error = Some(error.clone());
         events.push(ThreadEvent::Error(error.clone()));
-        events.push(self.failed_turn_event(error, TurnFailureDisposition::TransportLost, None));
+        // Losing the local notification stream after a terminal provider
+        // error must not erase the known no-replay decision from turn.failed.
+        let terminal_error = self.last_critical_error.take()
+            .filter(|prior| prior.replay_disposition.is_some())
+            .unwrap_or(error);
+        events.push(self.failed_turn_event(terminal_error, TurnFailureDisposition::TransportLost, None));
         events
     }
 }
@@ -360,6 +364,7 @@ impl EventProcessor for EventProcessorWithJsonOutput {
             message,
             code: Some("session_persistence_unconfirmed".to_string()),
             phase: Some("finalization".to_string()),
+            ..Default::default()
         }));
     }
 }

@@ -27,7 +27,9 @@ import time
 import tomllib
 import uuid
 
-from scripts.build.rust_tool_env import compiler_creation_flags
+from scripts.build.cargo_config import cargo_config_layers, cargo_config_paths
+from scripts.build.cargo_config import cargo_home_path as cargo_home_path  # Re-export for lane callers.
+from scripts.build.rust_tool_env import RUSTUP_NO_INSTALL, compiler_creation_flags
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.process_owner import CleanupFailed, check_operation, run_owned
 
@@ -1205,40 +1207,16 @@ def _config_jobs(value, cwd, *, reject_alias=None, optional=False):
         if reject_alias in aliases:
             _refuse_cargo_alias(reject_alias, source)
 
-    def from_file(path, parents, *, optional=False):
-        check_operation()
-        identity = path.resolve()
-        if identity in parents:
-            raise ValueError(f"Cargo config include cycle at {path}")
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        except (FileNotFoundError, NotADirectoryError):
-            if optional:
-                return None
-            raise
-        if reject_alias is not None:
-            check_alias(data, path)
-        included_jobs = None
-        include = data.get("include", [])
-        if isinstance(include, str):  # Older Cargo's unstable config-include accepted a single path.
-            include = [include]
-        if not isinstance(include, list):
-            raise ValueError(f"Cargo config include must be an array: {path}")
-        for entry in include:
-            if isinstance(entry, str):
-                other, allow_missing = entry, False
-            elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                other, allow_missing = entry["path"], entry.get("optional", False)
-            else:
-                raise ValueError(f"invalid Cargo config include entry in {path}")
-            jobs = from_file(path.parent / other, (*parents, identity), optional=allow_missing)
-            if jobs is not None:
-                included_jobs = jobs
-        build = data.get("build", {})
-        return build.get("jobs", included_jobs) if isinstance(build, dict) else included_jobs
-
     if isinstance(value, Path) or "=" not in value:
-        return from_file(cwd / value, (), optional=optional)
+        jobs = None
+        # Validate the whole graph for aliases even after jobs is known.
+        for layer in cargo_config_layers(cwd / value, optional=optional, before_read=check_operation):
+            if reject_alias is not None:
+                check_alias(layer.document, layer.path)
+            build = layer.document.get("build", {})
+            if jobs is None and isinstance(build, dict):
+                jobs = build.get("jobs")
+        return jobs
     data = tomllib.loads(value)
     if reject_alias is not None:
         check_alias(data, "--config")
@@ -1253,48 +1231,13 @@ _CARGO_SHORTHANDS = {**_DIRECT_CARGO_SHORTHANDS, "r": "run", "t": "test", "rm": 
 _DIRECT_CARGO_BUILDS = {"build", "check", "rustc", "clippy", "doc"}
 
 
-def _windows_user_profile() -> Path:
-    # Cargo uses the current Windows process token when USERPROFILE is missing.
-    # Path.home() instead consults the Python process's environment, including
-    # HOMEDRIVE/HOMEPATH, and would not faithfully model a supplied child env.
-    get_profile = ctypes.WinDLL("userenv", use_last_error=True, winmode=0x800).GetUserProfileDirectoryW
-    get_profile.argtypes = (w.HANDLE, w.LPWSTR, ctypes.POINTER(w.DWORD))
-    get_profile.restype = w.BOOL
-    profile = ctypes.create_unicode_buffer(32768)
-    size = w.DWORD(len(profile))
-    if not get_profile(w.HANDLE(-4), profile, ctypes.byref(size)):  # GetCurrentProcessToken()
-        raise ctypes.WinError(ctypes.get_last_error())
-    return Path(profile.value)
-
-
-def cargo_home_path(env, cwd: Path) -> Path:
-    """Cargo home for the actual launch environment and effective Cargo cwd."""
-    env = {key.upper(): value for key, value in env.items()}
-    configured = env.get("CARGO_HOME")
-    if configured:
-        return cwd / Path(configured)
-    profile = env.get("USERPROFILE")
-    home = Path(profile) if profile else _windows_user_profile()
-    return cwd / home / ".cargo"
-
-
-def _cargo_config_paths(env, cwd):
-    """Cargo lookup order, from the working directory out to CARGO_HOME."""
-    directories = [folder / ".cargo" for folder in (cwd, *cwd.parents)]
-    directories.append(cargo_home_path(env, cwd))
-    for folder in dict.fromkeys(Path(os.path.abspath(path)) for path in directories):
-        legacy = folder / "config"
-        # Cargo prefers the extensionless file when both names exist.
-        yield legacy if legacy.is_file() else folder / "config.toml"
-
-
 def _check_cargo_alias(alias, env, cwd):
     # Before rewriting a shorthand (or pinning Clippy), check the original
     # alias lookup context rather than silently discarding its arguments.
     env_key = f"CARGO_ALIAS_{alias.upper()}"
     if any(key.upper() == env_key for key in env):
         _refuse_cargo_alias(alias, env_key)
-    for config in _cargo_config_paths(env, cwd):
+    for config in cargo_config_paths(env, cwd):
         _config_jobs(config, cwd, reject_alias=alias, optional=True)
 
 
@@ -1312,7 +1255,7 @@ def _finish_config_job_limit(configured, env, cwd, logical, *, explicit):
     # when the caller deliberately overrides it through Cargo's higher layers.
     # Already-supported CLI/env managed limits still combine conservatively.
     if configured is None and not explicit and not env.get("CARGO_BUILD_JOBS"):
-        for path in _cargo_config_paths(env, cwd):
+        for path in cargo_config_paths(env, cwd):
             configured = _config_jobs(path, cwd, optional=True)
             if configured is not None:
                 break
@@ -2098,6 +2041,7 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
     """
     inherited_env = kwargs.pop("env", None)
     env = dict(os.environ if inherited_env is None else inherited_env)
+    env.update(RUSTUP_NO_INSTALL)
     record = resource_record if resource_record is not None else {}
     record.update(schemaVersion=1, command=list(command), laneWaitMs=lane_wait_ms,
                   status="pending", samples=[], startedUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))

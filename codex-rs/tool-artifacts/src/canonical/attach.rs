@@ -222,7 +222,7 @@ fn stage_attach_canonical_output_artifact(
             error: Some("existing artifact does not match the canonical byte prefix".to_string()),
         });
     }
-    let metadata_budget = CanonicalMetadataBudget::new(&canonical).map_err(|error| CanonicalOutputArtifact {
+    let metadata_budget = CanonicalMetadataBudget::new(&canonical, stage_admission.address_budget).map_err(|error| CanonicalOutputArtifact {
         id: Some(id),
         retained_bytes: existing.len() as u64,
         complete: false,

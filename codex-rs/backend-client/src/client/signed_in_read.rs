@@ -30,12 +30,44 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
     http_clients: &RouteAwareClientPool,
     timeout: Duration,
 ) -> anyhow::Result<T> {
+    read_json(
+        url,
+        auth,
+        auth_manager,
+        http_clients,
+        Instant::now() + timeout,
+        |_| Ok(()),
+    )
+    .await
+}
+
+impl super::Client {
+    /// Read one page with the caller's listing deadline and decoded body budget.
+    pub async fn get_json_page_with_recovery<T: DeserializeOwned>(
+        url: &str,
+        auth: &CodexAuth,
+        auth_manager: Option<&Arc<AuthManager>>,
+        http_clients: &RouteAwareClientPool,
+        deadline: Instant,
+        charge_chunk: impl FnMut(usize) -> anyhow::Result<()>,
+    ) -> anyhow::Result<T> {
+        read_json(url, auth, auth_manager, http_clients, deadline, charge_chunk).await
+    }
+}
+
+async fn read_json<T: DeserializeOwned>(
+    url: &str,
+    auth: &CodexAuth,
+    auth_manager: Option<&Arc<AuthManager>>,
+    http_clients: &RouteAwareClientPool,
+    deadline: Instant,
+    mut charge_chunk: impl FnMut(usize) -> anyhow::Result<()>,
+) -> anyhow::Result<T> {
     anyhow::ensure!(
         auth.get_account_id().is_some(),
         "ChatGPT account ID not available, please re-run `codex login`"
     );
 
-    let deadline = Instant::now() + timeout;
     let provider = match auth_manager {
         Some(manager) => codex_model_provider::auth_provider_from_auth_manager(
             Arc::clone(manager),
@@ -65,11 +97,18 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
 
         let status = response.status();
         if status.is_success() {
-            let body = timeout_at(deadline, response.bytes())
-                .await
-                .context(READ_TIMED_OUT)?
-                .map_err(codex_http_client::HttpError::without_url)
-                .context("Failed to read ChatGPT response body")?;
+            let mut body = Vec::new();
+            loop {
+                anyhow::ensure!(Instant::now() < deadline, READ_TIMED_OUT);
+                let chunk = timeout_at(deadline, response.chunk())
+                    .await
+                    .context(READ_TIMED_OUT)?
+                    .map_err(codex_http_client::HttpError::without_url)
+                    .context("Failed to read ChatGPT response body")?;
+                let Some(chunk) = chunk else { break };
+                charge_chunk(chunk.len())?;
+                body.extend_from_slice(&chunk);
+            }
             // Serde errors can quote rejected values in the error chain.
             let result = serde_json::from_slice(&body).map_err(|error| {
                 anyhow::anyhow!(

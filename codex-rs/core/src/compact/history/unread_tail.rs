@@ -42,11 +42,19 @@ pub(super) fn is_interruption_boundary(item: &ResponseItem) -> bool {
             Some(ContentItem::InputText { text }) if crate::context::TurnAborted::matches_text(text)))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::compact) enum ObservationKind {
+    Assistant,
+    Tool,
+    Interruption,
+}
+
 pub(in crate::compact) fn source_observations(
     items: &[ResponseItem],
     window_start: usize,
     projected_items: &[ResponseItem],
-) -> Vec<(usize, ResponseItem)> {
+) -> Vec<(usize, ObservationKind, ResponseItem)> {
     // Expired advice is developer-only: it cannot change call pairing, model
     // boundaries, or summary identity. Select in the source index space before
     // cloning, then apply the history owner's exact advice-retention predicate.
@@ -55,30 +63,35 @@ pub(in crate::compact) fn source_observations(
     let ambiguous_calls = ambiguous_compaction_calls(items, &pairs, end);
     let trimmed = !std::ptr::eq(items, projected_items);
     crate::context_manager::current_turn_advice_items(items)
-        .filter(|(index, item)| {
+        .filter_map(|(index, item)| {
             // A search receipt can replace even an unread output for request fit.
             // Its hash alone cannot restore the original result set.
             if trimmed
                 && matches!(item, ResponseItem::ToolSearchOutput { .. })
-                && projected_items.get(*index) != Some(*item)
+                && projected_items.get(index) != Some(item)
             {
-                return true;
+                return Some((index, ObservationKind::Tool, item.clone()));
             }
             // A tail phase checkpoint still retires consumed outputs above it;
             // a pinned summarizer input applies it as sampling did.
-            (*index < end
-                || crate::tool_history::phase_checkpoint_ids(item).is_some())
-                && !pairs[*index].is_some_and(|paired| *index < end && paired >= end)
-                && !ambiguous_calls.contains(index)
-                // Earlier handoffs have their own archives. Carried tool results
-                // and interruption boundaries are archived only on consumption,
-                // even when they precede the previous opaque checkpoint.
-                && (compaction_output_call_id(item).is_some()
-                    || is_interruption_boundary(item)
-                    || (*index >= window_start
-                        && matches!(item, ResponseItem::Message { role, .. } if role == "assistant")))
+            if (index >= end && crate::tool_history::phase_checkpoint_ids(item).is_none())
+                || pairs[index].is_some_and(|paired| index < end && paired >= end)
+                || ambiguous_calls.contains(&index)
+            {
+                return None;
+            }
+            // Earlier handoffs have their own archives. Carried tool results
+            // and interruption boundaries are archived only on consumption,
+            // even when they precede the previous opaque checkpoint.
+            let kind = match item {
+                ResponseItem::Message { role, .. } if role == "assistant" && index >= window_start =>
+                    ObservationKind::Assistant,
+                _ if is_interruption_boundary(item) => ObservationKind::Interruption,
+                _ if compaction_output_call_id(item).is_some() => ObservationKind::Tool,
+                _ => return None,
+            };
+            Some((index, kind, item.clone()))
         })
-        .map(|(index, item)| (index, item.clone()))
         .collect()
 }
 

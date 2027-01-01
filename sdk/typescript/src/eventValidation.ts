@@ -49,7 +49,12 @@ const commandOutputMetadata = (value: unknown) =>
     nullableText(value.failure_cause) &&
     nullableText(value.raw_output_artifact_id));
 const error = (value: unknown) =>
-  object(value) && text(value.message) && optionalText(value.code) && optionalText(value.phase);
+  object(value) &&
+  text(value.message) &&
+  optionalText(value.code) &&
+  optionalText(value.phase) &&
+  (optionalText(value.codex_error_info) || object(value.codex_error_info)) &&
+  (value.replay_disposition === undefined || value.replay_disposition === "doNotReplayOutcomeUnknown");
 const usage = (value: unknown) =>
   value === null ||
   (object(value) &&

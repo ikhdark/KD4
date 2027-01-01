@@ -35,12 +35,11 @@ pub(crate) struct ShellCommandPreparation<'a> {
 
 /// Prepares the shared PowerShell handoff used by direct shell and unified exec launches.
 pub(crate) async fn prepare_shell_command(input: ShellCommandPreparation<'_>) -> Vec<String> {
-    let command = input.command;
-    if extract_powershell_command(command).is_none() {
-        return command.to_vec();
-    }
-
     let proof_command = input.command_for_approval;
+    // Only re-encode the exact owned script_body envelope. Opaque commands
+    // never become policy input and are never decoded as arbitrary source.
+    let encoded = extract_powershell_command(input.command).is_none();
+    let command = if encoded { proof_command } else { input.command };
     let approved_direct_command = if let Some(approved) = input.approved_powershell_direct_argv {
         let cwd = input.proof_cwd;
         prove_noprofile_powershell_direct_argv_async(proof_command, cwd, input.env)
@@ -50,15 +49,34 @@ pub(crate) async fn prepare_shell_command(input: ShellCommandPreparation<'_>) ->
     } else {
         false
     };
-    if approved_direct_command {
-        return command.to_vec();
+    // Proof can also certify a literal the conservative syntax guard
+    // would reject (e.g. a double-quoted argument without substitutions).
+    // Never transfer that proof to a different script or shell.
+    let wrapped = if approved_direct_command && command == proof_command
+        && let [.., flag, script] = command
+        && flag == "-Command"
+    {
+        let mut launch = command.to_vec();
+        let source = codex_shell_command::powershell::script_with_native_exit_code(script);
+        launch[command.len() - 1] = source.into_owned();
+        if encoded {
+            prefix_powershell_script_with_utf8(&launch)
+        } else {
+            launch
+        }
+    } else {
+        let prepared = prefix_powershell_script_with_utf8(command);
+        [proof_command, command]
+            .into_iter()
+            .filter_map(|candidate| extract_powershell_command(candidate).map(|(_, script)| script))
+            .find_map(|script| preserve_powershell_native_exit_code(&prepared, script))
+            .unwrap_or(prepared)
+    };
+    if encoded {
+        codex_command_analysis::command_shape::reencode_powershell_launch(
+            input.command, proof_command, &wrapped,
+        ).unwrap_or_else(|| input.command.to_vec())
+    } else {
+        wrapped
     }
-    let command = prefix_powershell_script_with_utf8(command);
-    // Preserve native status when either inspectable source matches the
-    // script suffix prepared for launch.
-    [input.command_for_approval, input.command]
-        .into_iter()
-        .filter_map(|candidate| extract_powershell_command(candidate).map(|(_, script)| script))
-        .find_map(|script| preserve_powershell_native_exit_code(&command, script))
-        .unwrap_or(command)
 }

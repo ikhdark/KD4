@@ -164,11 +164,15 @@ pub fn select_current_file_snapshot(
     if let Some(result) = key.as_ref().and_then(|key| cache.get(key)) {
         return Ok((*result).clone());
     }
-    let (result, continuation) = match budget {
-        FileSelectionBudget::Script => select_file_snapshot_for_script(canonical, selectors)?,
-        FileSelectionBudget::Model(tokens) => {
-            select_file_snapshot_with_ceiling(canonical, selectors, tokens)?
+    let ((result, continuation), encoded) = match budget {
+        FileSelectionBudget::Script => {
+            let (selection, bytes) = script::select_with_size(canonical, selectors)?;
+            (selection, Some(bytes))
         }
+        FileSelectionBudget::Model(tokens) => (
+            select_file_snapshot_with_ceiling(canonical, selectors, tokens)?,
+            None,
+        ),
     };
     // A normal default preview can have an exact continuation. It carries
     // no artifact ID; the caller binds recovery to this new observation.
@@ -185,7 +189,7 @@ pub fn select_current_file_snapshot(
                 })
         })
         && result.results.iter().all(|row| row.exact_bytes.unwrap_or(0) <= 256 * 1024)
-        && let Ok(encoded) = script_pages::serialized_len(&result)
+        && let Some(encoded) = encoded.or_else(|| script_pages::serialized_len(&result).ok())
         && let Ok(inputs) = script_pages::serialized_len(&key.inputs)
         && encoded.saturating_add(inputs) <= 256 * 1024
     {

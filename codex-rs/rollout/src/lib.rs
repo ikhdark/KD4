@@ -10,6 +10,7 @@ pub(crate) mod list;
 pub(crate) mod metadata;
 mod payload_artifact;
 mod diagnostic_revision;
+mod history_gap;
 mod persistence_metrics;
 pub(crate) mod policy;
 pub(crate) mod recorder;

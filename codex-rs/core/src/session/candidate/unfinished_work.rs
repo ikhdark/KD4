@@ -1,6 +1,7 @@
 //! What unfinished work has changed and run so far, across its turns and a restart: that of an open
 //! plan, or of a turn that ended without an answer.
 
+mod outcomes;
 mod recovery;
 
 pub(in crate::session) use recovery::restore_unfinished_work;
@@ -49,6 +50,9 @@ struct Seen {
     /// The same uninterrupted layout chain may span several restarts. Keep the actual run hash above.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     layout_origins: BTreeMap<PathBuf, String>,
+    /// Original launches and outstanding failures, including failed-only revisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outcomes: Vec<codex_verification::runs::Ran>,
     /// What the model was asked to run.
     asked: Contents,
 }
@@ -82,28 +86,6 @@ impl UnfinishedWork {
 
     fn seen(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A restarted session does not know the commands before it.
-    pub(super) fn record_runs(&self, contents: Contents, mut origins: BTreeMap<PathBuf, String>) {
-        let mut seen = self.seen();
-        origins.retain(|path, _| contents.contains_key(path));
-        seen.layout_origins.retain(|path, _| !contents.contains_key(path));
-        seen.layout_origins.extend(origins);
-        seen.ran.extend(contents);
-    }
-
-    /// Those of the files that a run covered as they are now.
-    pub(super) fn ran(&self, contents: &Contents, origins: &BTreeMap<PathBuf, String>) -> BTreeSet<PathBuf> {
-        let seen = self.seen();
-        let prior = origins.iter().filter_map(|(path, sha)| {
-            let actual = seen.ran.get(path)?.as_ref()?;
-            (actual == sha || seen.layout_origins.get(path) == Some(sha)).then_some(path)
-        });
-        // A carried run also needs its layout proof, including after a classifier upgrade.
-        unchanged(contents, &seen.ran)
-            .filter(|path| !seen.layout_origins.contains_key(*path))
-            .chain(prior).cloned().collect()
     }
 
     /// Remember that the model was asked to run these files as they are now.

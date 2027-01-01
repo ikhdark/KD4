@@ -140,6 +140,7 @@ impl Session {
         (reference_context_item, world_state_baseline, fragment_digests): (
             Option<TurnContextItem>, Option<WorldStateSnapshot>, Vec<ContextFragmentDigest>,
         ),
+        reason: codex_analytics::CompactionReason,
         operation: codex_protocol::protocol::CompactionOperation,
         cancellation_token: CancellationToken,
     ) -> CodexResult<()> {
@@ -229,6 +230,7 @@ impl Session {
                 session.thread_id.to_string(),
                 turn_context.sub_id.clone(),
             )?;
+            Self::validate_transition_checkpoint(&turn_context, reason, &source_history, &items)?;
             let compacted_item = CompactedItem {
                 replacement_history: items.clone(),
                 provenance,

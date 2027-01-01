@@ -15,6 +15,7 @@ use std::io;
 
 mod call_arguments;
 mod outstanding;
+mod pages;
 mod process_records;
 mod shutdown_corrections;
 mod work_graph;
@@ -32,10 +33,10 @@ use process_records::ProcessHandles;
 use work_graph::WorkGraph;
 use outstanding::summarize_outstanding;
 
-const RESUME_FILTER_RECOVERY: &str = concat!(
-    "Use resume_filter for bounded lookups of known call, parent cell, session or artifact identities. ",
-    "Filters are conjunctive, not pages of the full inventory. Keep uninspected operations and evidence unresolved; follow their original owners, not replay.",
-);
+const INVALID_IDENTITY: &str =
+    "resume_filter identities must be nonempty, at most 512 bytes and contain no control characters; use occurrence from the inventory for a longer call ID";
+const INVALID_OCCURRENCE: &str =
+    "resume_filter.occurrence requires rollout_item_index and a 64-digit lowercase sha256 from the invocation. It selects invocations and arguments only; combine only with call_id or unresolved_only.";
 const INVENTORY_POPULATION: &str =
     "retained durable command lifecycle/process checkpoints and unmatched prior-turn invocations, current process owner, and history/command artifact references; omitted historical records and unrecorded effects remain unknown";
 const INVENTORY_CONSISTENCY: &str =
@@ -77,6 +78,13 @@ pub(crate) fn progress_view(identity: &Value, filter: Option<&ResumeInventoryFil
         "/outstanding" if view["kind"] == "resume_state_summary" && view["version"] == 1 => {
             let fields = view.as_object_mut()?;
             fields.remove("observed_at");
+            // An overflow page's artifact ID changes even for the same rows.
+            // Keep the row digest, coverage and gaps, not the transport links.
+            if let Some(pages) = fields.get_mut("pages").and_then(Value::as_object_mut) {
+                for group in pages.values_mut().filter_map(Value::as_object_mut) {
+                    group.remove("first");
+                }
+            }
             if filter.is_some_and(ResumeInventoryFilter::has_identity) {
                 fields.remove("unfiltered_durable_operations");
             }
@@ -86,8 +94,8 @@ pub(crate) fn progress_view(identity: &Value, filter: Option<&ResumeInventoryFil
     Some(json!({"selector":selector, "selection":filter, "view":view}))
 }
 
-// Match the read_file text-snapshot limit. Reject the entire selection rather
-// than publishing a snapshot with missing rows or unresolvable exact pointers.
+// The ordinary read_file snapshot, including its summary, must fit in full.
+// Overflow uses independently retained pages from the very same observation.
 const RESUME_INVENTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 struct InventoryWriter<W> {
@@ -100,16 +108,12 @@ impl<W: io::Write> InventoryWriter<W> {
         Self { inner, remaining: RESUME_INVENTORY_MAX_BYTES }
     }
 
-    fn write_json(&mut self, value: &impl serde::Serialize) -> Result<(), String> {
-        serde_json::to_writer_pretty(&mut *self, value).map_err(|error| {
-            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-                format!(
-                    "Resume inventory incomplete: selection exceeds the {RESUME_INVENTORY_MAX_BYTES}-byte snapshot budget; no inventory snapshot was produced. {RESUME_FILTER_RECOVERY}"
-                )
-            } else {
-                error.to_string()
-            }
-        })
+    fn write_json(&mut self, value: &impl serde::Serialize) -> Result<bool, String> {
+        match serde_json::to_writer_pretty(&mut *self, value) {
+            Ok(()) => Ok(true),
+            Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
@@ -128,12 +132,31 @@ impl<W: io::Write> io::Write for InventoryWriter<W> {
     }
 }
 
+/// Index distinguishes repeated identical invocations. The digest binds that slot to
+/// the full typed call (including unabridged IDs and inputs) and effective turn.
+/// A skipped or restored history record must not silently retarget an old lookup.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InvocationOccurrence {
+    rollout_item_index: usize,
+    sha256: String,
+}
+
+impl InvocationOccurrence {
+    pub(super) fn new(index: usize, turn: &str, item: &ResponseItem) -> Self {
+        let bytes = serde_json::to_vec(&(index, turn, item)).expect("serializable invocation");
+        Self { rollout_item_index: index, sha256: crate::tool_history::sha256(&bytes) }
+    }
+}
+
 /// Selection is read-only and conjunctive; it never creates a control grant.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResumeInventoryFilter {
     pub parent_cell_id: Option<String>,
     pub call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occurrence: Option<InvocationOccurrence>,
     pub artifact_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<u32>,
@@ -145,19 +168,30 @@ impl ResumeInventoryFilter {
     pub(crate) fn validate(&self) -> Result<(), String> {
         for value in [&self.parent_cell_id, &self.call_id, &self.artifact_id].into_iter().flatten() {
             if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-                return Err("resume_filter identities must be nonempty, at most 512 bytes and contain no control characters".into());
+                return Err(INVALID_IDENTITY.into());
             }
+        }
+        if let Some(key) = &self.occurrence
+            && (key.sha256.len() != 64
+                || !key.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || self.parent_cell_id.is_some() || self.artifact_id.is_some() || self.session_id.is_some())
+        {
+            return Err(INVALID_OCCURRENCE.into());
         }
         Ok(())
     }
 
     fn has_identity(&self) -> bool {
         self.parent_cell_id.is_some() || self.call_id.is_some() || self.artifact_id.is_some()
-            || self.session_id.is_some()
+            || self.session_id.is_some() || self.occurrence.is_some()
     }
 
     fn matches(&self, record: &Value) -> bool {
         self.parent_cell_id.as_deref().is_none_or(|id| record["parent_cell_id"].as_str() == Some(id))
+            && self.occurrence.as_ref().is_none_or(|key| {
+                record["occurrence"]["rollout_item_index"] == key.rollout_item_index
+                    && record["occurrence"]["sha256"].as_str() == Some(key.sha256.as_str())
+            })
             && self.call_id.as_deref().is_none_or(|id| record["call_id"].as_str() == Some(id)
                 || record["parent_call_id"].as_str() == Some(id))
             && self.artifact_id.as_deref().is_none_or(|id| record["raw_output_artifact_id"].as_str() == Some(id))
@@ -172,9 +206,10 @@ impl Session {
     /// Reuses the durable rollout, process store and artifact recovery owners.
     /// No collectors, interaction gates, process controls or launches are used.
     pub(crate) async fn read_resume_inventory(
-        &self,
+        self: &std::sync::Arc<Self>,
         turn: &super::turn_context::TurnContext,
         filter: Option<&ResumeInventoryFilter>,
+        origin: &str,
     ) -> Result<String, String> {
         let path = self
             .current_rollout_path()
@@ -191,6 +226,7 @@ impl Session {
         let mut prior_history = filter.is_none_or(|filter| filter.parent_cell_id.is_none()
             && filter.artifact_id.is_none() && filter.session_id.is_none());
         let call_filter = filter.and_then(|filter| filter.call_id.as_deref());
+        let arguments_filter = filter.filter(|filter| call_filter.is_some() || filter.occurrence.is_some());
         let mut argument_items = Vec::new();
         let mut operation_turns = BTreeMap::new();
         let mut context_turn = None::<String>;
@@ -200,7 +236,7 @@ impl Session {
                 && codex_rollout::ensure_rollout_source_integrity(std::slice::from_ref(&item)).is_ok();
             observe_command_record(index, &item, &mut records, None, &mut corrections);
             if let Some(graph) = work.as_mut() {
-                graph.observe_patch(index, &item);
+                graph.observe(index, &item, self);
             }
             if prior_history {
                 prior_history = recovery_item_turn(&item) != Some(active_turn);
@@ -208,11 +244,11 @@ impl Session {
                     pending.observe(index, &item, call_filter, ResponseItem::clone);
                 }
             }
-            if let Some(call_id) = call_filter {
+            if let Some(selection) = arguments_filter {
                 match &item {
                     RolloutItem::TurnContext(context) => context_turn = Some(context.turn_id.clone()),
                     RolloutItem::ResponseItem(item) => {
-                        if let Some(argument) = RecordedArgument::for_item(index, item, call_id, context_turn.as_deref()) {
+                        if let Some(argument) = RecordedArgument::for_item(index, item, selection, context_turn.as_deref()) {
                             argument_items.push(argument);
                         }
                     }
@@ -228,14 +264,9 @@ impl Session {
                 }
             }
         }).await.map_err(|error| error.to_string())?;
-        let mut budget = InventoryWriter::new(io::sink());
-        let unresolved_invocations = pending.into_entries()
+        let unresolved_invocations = pending.into_entries(false)
             .filter(|record| filter.is_none_or(|filter| filter.matches(record)))
-            .map(|record| {
-                budget.write_json(&record)?;
-                Ok::<_, String>(record)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
 
         // Release each owner before consulting the next. This is explicitly a
         // series of point-in-time observations, not a cross-owner transaction.
@@ -267,15 +298,10 @@ impl Session {
                             && record["incarnation"] == owner["incarnation"]))
             });
         }
-        // Charge selected rows before auditing their evidence or assembling the
-        // snapshot. Do not charge unrelated rollout history against a narrow filter.
-        for row in records.values().chain(owners.iter()) {
-            budget.write_json(row)?;
-        }
-        // S16/AT03: recover the exact original arguments, scoped to the selected rows.
-        let call_arguments = filter
+        // Recover exact arguments only for selected occurrences.
+        let call_arguments = arguments_filter
             .map(|filter| {
-                recorded_call_arguments(argument_items, &operation_turns, filter, &records, &unresolved_invocations, &mut budget)
+                recorded_call_arguments(argument_items, &operation_turns, filter, &records, &unresolved_invocations)
             })
             .transpose()?
             .unwrap_or_default();
@@ -293,7 +319,8 @@ impl Session {
         }
         if let Some(filter) = filter.filter(|filter| filter.has_identity() || filter.unresolved_only) {
             references.retain(|id, _| {
-                filter.artifact_id.as_deref().is_none_or(|expected| id == expected)
+                filter.occurrence.is_none()
+                    && filter.artifact_id.as_deref().is_none_or(|expected| id == expected)
                     && (filter.artifact_id.is_some() && filter.parent_cell_id.is_none()
                         && filter.call_id.is_none() && filter.session_id.is_none() && !filter.unresolved_only
                         || filter.parent_cell_id.is_none() && filter.session_id.is_none() && !filter.unresolved_only
@@ -315,7 +342,6 @@ impl Session {
                 super::tool_artifacts::recorded_identity_match(&audit, Some(bytes), Some(&sha))
             });
             audit["identity_matches_record"] = json!(matches);
-            budget.write_json(&audit)?;
             evidence.push(audit);
         }
         let records = records.into_values().collect::<Vec<_>>();
@@ -332,42 +358,55 @@ impl Session {
                 "verified_live_handles": owners.iter().filter(|owner| owner["verified_live"] == true).count(),
                 "durable_terminal_receipts": records.iter().filter(|record| record["terminal_receipt"].is_object()).count(),
                 "unresolved_commands": records.iter().filter(|record| record["outcome"] == OperationOutcome::Unresolved.as_str()).count(),
-                "unresolved_invocations": unresolved_invocations.len(), "evidence_references": evidence.len()},
-            "operations": records, "current_process_owner": owners,
-            "retained_evidence": evidence, "unresolved_invocations": unresolved_invocations,
+                "unresolved_invocations": unresolved_invocations.len(), "evidence_references": evidence.len(),
+                "current_process_owner": owners.len(), "call_arguments": call_arguments.len()},
             "recovery": INVENTORY_USE,
         });
-        // Keep the complete immutable inventory recoverable, but default to
-        // bounded identities and exact pointers, never historical output bodies.
-        summarize_outstanding(filter, total_operations, call_arguments, &mut inventory);
+        // Move the selected rows. Neither the ordinary snapshot nor paging needs
+        // another in-memory copy of the potentially oversized population.
+        inventory["operations"] = Value::Array(records);
+        inventory["current_process_owner"] = Value::Array(owners);
+        inventory["retained_evidence"] = Value::Array(evidence);
+        inventory["unresolved_invocations"] = Value::Array(unresolved_invocations);
+        if !call_arguments.is_empty() {
+            inventory["call_arguments"] = Value::Array(call_arguments);
+        }
+        let mut budget = InventoryWriter::new(io::sink());
+        if budget.write_json(&inventory)? {
+            summarize_outstanding(filter, total_operations, &mut inventory);
+        }
         if let Some(work) = work {
-            let (graph, summary) = work.project(self).await;
+            let (graph, summary) = work.project(self, turn).await;
             inventory["work_graph"] = graph;
-            inventory["outstanding"]["work_graph"] = summary;
+            if inventory["outstanding"].is_object() {
+                inventory["outstanding"]["work_graph"] = summary;
+            }
         }
         // A process can leave the live-owner inventory before a resumed
         // caller observes its exit. Keep recent terminal identities separate
         // from outstanding work and expose their original receipt locations.
-        if filter.is_none() {
+        if filter.is_none() && inventory["outstanding"].is_object() {
             let recent = process_records::recent_terminals(&inventory["operations"]);
             if !recent.is_empty() {
                 inventory["outstanding"]["recent_terminal_operations"] = Value::Array(recent);
             }
         }
-        // Include the envelope, indentation and duplicated summary fields in
-        // the actual output limit. The writer never emits an oversized string.
-        let mut snapshot = InventoryWriter::new(Vec::new());
-        if let Err(error) = snapshot.write_json(&inventory) {
+        if inventory["outstanding"].is_object() {
+            outstanding::bound_summary(&mut inventory["outstanding"]);
+            // Include indentation and duplicated summary fields in the real limit.
             // Optional navigation must not displace a formerly fitting snapshot.
-            let removed = inventory["outstanding"].as_object_mut()
-                .and_then(|summary| summary.remove("recent_terminal_operations"));
-            if removed.is_none() {
-                return Err(error);
+            loop {
+                let mut snapshot = InventoryWriter::new(Vec::new());
+                if snapshot.write_json(&inventory)? {
+                    return String::from_utf8(snapshot.inner).map_err(|error| error.to_string());
+                }
+                if inventory["outstanding"].as_object_mut()
+                    .and_then(|summary| summary.remove("recent_terminal_operations")).is_none()
+                {
+                    break;
+                }
             }
-            drop(removed);
-            snapshot = InventoryWriter::new(Vec::new());
-            snapshot.write_json(&inventory)?;
         }
-        String::from_utf8(snapshot.inner).map_err(|error| error.to_string())
+        pages::freeze(self, origin, inventory).await
     }
 }

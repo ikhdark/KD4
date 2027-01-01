@@ -6,6 +6,7 @@
 //! other databases keep their data.
 
 mod initialization_lock;
+mod quarantine;
 mod sqlite_errors;
 
 use std::path::Path;
@@ -17,6 +18,7 @@ pub use sqlite_errors::sqlite_error_detail_is_lock;
 pub(crate) use sqlite_errors::RuntimeDbInitError;
 pub(super) use initialization_lock::lock_runtime_initialization;
 use initialization_lock::lock_initializer_file;
+pub(super) use quarantine::Initialization;
 
 const BACKUP_DIR_NAME: &str = "db-backups";
 
@@ -91,108 +93,6 @@ pub(super) async fn repair_obstructed_sqlite_home(
     .map_err(std::io::Error::other)?
 }
 
-pub(super) async fn backup_runtime_db_files(db_path: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
-    let sqlite_home = db_path.parent().ok_or_else(|| {
-        std::io::Error::other(format!(
-            "database path does not have a parent directory: {}",
-            db_path.display()
-        ))
-    })?;
-    // A crash between moves must not let a fresh main database open
-    // against the previous WAL. Initialization and backup share the lock.
-    let marker = backup_marker(db_path);
-    let witness = tokio::fs::OpenOptions::new().write(true).create_new(true)
-        .open(&marker).await?;
-    let synced = witness.sync_all().await;
-    drop(witness);
-    if let Err(error) = synced {
-        tokio::fs::remove_file(&marker).await?;
-        return Err(error);
-    }
-    let result = backup_sqlite_paths(sqlite_home, sqlite_paths(db_path)).await;
-    match result {
-        Ok(backups) => match tokio::fs::remove_file(&marker).await {
-            Ok(()) => Ok(backups),
-            Err(error) => Err(partial_backup_error(error, backups)),
-        },
-        Err(error) => {
-            // A failed preflight with no moved files needs no manual repair.
-            if !error.get_ref().and_then(|inner| inner.downcast_ref::<PartialBackupError>())
-                .is_some_and(|partial| !partial.backups.is_empty())
-            {
-                tokio::fs::remove_file(&marker).await?;
-            }
-            Err(error)
-        }
-    }
-}
-
-fn backup_marker(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".backup-pending");
-    PathBuf::from(name)
-}
-
-pub(super) async fn require_complete_backup(path: &Path) -> std::io::Result<()> {
-    let marker = backup_marker(path);
-    if tokio::fs::try_exists(&marker).await? {
-        return Err(std::io::Error::other(format!(
-            "incomplete database backup: {}; reconcile the database and sidecars with {BACKUP_DIR_NAME} before clearing the marker",
-            marker.display()
-        )));
-    }
-    Ok(())
-}
-
-async fn backup_sqlite_paths(
-    sqlite_home: &Path,
-    paths: impl IntoIterator<Item = PathBuf>,
-) -> std::io::Result<Vec<RuntimeDbBackup>> {
-    let backup_dir = create_unique_backup_dir(sqlite_home.join(BACKUP_DIR_NAME).as_path()).await?;
-    let mut backups = Vec::new();
-
-    for path in paths {
-        let result = async {
-            if !tokio::fs::try_exists(path.as_path()).await? {
-                return Ok(None);
-            }
-            let backup_path = backup_dir.join(file_name(path.as_path())?);
-            if tokio::fs::try_exists(&backup_path).await? {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "backup destination already exists: {}",
-                        backup_path.display()
-                    ),
-                ));
-            }
-            tokio::fs::rename(path.as_path(), backup_path.as_path()).await?;
-            Ok(Some(RuntimeDbBackup {
-                original_path: path,
-                backup_path,
-            }))
-        }
-        .await;
-        match result {
-            Ok(Some(backup)) => backups.push(backup),
-            Ok(None) => {}
-            // Retain partial effects even under recovery ownership; filesystem
-            // errors do not establish that reversing the moves is safe. Report
-            // every completed move so the original bytes remain recoverable.
-            Err(source) => return Err(partial_backup_error(source, backups)),
-        }
-    }
-
-    if backups.is_empty() {
-        let _ = tokio::fs::remove_dir(backup_dir).await;
-        return Err(std::io::Error::other(
-            "no Codex runtime database files were found to back up",
-        ));
-    }
-
-    Ok(backups)
-}
-
 fn obstructed_home_backup_parent(sqlite_home: &Path) -> std::io::Result<PathBuf> {
     let parent = sqlite_home.parent().ok_or_else(|| {
         std::io::Error::other(format!(
@@ -207,7 +107,11 @@ fn obstructed_home_backup_parent(sqlite_home: &Path) -> std::io::Result<PathBuf>
 
 async fn backup_blocking_sqlite_home(sqlite_home: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
     let backup_parent = obstructed_home_backup_parent(sqlite_home)?;
-    let backup_dir = create_unique_backup_dir(backup_parent.as_path()).await?;
+    let backup_dir = tokio::task::spawn_blocking(move || {
+        BackupDirectory::create(&backup_parent).map(|name| name.path(&backup_parent))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     let backup_path = backup_dir.join(file_name(sqlite_home)?);
     tokio::fs::rename(sqlite_home, backup_path.as_path()).await?;
     let backups = vec![RuntimeDbBackup {
@@ -220,7 +124,7 @@ async fn backup_blocking_sqlite_home(sqlite_home: &Path) -> std::io::Result<Vec<
     Ok(backups)
 }
 
-fn sqlite_paths(db_path: &Path) -> Vec<PathBuf> {
+fn sqlite_paths(db_path: &Path) -> [PathBuf; 4] {
     // Existing rollback-journal databases retain DELETE mode on reopen. Preserve
     // their journal with the database rather than leaving a stale sidecar behind.
     let mut journal_path = db_path.as_os_str().to_os_string();
@@ -229,7 +133,7 @@ fn sqlite_paths(db_path: &Path) -> Vec<PathBuf> {
     wal_path.push("-wal");
     let mut shm_path = db_path.as_os_str().to_os_string();
     shm_path.push("-shm");
-    vec![
+    [
         db_path.to_path_buf(),
         PathBuf::from(journal_path),
         PathBuf::from(wal_path),
@@ -237,20 +141,33 @@ fn sqlite_paths(db_path: &Path) -> Vec<PathBuf> {
     ]
 }
 
-async fn create_unique_backup_dir(backup_parent: &Path) -> std::io::Result<PathBuf> {
-    tokio::fs::create_dir_all(backup_parent).await?;
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let mut sequence = 0_u32;
-    loop {
-        let backup_dir = backup_parent.join(format!("sqlite-{timestamp}-{sequence}"));
-        match tokio::fs::create_dir(backup_dir.as_path()).await {
-            Ok(()) => return Ok(backup_dir),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                sequence += 1;
+// Journal only the generated components, never an arbitrary destination path.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupDirectory {
+    timestamp: u64,
+    sequence: u32,
+}
+
+impl BackupDirectory {
+    fn path(&self, parent: &Path) -> PathBuf {
+        parent.join(format!("sqlite-{}-{}", self.timestamp, self.sequence))
+    }
+
+    fn create(parent: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(parent)?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        let mut directory = Self { timestamp, sequence: 0 };
+        loop {
+            match std::fs::create_dir(directory.path(parent)) {
+                Ok(()) => return Ok(directory),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    directory.sequence = directory.sequence.checked_add(1).ok_or(err)?;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
     }
 }

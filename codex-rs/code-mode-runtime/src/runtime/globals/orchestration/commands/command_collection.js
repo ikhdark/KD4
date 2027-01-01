@@ -482,3 +482,26 @@ function installCommandCollection({
     },
   });
 }
+
+// Each direct command has its own launch, handle, streams and exit contract.
+// Use the ordinary allSettled shape, including the original error and evidence.
+// A rejected step must not hide, cancel or repeat its independent siblings.
+const maxCommandBatch = 4;
+const invalidCommandBatch = `run_commands requires an array of 1–${maxCommandBatch} independent commands`;
+const directStepRequired = "run_commands requires program and optional literal args per step; use run_command for a shell script";
+Object.defineProperty(globalThis, "run_commands", {
+  value: async function run_commands(steps) {
+    const count = Array.isArray(steps) ? steps.length : 0;
+    if (!Number.isSafeInteger(count) || count < 1 || count > maxCommandBatch)
+      throw new TypeError(invalidCommandBatch);
+    // Index the bounded input, not a caller-supplied iterator. A missing
+    // element is a rejected step, never a fulfilled hole.
+    return Promise.allSettled(Array.from({length: count}, async (_, index) => {
+      const {expected_exit_code, recover_streams, ...launch} = steps[index] ?? {};
+      if (typeof launch.program !== "string" || !launch.program.trim() ||
+          Object.hasOwn(launch, "cmd") || Object.hasOwn(launch, "script_body"))
+        throw new TypeError(directStepRequired);
+      return globalThis.run_command(launch, {expected_exit_code, recover_streams});
+    }));
+  },
+});

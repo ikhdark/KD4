@@ -24,6 +24,7 @@ pub use rollout::build_first_turns_page_from_rollout_items;
 pub use rollout::build_turns_from_rollout_items;
 pub use rollout::build_turns_from_rollout_items_with_items_view;
 pub use rollout::build_turns_from_rollout_items_with_observer;
+pub use rollout::build_turns_from_rollout_items_with_position_observer;
 pub use rollback::ImplicitRollbackBoundaries;
 pub use turn_lifecycle::turn_abort_status;
 pub use turn_lifecycle::turn_completion_outcome;

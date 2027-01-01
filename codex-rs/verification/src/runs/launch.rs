@@ -87,7 +87,11 @@ pub(super) enum Code {
 pub(super) struct Files {
     /// The file that it starts with. Absent for code on the command line.
     pub(super) entry: Option<String>,
+    /// A local page reached through a successful browser operation, not only named in a script.
+    pub(super) browser_page: bool,
     pub(super) files: BTreeSet<String>,
+    /// Exact imports whose target was missing when the consumer ran.
+    pub(super) missing: BTreeSet<String>,
     /// Everything in these folders can be loaded.
     pub(super) folders: BTreeSet<String>,
     /// The packages of which it loads what a build left.
@@ -100,7 +104,9 @@ pub(super) struct Files {
 pub(super) struct Project {
     pub(super) server: AppServer,
     pub(super) languages: &'static [&'static str],
-    /// Not known for a server from outside of the session that hands requests on.
+    /// The actual document root, which can be narrower than the package.
+    pub(super) root: PathBuf,
+    pub(super) static_only: bool,
     pub(super) folders: BTreeSet<String>,
     pub(super) built: Vec<BuiltPart>,
 }

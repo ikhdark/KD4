@@ -4,6 +4,7 @@ mod expired_search_keys;
 mod list_keys;
 mod session_fact;
 mod snapshot_bytes;
+mod source_refs;
 
 use super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::MAX_SESSION_STORED_VALUES;
@@ -17,6 +18,7 @@ pub(super) use expired_search_keys::expired_search_keys_callback;
 pub(super) use list_keys::list_keys_callback;
 pub(super) use session_fact::session_fact;
 pub(super) use snapshot_bytes::snapshot_bytes;
+pub(super) use source_refs::source_refs;
 
 const REQUIRED_EVIDENCE_TOO_LARGE: &str =
     "Required hidden evidence did not fit; the value was not stored.";
@@ -101,8 +103,8 @@ pub(super) fn store_callback(
         return;
     }
     let limit_error = scope.get_slot_mut::<RuntimeState>().and_then(|state| {
-        let plain = StoredValue::new(&key, serialized);
-        let mut stored = plain.clone().with_presentation(presentation);
+        let plain = StoredValue::from_json(&key, &serialized);
+        let mut stored = plain.clone().with_presentation(&serialized, presentation);
         let previous_bytes = state.stored_values.get(&key).map(|previous| previous.bytes);
         let remaining = MAX_SESSION_STORED_VALUE_BYTES.saturating_sub(
             state
@@ -122,7 +124,10 @@ pub(super) fn store_callback(
             stored = if records.is_empty() {
                 plain
             } else {
-                let compact = plain.clone().with_presentation(Some(serde_json::Value::Array(records)));
+                let compact = plain.clone().with_presentation(
+                    &serialized,
+                    Some(serde_json::Value::Array(records)),
+                );
                 if compact.bytes <= remaining { compact } else { plain }
             };
         }

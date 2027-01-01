@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
+use crate::rmcp_client::CatalogRefresh;
 use crate::rmcp_client::NegotiatedCatalog;
 use crate::runtime::McpRuntimeContext;
 use arc_swap::ArcSwap;
@@ -20,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 /// Configuration identity for optional local stdio deferral. An explicit cwd
 /// is already in the transport config; only a missing cwd uses the fallback.
 #[derive(PartialEq)]
-pub(super) struct DeferredCatalogKey {
+pub(crate) struct DeferredCatalogKey {
     server_name: String,
     config: McpServerConfig,
     fallback_cwd: Option<PathBuf>,
@@ -28,29 +27,14 @@ pub(super) struct DeferredCatalogKey {
     supports_openai_form_elicitation: bool,
 }
 
-pub(crate) struct DeferredCatalogRegistration {
-    pub(super) key: DeferredCatalogKey,
-    pub(super) invalidation: AtomicU64,
-}
-
-impl DeferredCatalogRegistration {
-    pub(crate) fn invalidate(&self) {
-        self.invalidation.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn revision(&self) -> u64 {
-        self.invalidation.load(Ordering::Acquire)
-    }
-}
-
 /// A registry entry indexes the live negotiated catalog; it never owns a
 /// transport, a catalog payload, or even the config key after the owner exits.
 pub(crate) struct LiveDeferredCatalog {
-    pub(crate) registration: Arc<DeferredCatalogRegistration>,
+    pub(crate) key: DeferredCatalogKey,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) client: Weak<RmcpClient>,
     pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
-    pub(crate) refreshed_revision: AtomicU64,
+    pub(crate) refresh: Arc<CatalogRefresh>,
     pub(crate) transport_closed: OnceLock<()>,
 }
 
@@ -70,18 +54,9 @@ impl LiveDeferredCatalog {
     }
 
     fn snapshot(&self) -> Option<Arc<NegotiatedCatalog>> {
-        let revision = self.registration.revision();
-        if self.cancel_token.is_cancelled()
-            || self.transport_closed.get().is_some()
-            || self.refreshed_revision.load(Ordering::Acquire) != revision
-        {
-            return None;
-        }
         let _client = self.client.upgrade()?;
-        let catalog = self.catalog.load_full();
-        (self.registration.revision() == revision
-            && !self.cancel_token.is_cancelled()
-            && self.transport_closed.get().is_none())
+        let catalog = self.refresh.current(&self.catalog)?;
+        (!self.cancel_token.is_cancelled() && self.transport_closed.get().is_none())
             .then_some(catalog)
     }
 
@@ -93,7 +68,7 @@ impl LiveDeferredCatalog {
         catalogs.retain(|entry| {
             entry.upgrade().is_some_and(|entry| {
                 !entry.cancel_token.is_cancelled()
-                    && entry.registration.key != self.registration.key
+                    && entry.key != self.key
             })
         });
         if catalogs.len() == MAX_DEFERRED_CATALOG_ENTRIES {
@@ -145,7 +120,7 @@ pub(super) async fn find_deferred_catalog(
             if entry.cancel_token.is_cancelled() {
                 return false;
             }
-            if &entry.registration.key == key {
+            if &entry.key == key {
                 matched = Some(entry);
             }
             true

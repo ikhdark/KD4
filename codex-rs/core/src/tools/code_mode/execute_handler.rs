@@ -264,7 +264,6 @@ impl CodeModeExecuteHandler {
         if !retention_settled {
             super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
         }
-        super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery);
         // Packaging and retention may overlap presentation, but accepted
         // finalization still joins every required lifecycle publication.
         let packaging_elapsed = packaging_started.elapsed();
@@ -274,6 +273,7 @@ impl CodeModeExecuteHandler {
         })?.map_err(|error| {
             FunctionCallError::RespondToModel(format!("code-mode started publication failed: {error}"))
         })?;
+        super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery).await;
         tracing::info!(event.name = "codex.code_mode.result_delivery",
             turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
             parent_tool_call_id = %call_id, retention_settled,

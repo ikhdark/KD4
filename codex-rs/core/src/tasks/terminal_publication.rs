@@ -134,6 +134,7 @@ impl Session {
                     message: format!(
                         "The turn worker {failure_kind} before terminal bookkeeping completed."
                     ),
+                    replay_disposition: None,
                     codex_error_info: Some(CodexErrorInfo::InternalServerError),
                 },
             )

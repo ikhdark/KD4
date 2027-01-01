@@ -41,6 +41,7 @@ pub struct RawOutputArtifactTask {
     origin_call_id: Option<String>,
     bytes: u64,
     digest: Sha256,
+    streams: crate::command_log::StreamIndex,
     incomplete: bool,
     /// Producer bytes not appended after the log reached its ceiling.
     ceiling_omitted: Option<u64>,
@@ -93,7 +94,7 @@ impl RawOutputArtifactTask {
         };
         let id = reserved_id.unwrap_or_default();
         let path = codex_home.join("command-output").join(&thread_id).join(format!("{id}.log"));
-        let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, origin_call_id, bytes: 0, digest: Sha256::new(),
+        let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, origin_call_id, bytes: 0, digest: Sha256::new(), streams: Default::default(),
             incomplete: false, ceiling_omitted: None, failure: None, finished: false };
         if let Some((previous, incomplete, ceiling_gap)) = previous {
             // Carry a previous ceiling gap as-is; only other loss stays unquantified.
@@ -153,8 +154,19 @@ impl RawOutputArtifactTask {
     /// the log or reach the disk is written on a blocking worker and awaited,
     /// keeping per-chunk disk backpressure without stalling the async executor.
     pub async fn write_chunk_off_executor(task: &mut Option<Self>, output: &[u8]) {
+        Self::write_stream_chunk_off_executor(task, output, None).await;
+    }
+
+    pub async fn write_stream_chunk_off_executor(
+        task: &mut Option<Self>,
+        output: &[u8],
+        stream: Option<&codex_protocol::protocol::ExecOutputStream>,
+    ) {
         let Some(current) = task.as_mut() else { return; };
         let retained = current.account_chunk(output);
+        if let Some(stream) = stream {
+            current.streams.record(current.bytes, stream, retained, output.len() - retained.len());
+        }
         if !current.write_reaches_disk(retained.len()) {
             current.write_retained_chunk(retained);
             return;
@@ -310,6 +322,9 @@ impl RawOutputArtifactTask {
                 writer.get_ref().sync_all()?;
                 let handle = Arc::clone(self.handle.as_ref().ok_or_else(|| std::io::Error::other("command log handle unavailable"))?);
                 let mut status = self.status(!self.capture_incomplete());
+                if let Err(error) = self.streams.publish(&self.path, &mut status) {
+                    tracing::warn!(%error, "retaining mixed command output without a pipe index");
+                }
                 // Publish provenance with terminal status, never on a live
                 // handle or abandoned capture. It must not crowd out status.
                 if let Some(call) = &self.origin_call_id {
@@ -321,7 +336,9 @@ impl RawOutputArtifactTask {
                     if codex_protocol::artifact::script_pages::serialized_len(&status)
                         .map_or(true, |len| len > COMMAND_STATUS_LIMIT)
                     {
-                        status = self.status(!self.capture_incomplete());
+                        if let Some(object) = status.as_object_mut() {
+                            object.remove("producer");
+                        }
                     }
                 }
                 codex_file_system::write_bytes_atomically(

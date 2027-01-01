@@ -27,6 +27,8 @@ pub(crate) struct OutputDeltas<'a> {
     limiter: OutputDeltaLimiter,
     pending_stdout: Vec<u8>,
     pending_stderr: Vec<u8>,
+    /// Whether something is missing since the last delta of stdout and of stderr.
+    has_gap: [bool; 2],
 }
 
 impl<'a> OutputDeltas<'a> {
@@ -38,6 +40,7 @@ impl<'a> OutputDeltas<'a> {
             limiter: OutputDeltaLimiter::default(),
             pending_stdout: Vec::new(),
             pending_stderr: Vec::new(),
+            has_gap: [false; 2],
         }
     }
 
@@ -69,6 +72,8 @@ impl<'a> OutputDeltas<'a> {
                 self.emit(stream, String::from_utf8_lossy(&tail).as_bytes());
             }
         }
+        // What was skipped can have belonged to either stream.
+        self.has_gap = [true; 2];
         self.emit(ExecOutputStream::Stdout, marker);
     }
 
@@ -101,19 +106,22 @@ impl<'a> OutputDeltas<'a> {
         *self.pending(&stream) = pending;
     }
 
-    fn emit(&self, stream: ExecOutputStream, chunk: &[u8]) {
-        let chunk = match self.limiter.claim(chunk.len()) {
-            OutputDeltaDecision::Emit => chunk.to_vec(),
-            OutputDeltaDecision::EmitCapNotice => EXEC_OUTPUT_DELTA_CAP_NOTICE.to_vec(),
+    fn emit(&mut self, stream: ExecOutputStream, chunk: &[u8]) {
+        let index = usize::from(stream == ExecOutputStream::Stderr);
+        let (chunk, is_capped) = match self.limiter.claim(chunk.len()) {
+            OutputDeltaDecision::Emit => (chunk.to_vec(), false),
+            OutputDeltaDecision::EmitCapNotice => (EXEC_OUTPUT_DELTA_CAP_NOTICE.to_vec(), true),
             OutputDeltaDecision::Suppress => return,
         };
-        self.session.try_send_live_event(Event {
+        let is_sent = self.session.try_send_live_event(Event {
             id: self.turn.sub_id.clone(),
             msg: EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
                 call_id: self.call_id.to_string(),
                 stream,
                 chunk,
+                gap_before: self.has_gap[index] || is_capped,
             }),
         });
+        self.has_gap[index] = !is_sent;
     }
 }

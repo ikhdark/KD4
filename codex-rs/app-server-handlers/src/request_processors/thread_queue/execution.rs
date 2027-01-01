@@ -1,3 +1,5 @@
+//! Owns explicit and automatic queue starts, pause fences and recovery wakes.
+
 use super::MAX_QUEUE_BYTES;
 use super::PauseFence;
 use super::PendingStart;
@@ -210,6 +212,9 @@ impl ThreadQueueRequestProcessor {
         let Some(item) = item.cloned() else {
             return Ok(None);
         };
+        if selected.is_none() && queue.manual_only.contains(&item.id) {
+            return Ok(None);
+        }
         // A later edit or clear may have removed the newly exposed head.
         // The earlier wake must not start the next entry in its place.
         if let Some((_, QueueKickTarget::Exposed(head))) = automatic

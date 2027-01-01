@@ -102,7 +102,7 @@ impl ExecInterrupts {
                     }
                 }, if self.pending.is_some() => {
                     self.pending = None;
-                    if let Err(error) = result { warn!(target: crate::EXEC_LOG_TARGET, "turn/interrupt failed: {error}"); }
+                    if let Err(error) = result { warn!(target: crate::EXEC_LOG_TARGET, "{error}"); }
                 }
                 result = &mut operation => return Ok(result),
             }

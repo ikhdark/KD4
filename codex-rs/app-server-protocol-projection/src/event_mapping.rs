@@ -160,6 +160,7 @@ pub fn item_event_to_server_notification(
                     delta,
                     stream: exec_command_output_delta_event.stream,
                     decoding_lossy,
+                    display: None,
                 },
             )
         }

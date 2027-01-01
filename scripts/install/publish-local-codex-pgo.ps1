@@ -249,8 +249,11 @@ function Resolve-PgoProfdataTool {
         Push-Location -LiteralPath (Join-Path $RepoRoot "codex-rs")
         try {
             $target = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile "pgo"
-            $sysroot = @(& (Get-LocalPublishCompilerPath) --print sysroot)
-            if ($LASTEXITCODE -ne 0 -or $sysroot.Count -ne 1) { throw "Could not resolve the pinned Rust sysroot." }
+            $probe = Invoke-LocalPublishRustProbe -Executable (Get-LocalPublishCompilerPath) -Arguments @('--print', 'sysroot')
+            $sysroot = @($probe.Stdout.TrimEnd([char[]]"`r`n") -split '\r?\n')
+            if ($probe.ExitCode -ne 0 -or $sysroot.Count -ne 1 -or [string]::IsNullOrWhiteSpace($sysroot[0])) {
+                throw "Could not resolve the pinned Rust sysroot."
+            }
         }
         finally { Pop-Location }
         $tool = Join-Path ([string]$sysroot[0]) "lib/rustlib/$target/bin/llvm-profdata.exe"

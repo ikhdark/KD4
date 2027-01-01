@@ -212,7 +212,7 @@ pub(super) async fn recover_completed_turn_items(
             },
         })
         .await
-        .map_err(|error| format!("thread/read: {error}"))?;
+        .map_err(|error| error.to_string())?;
     if response.thread.id != completion.thread_id {
         return Err("thread/read returned a different thread".to_owned());
     }

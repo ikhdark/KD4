@@ -255,16 +255,7 @@ impl CommandInvocation {
         let mut command = powershell_base_args(shell, use_login_shell);
         let script = codex_shell_command::powershell::script_with_utf8_output(script_body);
         command.extend(encoded_command_args(&script));
-        // CreateProcessW counts UTF-16 units including separators, executable
-        // quoting and the terminating NUL. Flags and base64 need no quoting.
-        if command
-            .iter()
-            .map(|arg| arg.encode_utf16().count())
-            .sum::<usize>()
-            + command.len()
-            + 2
-            > 32_767
-        {
+        if !fits_windows_launch(&command) {
             return Err(FunctionCallError::RespondToModel(
                 ENCODED_SCRIPT_TOO_LONG.to_string(),
             ));
@@ -294,12 +285,47 @@ fn powershell_base_args(shell: &impl CommandShell, use_login_shell: bool) -> Vec
     command
 }
 
+/// CreateProcessW counts UTF-16 units including separators, executable quoting and the
+/// terminating NUL. Flags and base64 need no quoting.
+fn fits_windows_launch(command: &[String]) -> bool {
+    command.iter().map(|arg| arg.encode_utf16().count()).sum::<usize>() + command.len() + 2 <= 32_767
+}
+
 fn encoded_command_args(script: &str) -> [String; 2] {
     let mut utf16 = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
         utf16.extend_from_slice(&unit.to_le_bytes());
     }
     ["-EncodedCommand".to_string(), BASE64_STANDARD.encode(utf16)]
+}
+
+/// Re-encode only the exact script_body vector produced above and only after
+/// the approved clear script has received the same launch wrapper as -Command.
+pub fn reencode_powershell_launch(
+    command: &[String],
+    approved: &[String],
+    wrapped: &[String],
+) -> Option<Vec<String>> {
+    let [flags @ .., option, payload] = command else { return None };
+    let [approved_flags @ .., source_option, source] = approved else { return None };
+    let [wrapped_flags @ .., wrapped_option, script] = wrapped else { return None };
+    if flags != approved_flags || wrapped_flags != approved_flags
+        || source_option != "-Command" || wrapped_option != source_option
+    {
+        return None;
+    }
+    let original = codex_shell_command::powershell::script_with_utf8_output(source);
+    if original.as_ref() == script {
+        return None;
+    }
+    let [expected_option, expected_payload] = encoded_command_args(&original);
+    if option != &expected_option || payload != &expected_payload {
+        return None;
+    }
+    let mut launch = flags.to_vec();
+    launch.extend(encoded_command_args(script));
+    // The wrapper only keeps the exit status exact. Without it the command still runs.
+    fits_windows_launch(&launch).then_some(launch)
 }
 
 fn optional_string<'a>(

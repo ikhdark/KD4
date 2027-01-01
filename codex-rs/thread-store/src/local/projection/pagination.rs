@@ -192,10 +192,9 @@ impl LocalThreadProjection {
     }
 
     fn require_complete_view(&self) -> ThreadStoreResult<()> {
-        if self.source_partial {
+        if let Some(error) = &self.source_error {
             return Err(ThreadStoreError::Conflict {
-                message: "rollout history has known reconstruction gaps; history view is incomplete"
-                    .into(),
+                message: format!("history view is incomplete: {error}"),
             });
         }
         self.builder.ensure_unambiguous_turn_ids().map_err(|error| ThreadStoreError::Conflict {

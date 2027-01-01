@@ -24,6 +24,10 @@ mod assignment;
 
 const AUTOMATIC_RETRY_WITHHELD: &str =
     "Automatic patch retry withheld because files changed or a failed write may have changed them.\n";
+const PATCH_LEDGER_UNAVAILABLE: &str =
+    "apply_patch: could not register this attempt's patch; no filesystem mutation was started";
+const PATCH_LEDGER_UNSETTLED: &str =
+    "Could not confirm the attempt's durable patch record. Inspect this native result; do not replay the patch.\n";
 
 #[derive(Debug)]
 pub struct ApplyPatchRequest {
@@ -103,6 +107,16 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             .store(true, std::sync::atomic::Ordering::Release);
         let result = async {
             self.validate_assignment(ctx, req).await?;
+            let coordinator = ctx.session.services.agent_control.task_coordinator();
+            let patch = if let Some((attempt_id, paths)) = self.admitted_writes.take() {
+                let patch_id = coordinator.begin_attempt_patch(attempt_id).await.map_err(|error| {
+                    tracing::warn!(%error, %attempt_id, "could not register typed patch");
+                    ToolError::Rejected(PATCH_LEDGER_UNAVAILABLE.into())
+                })?;
+                Some((attempt_id, patch_id, paths))
+            } else {
+                None
+            };
             let started_at = Instant::now();
             let fs = req.turn_environment.environment.get_filesystem();
             let mut stdout = Vec::new();
@@ -134,6 +148,16 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 }
             };
             self.committed_delta.append(delta);
+            if let Some((attempt_id, patch_id, paths)) = patch
+                && let Err(error) = coordinator.record_attempt_writes(
+                    attempt_id, patch_id, paths, &self.committed_delta,
+                ).await
+            {
+                // Never turn a native commit into a replay. The marker protects
+                // terminal readers even if settlement or its reply was lost.
+                tracing::warn!(%error, %attempt_id, %patch_id, "could not settle typed patch");
+                stderr.push_str(PATCH_LEDGER_UNSETTLED);
+            }
             if (!failed || !self.committed_delta.has_no_effects())
                 && let Err(error) = req.native_checkpoint.publish(
                     &format!("{stdout}{stderr}"), !failed, &self.committed_delta, self.failure.clone(),
@@ -151,23 +175,6 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 tracing::warn!(%error, "could not checkpoint managed patch at native settlement");
             }
             let retry_safe = self.committed_delta.has_no_effects();
-            // A patch that provably wrote nothing adds nothing to the ledger.
-            if let Some((attempt_id, paths)) = self.admitted_writes.take()
-                && !retry_safe
-            {
-                let coordinator = ctx.session.services.agent_control.task_coordinator();
-                let written = self.committed_delta.changes().iter()
-                    .flat_map(|change| std::iter::once(change.path_uri()).chain(change.move_path_uri()))
-                    .map(|path| paths.get(path).cloned())
-                    .collect::<Option<Vec<_>>>();
-                if self.committed_delta.is_exact() && !self.committed_delta.has_cleanup()
-                    && let Some(written) = written
-                {
-                    coordinator.record_attempt_writes(attempt_id, written);
-                } else {
-                    coordinator.forget_attempt_writes(attempt_id);
-                }
-            }
             if failed && !retry_safe {
                 stderr.push_str(AUTOMATIC_RETRY_WITHHELD);
             }

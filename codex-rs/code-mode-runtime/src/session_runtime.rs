@@ -1,6 +1,7 @@
 //! Owns the cells, stored values and replayable results of one session.
 
 mod cell_host;
+pub(crate) use cell_host::quota_rejection;
 mod contract;
 mod snapshot;
 mod terminal;

@@ -35,6 +35,8 @@ const CHECK_CANCELLED: &str =
     "This call only reads, builds, tests or checks. It did not finish, so it proves nothing: run it again if its result is still needed.";
 pub(super) const NEVER_STARTED: &str =
     "This call never started. Calls before it keep their effects; repeat this one only if it is still needed.";
+const SETTLED_WITHOUT_EFFECTS: &str =
+    "The handler finished without effects. Use its failure details; preserve earlier calls.";
 pub(crate) const REUSE_COMMITTED_RESULT: &str =
     "The result in details states what was committed. Use it; repeat only work it shows as not committed.";
 const EFFECTS_UNKNOWN: &str =
@@ -100,6 +102,7 @@ pub(super) fn reconcile_effects(
     match access {
         CommandWorkspaceAccess::ReadOnly => {
             recovery.effects = ToolEffectsState::None;
+            recovery.repeatable = true;
             recovery.next_action = READ_CANCELLED;
         }
         CommandWorkspaceAccess::Observes => {
@@ -153,7 +156,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
     let mut settlement = None;
     let mut execution_state = ToolExecutionState::Unknown;
     let mut reported_effects = None;
-    let mut refused_before_start = false;
+    let mut effect_free_failure = false;
     let mut unpublished_process_seen = false;
     let cleanup_until = tokio::time::Instant::now() + cleanup_deadline;
     if wait_for_runtime_cancellation {
@@ -163,9 +166,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                 output_reference = failure.details.as_ref().and_then(|details| details.get("output_reference")).cloned();
                 live_operations.extend_from_slice(&failure.live_operations);
                 execution_state = failure.execution_state;
-                // Only the owner's typed refusal establishes that nothing ran; elapsed time does not.
-                refused_before_start = failure.execution_state == ToolExecutionState::NotStarted
-                    && failure.effects == ToolEffectsState::None;
+                effect_free_failure = failure.effects == ToolEffectsState::None;
                 settlement = Some(HandlerSettlement {
                     disposition: HandlerDisposition::SettledFailure,
                     result: serde_json::json!({"tool_failure": failure}),
@@ -237,8 +238,14 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                     execution_state = ToolExecutionState::Completed;
                     HandlerDisposition::SettledSuccess
                 } else {
-                    execution_state = value.get("tool_failure")
-                        .and_then(|failure| ToolFailure::deserialize(failure).ok())
+                    let failure = result.result.tool_failure();
+                    effect_free_failure = router.and_then(|router| router.native_name(&tool_name)).is_some()
+                        && failure.as_ref().is_some_and(|failure|
+                            failure.execution_state == ToolExecutionState::Completed
+                                && failure.effects == ToolEffectsState::None
+                                && failure.live_operations.is_empty());
+                    execution_state = failure.or_else(|| value.get("tool_failure")
+                        .and_then(|failure| ToolFailure::deserialize(failure).ok()))
                         .map_or(ToolExecutionState::Completed, |failure| failure.execution_state);
                     HandlerDisposition::SettledFailure
                 };
@@ -384,11 +391,14 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
     // disposition so a confirmed ProcessExit remains ordered before HandlerReturn.
     timing.mark_handler_exit_if_entered();
     // The handler has joined and required cleanup has either settled or reached its observation cutoff.
-    let (effects, next_action) = match reported_effects {
-        // Its owner refused the call before the start, and no process or cleanup says otherwise.
-        _ if refused_before_start && !unpublished_process_seen
-            && live_operations.is_empty() && problems.is_empty() => (ToolEffectsState::None, NEVER_STARTED),
-        Some(action) if problems.is_empty() => (ToolEffectsState::Reported, action),
+    // A joined refusal can prove no publication even after handler entry.
+    // This never settles hook effects, a launch, a live child or incomplete cleanup.
+    let no_effects = effect_free_failure && !unpublished_process_seen
+        && live_operations.is_empty() && problems.is_empty();
+    let (effects, next_action) = match (reported_effects, execution_state) {
+        (Some(action), _) if problems.is_empty() => (ToolEffectsState::Reported, action),
+        (None, ToolExecutionState::NotStarted) if no_effects => (ToolEffectsState::None, NEVER_STARTED),
+        (None, ToolExecutionState::Completed) if no_effects => (ToolEffectsState::None, SETTLED_WITHOUT_EFFECTS),
         _ => (ToolEffectsState::Unknown, EFFECTS_UNKNOWN),
     };
     let mut details = serde_json::Map::new();
@@ -396,7 +406,8 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         details.insert("output_reference".into(), reference);
     }
     // A refusal before the start adds nothing to the state beside it.
-    if let Some(settlement) = settlement.filter(|_| effects != ToolEffectsState::None) {
+    if let Some(settlement) = settlement.filter(|_| effects != ToolEffectsState::None
+        || execution_state != ToolExecutionState::NotStarted) {
         details.insert("handler_settlement".into(), serde_json::json!(settlement));
     }
     if !problems.is_empty() {

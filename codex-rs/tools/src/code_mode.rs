@@ -66,6 +66,7 @@ pub fn code_mode_tool_search_result(
 const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str =
     "`completed` with `search_complete: true` means this call returned a complete enumeration. \
     `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. \
+    `reason_codes` distinguishes inventory gaps, scope and missing or omitted matches. \
     `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. \
     Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`. \
     A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
@@ -83,6 +84,7 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
             },
             "execution": { "const": CodeModeToolSearchStatus::EXECUTION },
             "search_complete": { "type": "boolean" },
+            "reason_codes": { "type": "array", "items": { "type": "string" } },
             "tools": { "type": "array", "items": { "type": "object" } },
             "activated_omitted_tools": {
                 "type": "array",

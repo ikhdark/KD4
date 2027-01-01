@@ -129,7 +129,7 @@ pub(crate) fn remote_installed_plugin_seed_to_config(
         };
         // A missing bundle can be installed by sync after this observation.
         // Never cache an incomplete projection indefinitely.
-        if !matches!(store.remote_plugin_id(&id), Ok(Some(remote_id)) if remote_id == entry.id) {
+        if !matches!(lease.remote_plugin_id(), Ok(Some(remote_id)) if remote_id == entry.id) {
             projected.retryable_failure = true;
             continue;
         }

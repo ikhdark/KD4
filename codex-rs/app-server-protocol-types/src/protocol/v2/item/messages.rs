@@ -161,6 +161,24 @@ pub struct TerminalInteractionNotification {
     pub stdin: String,
 }
 
+/// Best-effort display only. Neither delivery nor absence of known gaps
+/// establishes complete capture of underlying process output.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct CommandOutputDisplay {
+    /// Opaque ID of this command start on this listener, not a process handle.
+    pub incarnation: String,
+    /// Zero-based UTF-8 byte offset in this stream's decoded listener output,
+    /// before transport previews. Not a raw output cursor.
+    pub sequence: u32,
+    /// True only for the tail offered to a newly attached observer.
+    pub replayed: bool,
+    /// A known break in display continuity before or within this delta.
+    pub gap: bool,
+    /// The replay budget omitted earlier text from this stream.
+    pub truncated: bool,
+}
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +192,10 @@ pub struct CommandExecutionOutputDeltaNotification {
     pub stream: codex_protocol::protocol::ExecOutputStream,
     /// Whether invalid UTF-8 was replaced while decoding this delta.
     pub decoding_lossy: bool,
+    /// Absent on legacy or unscoped events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display: Option<CommandOutputDisplay>,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

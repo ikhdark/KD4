@@ -16,6 +16,7 @@ use super::edit::changed_at;
 use super::libraries::has_hash;
 use super::modules::Inputs;
 use super::modules::RUST;
+use super::modules::rust_comments;
 use super::names::file_key;
 use super::names::has_ending;
 
@@ -213,7 +214,7 @@ fn patched(manifest: &Value) -> impl Iterator<Item = &str> {
     entries.map(|(name, entry)| entry.get("package").and_then(Value::as_str).unwrap_or(name))
 }
 
-/// Finds names in sources, except where a line of Rust is only a comment.
+/// Finds names in sources, excluding Rust comments.
 struct Search(AhoCorasick);
 
 impl Search {
@@ -224,8 +225,23 @@ impl Search {
     /// The places of the names that the text of the file holds.
     fn hits<'a>(&'a self, file: &Path, text: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
         let is_rust = has_ending(file, RUST);
+        let mut comments = None;
         let hits = self.0.find_overlapping_iter(text).filter(move |hit| {
-            is_whole(text, hit.start(), hit.end()) && !(is_rust && is_comment(text, hit.start()))
+            if !is_whole(text, hit.start(), hit.end()) {
+                return false;
+            }
+            if !is_rust {
+                return true;
+            }
+            let Some(spans) = comments.get_or_insert_with(|| {
+                std::str::from_utf8(text).ok().map(|source| rust_comments(source).peekable())
+            }) else {
+                // An embedded input with an .rs extension need not be Rust source.
+                return !is_line_comment(text, hit.start());
+            };
+            // Standard overlapping matches arrive in end-offset order. Stream the spans once.
+            while spans.next_if(|span| span.end < hit.end()).is_some() {}
+            !spans.peek().is_some_and(|span| span.start <= hit.start())
         });
         hits.map(|hit| hit.pattern().as_usize())
     }
@@ -239,7 +255,7 @@ fn is_whole(text: &[u8], start: usize, end: usize) -> bool {
     !cuts(start.checked_sub(1)) && (text[..end].ends_with(b"_") || !cuts(end.checked_sub(1)))
 }
 
-fn is_comment(text: &[u8], at: usize) -> bool {
+fn is_line_comment(text: &[u8], at: usize) -> bool {
     let line = text[..at].iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
     text[line..].trim_ascii_start().starts_with(b"//")
 }

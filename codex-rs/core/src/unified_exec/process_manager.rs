@@ -32,6 +32,7 @@ use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathUri;
 
+pub(crate) mod checkout_build;
 mod cleanup;
 pub(crate) use cleanup::UNPUBLISHED_ACCOUNTING_FAILED;
 pub(crate) use cleanup::ProcessTerminationError;
@@ -87,6 +88,7 @@ impl UnifiedExecProcessManager {
         &self,
         mut request: ExecCommandRequest,
         mut process_id_reservation: ProcessIdReservation,
+        build_scope: Option<checkout_build::Scope>,
         context: &UnifiedExecContext,
         cancellation_token: &CancellationToken,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
@@ -121,6 +123,7 @@ impl UnifiedExecProcessManager {
             result = self.exec_command_inner(
                 &mut request,
                 &mut process_id_reservation,
+                build_scope,
                 context,
                 &mut registration,
             ) => result,
@@ -224,6 +227,7 @@ impl UnifiedExecProcessManager {
         &self,
         request: &mut ExecCommandRequest,
         process_id_reservation: &mut ProcessIdReservation,
+        build_scope: Option<checkout_build::Scope>,
         context: &UnifiedExecContext,
         registration: &mut PendingProcessRegistration,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
@@ -239,6 +243,7 @@ impl UnifiedExecProcessManager {
             .await;
 
         let (process, search_scope) = launch?;
+        let build = build_scope.map(|scope| scope.started(&process));
         process.set_stdin_enabled(request.tty || request.pipe_stdin);
         process.set_checks(request.checks.clone());
         let _ = process.environment.set(request.turn_environment.clone());
@@ -313,6 +318,7 @@ impl UnifiedExecProcessManager {
             .and_then(|_| process.try_terminal_output(request.tty));
         let process_started_alive = (!process.has_exited() && process.exit_code().is_none())
             || !process.output_is_closed()
+            || process.shutdown_status().is_some()
             || (finalization_bound.is_some() && nested_direct_output.is_none());
         // Reserve output custody before publishing the handle. The registration
         // outlives this future, so cancellation handback still owns the cursor.
@@ -345,6 +351,7 @@ impl UnifiedExecProcessManager {
                     request.tty,
                     request.attempt_key.clone(),
                     request.managed_build_wait_key.take(),
+                    build,
                     request.raw_output_artifact.clone(),
                     Arc::clone(&initial_exec_command_active),
                     registration,
@@ -374,6 +381,10 @@ impl UnifiedExecProcessManager {
             ..
         } = process.output_handles();
         let deadline = start + Duration::from_millis(yield_time_ms);
+        if process.shutdown_status() == Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain) {
+            // Confirmation could fail before the initial handoff was armed.
+            process.interaction_requested().notify_waiters();
+        }
         // A burst from a noninteractive command is progress, not completion.
         // Keep its existing observation window attached across quiet periods;
         // interactive terminals still yield promptly when a prompt is ready.

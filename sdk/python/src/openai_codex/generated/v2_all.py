@@ -3744,6 +3744,10 @@ class ThreadCommandOutputReadParams(BaseModel):
         ),
     ] = None
     item_id: Annotated[str, Field(alias="itemId")]
+    stream: Annotated[
+        ExecOutputStream | None,
+        Field(description="Omit for combined output. A stream requires a retained pipe index."),
+    ] = None
     thread_id: Annotated[str, Field(alias="threadId")]
     turn_id: Annotated[str, Field(alias="turnId")]
 
@@ -7383,6 +7387,35 @@ class CommandExecResponse(BaseModel):
     ] = None
 
 
+class CommandOutputDisplay(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    gap: Annotated[
+        bool, Field(description="A known break in display continuity before or within this delta.")
+    ]
+    incarnation: Annotated[
+        str,
+        Field(
+            description="Opaque ID of this command start on this listener, not a process handle."
+        ),
+    ]
+    replayed: Annotated[
+        bool, Field(description="True only for the tail offered to a newly attached observer.")
+    ]
+    sequence: Annotated[
+        int,
+        Field(
+            description="Zero-based UTF-8 byte offset in this stream's decoded listener output, before transport previews. Not a raw output cursor.",
+            ge=0,
+            le=4294967295,
+        ),
+    ]
+    truncated: Annotated[
+        bool, Field(description="The replay budget omitted earlier text from this stream.")
+    ]
+
+
 class CommandExecutionOutputDeltaNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7395,11 +7428,11 @@ class CommandExecutionOutputDeltaNotification(BaseModel):
         ),
     ]
     delta: str
+    display: Annotated[
+        CommandOutputDisplay | None, Field(description="Absent on legacy or unscoped events.")
+    ] = None
     item_id: Annotated[str, Field(alias="itemId")]
-    stream: Annotated[
-        ExecOutputStream,
-        Field(description="Origin of this delta."),
-    ]
+    stream: Annotated[ExecOutputStream, Field(description="Origin of this delta.")]
     thread_id: Annotated[str, Field(alias="threadId")]
     turn_id: Annotated[str, Field(alias="turnId")]
 
@@ -9615,6 +9648,10 @@ class TurnCompletionAssessment(BaseModel):
     verification_gaps: Annotated[list[str], Field(alias="verificationGaps")]
 
 
+class ReplayDisposition(RootModel[Literal["doNotReplayOutcomeUnknown"]]):
+    root: Literal["doNotReplayOutcomeUnknown"]
+
+
 class TurnError(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9622,6 +9659,13 @@ class TurnError(BaseModel):
     additional_details: Annotated[str | None, Field(alias="additionalDetails")] = None
     codex_error_info: Annotated[CodexErrorInfo | None, Field(alias="codexErrorInfo")] = None
     message: str
+    replay_disposition: Annotated[
+        ReplayDisposition | None,
+        Field(
+            alias="replayDisposition",
+            description="Whether the original generation must not be resent, independent of the error cause. Absence (including older servers) is not replay authorization.",
+        ),
+    ] = None
 
 
 class TurnFinalTail(BaseModel):
@@ -10960,7 +11004,7 @@ class ErrorNotification(BaseModel):
         bool,
         Field(
             alias="willRetry",
-            description="Whether the server will retry automatically. When true, the turn remains active; clients should not initiate a duplicate retry for this notification.",
+            description="Whether the server will retry automatically. When true, the turn remains active; clients should not initiate a duplicate retry for this notification. False does not authorize resending. Respect `error.replayDisposition`.",
         ),
     ]
 

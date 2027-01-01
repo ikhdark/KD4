@@ -9,6 +9,7 @@ use declared_changes::validate_declared_changes_tx;
 
 mod declared_changes;
 mod host_recorded;
+mod patch_ledger;
 mod stored_receipt;
 
 const COMPLETED_RECEIPT_HAS_BLOCKERS: &str = "completed typed receipts cannot carry unresolved blockers";
@@ -97,7 +98,6 @@ impl LocalAgentTaskStore {
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else {
-            host_recorded::append_patched(&assignment, &mut draft);
             None
         };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
@@ -106,7 +106,7 @@ impl LocalAgentTaskStore {
         if !eager {
             lock_attempt_tx(&mut transaction, attempt_id).await.map_err(source_promotion_error)?;
         }
-        let receipt = AgentReceipt {
+        let mut receipt = AgentReceipt {
             report_reads: draft.report_reads,
             assignment_id: attempt.assignment_id,
             attempt_id,
@@ -123,7 +123,7 @@ impl LocalAgentTaskStore {
             handoff_source_manifest,
             sealed_at: Utc::now(),
         };
-        seal_active_receipt_tx(&mut transaction, &receipt).await?;
+        seal_active_receipt_tx(&mut transaction, &assignment, &mut receipt).await?;
         finish_task_actor(&mut transaction, attempt.assignment_id).await?;
         if let Some((origin, summary)) = host_completion {
             append_host_completion_tx(

@@ -253,7 +253,7 @@ impl PluginsManager {
                     let lease = lookup_store.read_plugin(&lookup_id).ok()
                         .filter(|lease| lease.matches_publication(&lookup_publication));
                     let local_remote_id = lease.as_ref()
-                        .and_then(|_| lookup_store.remote_plugin_id(&lookup_id).ok().flatten());
+                        .and_then(|lease| lease.remote_plugin_id().ok().flatten());
                     (lease.and_then(|lease| lease.root), local_remote_id)
                 }).await.unwrap_or_default();
 

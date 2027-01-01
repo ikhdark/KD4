@@ -7,7 +7,6 @@ use std::io::SeekFrom;
 use super::FinishedLog;
 use super::capture_status::CaptureCeiling;
 use super::io_error;
-use super::line_index::CommandLogReader;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
 use crate::selector::exact::tail_selector_result;
@@ -22,7 +21,7 @@ pub(super) fn select_tail(
     selector: &ToolOutputSelector,
     remaining: &mut usize,
 ) -> Result<serde_json::Value, crate::ReadToolOutputError> {
-    let FinishedLog { file, capture, cancellation, .. } = log;
+    let FinishedLog { capture, .. } = log;
     let mut selected = match tail_window(selector, *remaining) {
         Err(message) => crate::invalid_selector_result(selector.clone(), message),
         Ok(_) if *remaining == 0 => crate::ToolOutputSelectorResult::state(
@@ -31,7 +30,7 @@ pub(super) fn select_tail(
         Ok(tail) => {
             let length = capture.retained_bytes;
             let count = length.min(tail.read_limit() as u64) as usize;
-            let mut reader = CommandLogReader { file, cancellation };
+            let mut reader = log.reader();
             reader.seek(SeekFrom::Start(length - count as u64)).map_err(io_error)?;
             let mut window = vec![0; count];
             reader.read_exact(&mut window).map_err(io_error)?;

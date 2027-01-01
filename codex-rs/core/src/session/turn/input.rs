@@ -47,6 +47,7 @@ async fn finish_stopped_session_start(
     }
     sess.send_event(turn_context, EventMsg::Error(codex_protocol::protocol::ErrorEvent {
         message: "SessionStart hook suspended this turn. Accepted input is retained; a new explicit submission is required to resume it.".to_string(),
+        replay_disposition: None,
         codex_error_info: Some(codex_protocol::protocol::CodexErrorInfo::Other),
     })).await;
     TurnTaskResult {

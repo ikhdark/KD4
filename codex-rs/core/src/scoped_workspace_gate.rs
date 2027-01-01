@@ -2,7 +2,11 @@
 //! Opaque writers exclude everything; readers commute; native mutations commute
 //! only with disjoint endpoint/parent claims. Cancelled waiters remove their claims.
 
+mod contention;
 mod native_footprint;
+
+pub(crate) use contention::OperationPhase;
+pub(crate) use contention::OperationWait;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -66,6 +70,7 @@ struct Claim {
     access: Access,
     admitted: bool,
     holder: Option<WorkspaceGateHolder>,
+    tracked: Option<contention::TrackedClaim>,
 }
 
 #[derive(Debug, Default)]
@@ -82,16 +87,30 @@ pub(crate) struct WorkspaceLease {
 
 impl Drop for WorkspaceLease {
     fn drop(&mut self) {
-        self.gate
-            .claims
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|claim| !Arc::ptr_eq(&claim.identity, &self.identity));
+        let removed = {
+            let mut claims = self.gate.claims.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            claims.iter().position(|claim| Arc::ptr_eq(&claim.identity, &self.identity))
+                .map(|index| (claims.remove(index), tokio::time::Instant::now()))
+        };
         self.gate.changed.notify_waiters();
+        if let Some((Claim { tracked: Some(track), holder: Some(holder), .. }, released_at)) = removed {
+            track.released(holder.admitted_at, released_at);
+        }
     }
 }
 
 impl WorkspaceLease {
+    pub(crate) fn set_phase(&self, phase: OperationPhase) {
+        let mut claims = self.gate.claims.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(track) = claims.iter_mut()
+            .find(|claim| Arc::ptr_eq(&claim.identity, &self.identity))
+            .and_then(|claim| claim.tracked.as_mut())
+        {
+            track.phase = phase;
+        }
+    }
     pub(crate) fn downgrade(self) -> Self {
         {
             let mut claims = self
@@ -129,7 +148,20 @@ impl ScopedWorkspaceGate {
         )
     }
 
-    async fn acquire(self: Arc<Self>, access: Access) -> WorkspaceLease {
+    pub(crate) async fn write_tracked(self: Arc<Self>, wait: &mut OperationWait) -> WorkspaceLease {
+        self.acquire(Access::Write, Some(wait)).await
+    }
+
+    async fn acquire(self: Arc<Self>, access: Access, wait: Option<&mut OperationWait>) -> WorkspaceLease {
+        match wait {
+            Some(wait) => crate::tools::tool_dispatch_trace::observe_resource_wait(
+                "resource:workspace_scoped", self.queue(access, Some(wait)),
+            ).await,
+            None => self.queue(access, None).await,
+        }
+    }
+
+    async fn queue(self: Arc<Self>, access: Access, mut wait: Option<&mut OperationWait>) -> WorkspaceLease {
         let lease = WorkspaceLease {
             gate: Arc::clone(&self),
             identity: Arc::new(()),
@@ -142,6 +174,7 @@ impl ScopedWorkspaceGate {
                 access,
                 admitted: false,
                 holder: None,
+                tracked: wait.as_deref().map(OperationWait::claim),
             });
         loop {
             let changed = self.changed.notified();
@@ -166,12 +199,16 @@ impl ScopedWorkspaceGate {
                     .expect("live admission owns its claim");
                 // A later disjoint request may pass, but never a conflicting
                 // request ahead of an older waiter (including an opaque writer).
-                let blocked = claims.iter().enumerate().any(|(other_index, other)| {
-                    other_index != index
-                        && (other.admitted || other_index < index)
+                let mut conflicts = claims.iter().enumerate().filter(|(other_index, other)| {
+                    *other_index != index
+                        && (other.admitted || *other_index < index)
                         && claims[index].access.conflicts(&other.access)
-                });
-                if !blocked {
+                }).peekable();
+                if conflicts.peek().is_some() {
+                    if let Some(wait) = wait.as_deref_mut() {
+                        wait.blocked(index, conflicts);
+                    }
+                } else {
                     claims[index].admitted = true;
                     claims[index].holder = WORKSPACE_GATE_CALL
                         .try_with(|call| {
@@ -202,6 +239,7 @@ impl ScopedWorkspaceGate {
             access,
             admitted: true,
             holder,
+            tracked: None,
         });
         Ok(WorkspaceLease {
             gate: Arc::clone(&self),
@@ -210,11 +248,11 @@ impl ScopedWorkspaceGate {
     }
 
     pub(crate) async fn read_owned(self: Arc<Self>) -> WorkspaceLease {
-        self.acquire(Access::Read).await
+        self.acquire(Access::Read, None).await
     }
 
     pub(crate) async fn write_owned(self: Arc<Self>) -> WorkspaceLease {
-        self.acquire(Access::Write).await
+        self.acquire(Access::Write, None).await
     }
 
     pub(crate) fn try_read_owned(self: Arc<Self>) -> Result<WorkspaceLease, ()> {

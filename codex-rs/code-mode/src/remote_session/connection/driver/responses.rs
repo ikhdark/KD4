@@ -5,10 +5,11 @@ use std::time::Duration;
 use codex_code_mode_protocol::CellStartError;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
+use codex_code_mode_protocol::host::ControlStatus;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
 use codex_code_mode_protocol::host::LifecycleStage;
-use codex_code_mode_protocol::host::REQUEST_CAPACITY;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::WireCellId;
 use tokio::sync::oneshot;
@@ -44,8 +45,8 @@ fn checked_cell_response(response: HostResponse, expected: &WireCellId) -> Resul
 }
 
 impl ConnectionDriver {
-    fn fail_response<T>(&mut self, tx: oneshot::Sender<Result<T, String>>, reason: String) -> bool {
-        let _ = tx.send(Err(reason.clone()));
+    fn fail_response<T, E: From<String>>(&mut self, tx: oneshot::Sender<Result<T, E>>, reason: String) -> bool {
+        let _ = tx.send(Err(reason.clone().into()));
         self.fail(reason);
         false
     }
@@ -78,7 +79,10 @@ impl ConnectionDriver {
     pub(super) fn handle_host_message(&mut self, message: HostToClient) -> bool {
         match message {
             HostToClient::Response { id, result } => {
-                self.complete_request(id, result.into_result())
+                self.complete_request(id, result.into_result().map_err(HostRequestError::Failed))
+            }
+            HostToClient::ControlStatus { id, status } => {
+                self.complete_request(id, Err(HostRequestError::Status(status)))
             }
             HostToClient::InitialResponse { id, result } => {
                 self.complete_initial_response(id, result.into_result())
@@ -142,11 +146,25 @@ impl ConnectionDriver {
         }
     }
 
-    fn complete_request(&mut self, id: RequestId, result: Result<HostResponse, String>) -> bool {
+    fn complete_request(&mut self, id: RequestId, result: Result<HostResponse, HostRequestError>) -> bool {
         let Some(pending) = self.requests.remove_pending(id) else {
             self.fail(format!("code-mode host returned unknown request ID {id:?}"));
             return false;
         };
+        if let Err(HostRequestError::Status(status)) = &result {
+            let valid = match status {
+                ControlStatus::RequestCapacity => !matches!(pending, PendingRequest::ShutdownSession { .. }),
+                ControlStatus::SessionOpenCapacity => matches!(pending, PendingRequest::OpenSession { .. }),
+                ControlStatus::SessionShutdownPending => matches!(pending, PendingRequest::ShutdownSession { .. }),
+            };
+            if !valid {
+                // A mismatched status is no proof of non-admission.
+                let reason = format!("code-mode host returned invalid control status {status:?} for request {id:?}");
+                pending.fail(reason.clone());
+                self.fail(reason);
+                return false;
+            }
+        }
         match pending {
             PendingRequest::OpenSession {
                 session,
@@ -251,7 +269,7 @@ impl ConnectionDriver {
                 Err(err) => {
                     // Execute errors are pre-start refusals. A missing/invalid
                     // reply uses the conservative possible-execution callback.
-                    let _ = response_tx.send(Err(CellStartError::NotStarted(err)));
+                    let _ = response_tx.send(Err(CellStartError::NotStarted(err.into_message())));
                 }
             },
             PendingRequest::Wait {
@@ -277,7 +295,7 @@ impl ConnectionDriver {
                             Ok(public_wait_outcome(session.generation, outcome))
                         }
                     }
-                    Err(err) => Err(err),
+                    Err(err) => Err(err.into_message()),
                 };
                 let _ = response_tx.send(result);
                 return self.resume_deferred_waits(&session, &cell_id);
@@ -294,12 +312,14 @@ impl ConnectionDriver {
                         Err(reason) => return self.fail_response(response_tx, reason),
                     },
                     Err(err) => {
+                        let at_capacity = matches!(err, HostRequestError::Status(ControlStatus::RequestCapacity));
+                        let err = err.into_message();
                         let _ = response_tx.send(Err(err.clone()));
                         if automatic {
                             // The host reports this only before admission.
                             // The host's last permit may still be unwinding
                             // after its response reached us, so retry cleanup.
-                            if err == REQUEST_CAPACITY {
+                            if at_capacity {
                                 self.requests.schedule_abandoned_termination(
                                     session,
                                     cell_id,
@@ -325,7 +345,7 @@ impl ConnectionDriver {
                         self.close_session_locally(&session.id);
                         let _ = response_tx.send(Ok(()));
                     }
-                    Err(err) if err == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING => {
+                    Err(err @ HostRequestError::Status(ControlStatus::SessionShutdownPending)) => {
                         // The host answered and still owns admitted storage. Keep
                         // the session fenced, but do not kill its publisher.
                         if let Some(delay) = retry_delay {
@@ -339,7 +359,7 @@ impl ConnectionDriver {
                         return self.fail_response(response_tx, err);
                     }
                     Err(err) => {
-                        return self.fail_response(response_tx, err);
+                        return self.fail_response(response_tx, err.into_message());
                     }
                 }
             }

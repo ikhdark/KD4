@@ -3,6 +3,7 @@
 mod unsettled_tools;
 
 use super::history::COMPACT_TEXT_RECEIPT_MAX_TOKENS;
+use super::history::ObservationKind;
 use super::history::TaskInputCheckpoint;
 use super::history::bind_omission_receipts_to_recovery;
 use super::history::build_task_input_checkpoint_with_details;
@@ -11,6 +12,7 @@ use super::history::is_recovery_message;
 use super::history::new_omission_receipt_ids;
 use super::history::omission_receipt_envelope_tokens;
 use super::history::source_observations;
+use super::history::index_archive;
 use super::history::task_compaction_items;
 use crate::session::session::Session;
 use crate::session::tool_artifacts::ExactSourceError;
@@ -58,10 +60,12 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
             Vec::new()
         };
         let overflow_omissions = std::mem::take(&mut retained.overflow_omissions);
+        let omitted_images = std::mem::take(&mut retained.omitted_image_locations);
         let canonical = tokio::task::spawn_blocking(move || {
             compaction_text_recovery_with_source(
                 task_items,
                 &observations,
+                &omitted_images,
                 overflow_omissions,
                 unsettled_archive,
             )
@@ -102,8 +106,9 @@ const ARCHIVE_SCOPE: &str = concat!(
     "Recover only missing details needed for current work; do not rerun producers or redo settled work.",
 );
 const ARCHIVED_SOURCE: &str = concat!(
-    "Exact messages: /items. For archived assistant messages, tool results and interruptions, ",
-    "look up /summary_index/<source index> first, then /summarized_items/<returned number>. ",
+    "Exact messages: /items. Look up /summary_by_turn/<turn_id>/<kind>/<occurrence> ",
+    "(assistant, tool, interruption; 0 newest; empty turn_id if unknown) ",
+    "or /summary_index/<source index>, then /summarized_items/<returned number>. ",
     "Unarchived positions have no entry.",
 );
 const OMITTED_MATERIAL: &str = concat!(
@@ -224,9 +229,9 @@ pub(crate) async fn bound_compaction_tool_outputs(
         if tokens <= 1_024 {
             continue;
         }
-        let recovery = persist_compaction_recovery(sess, CanonicalToolResult::json(
-            serde_json::json!({"items": [&items[index]]}),
-        )).await?;
+        let mut archive = serde_json::json!({"items": [&items[index]]});
+        index_archive(&mut archive, std::slice::from_ref(&items[index]), &[], &Default::default());
+        let recovery = persist_compaction_recovery(sess, CanonicalToolResult::json(archive)).await?;
         let pin = serde_json::json!({
             "kind": UNREAD_TOOL_OUTPUT_KIND,
             "unresolved": true,
@@ -285,7 +290,8 @@ async fn persist_compaction_recovery(
 
 fn compaction_text_recovery_with_source(
     items: Vec<ResponseItem>,
-    summarized_items: &[(usize, ResponseItem)],
+    summarized_items: &[(usize, ObservationKind, ResponseItem)],
+    omitted_images: &std::collections::BTreeSet<(usize, usize)>,
     overflow_omissions: Vec<serde_json::Value>,
     unsettled_tools: Option<serde_json::Value>,
 ) -> CanonicalToolResult {
@@ -299,23 +305,37 @@ fn compaction_text_recovery_with_source(
         "instruction": ARCHIVED_INPUT,
         "items": exact_items,
     });
+    let mut archive = Vec::with_capacity(summarized_items.len());
     if !summarized_items.is_empty() {
         // Exclude private reasoning. Public assistant conclusions and tool
         // observations remain exact, including qualifications omitted by the
         // generated handoff.
-        let mut archive = Vec::with_capacity(summarized_items.len());
         let mut index = serde_json::Map::new();
-        for (position, item) in summarized_items {
+        let mut by_turn = std::collections::BTreeMap::<
+            &str, std::collections::BTreeMap<ObservationKind, Vec<usize>>,
+        >::new();
+        for (position, kind, item) in summarized_items {
             if !matches!(item, ResponseItem::Reasoning { .. }) {
                 index.insert(position.to_string(), archive.len().into());
+                by_turn.entry(item.turn_id().unwrap_or_default())
+                    .or_default().entry(*kind).or_default().push(archive.len());
                 archive.push(item);
+            }
+        }
+        // One scalar per public item, no payload previews or growing inline
+        // directory. The latest answer is directly addressable at occurrence 0.
+        for kinds in by_turn.values_mut() {
+            for positions in kinds.values_mut() {
+                positions.reverse();
             }
         }
         value["summarized_items"] = serde_json::json!(archive);
         value["summary_index"] = index.into();
+        value["summary_by_turn"] = serde_json::json!(by_turn);
         value["summary_is_lossless"] = false.into();
         value["instruction"] = format!("{ARCHIVE_SCOPE} {ARCHIVED_SOURCE}").into();
     }
+    index_archive(&mut value, &exact_items, &archive, omitted_images);
     if !overflow_omissions.is_empty() {
         value["omissions"] = overflow_omissions.into();
     }
@@ -357,6 +377,7 @@ pub(super) fn compaction_text_recovery_sidecar_token_reserve() -> usize {
                     u64::MAX,
                     has_summarized_items,
                     /*has_omissions*/ true,
+                    true, true,
                 ))
             })
             .max()
@@ -380,15 +401,23 @@ fn compaction_text_recovery_sidecar(
         canonical.exact_bytes,
         has_field("summarized_items"),
         has_field("omissions"),
+        has_field("by_turn"), has_field("omitted_images"),
     )
 }
 
+const ARCHIVE_INDEX: &str = concat!(
+    "Use json_pointer /by_turn/<turn_id>/<items|summarized_items|calls>/<item_id or call_id>/<occurrence> ",
+    "(0 newest per collection, empty ID if unknown; escape ~ as ~0 and / as ~1). ",
+    "Use the returned selector or images/<ordinal> (0 first) with this artifact_id, not a current disk path."
+);
 fn compaction_text_recovery_sidecar_text(
     artifact_id: &str,
     canonical_sha256: &str,
     canonical_bytes: u64,
     has_summarized_items: bool,
     has_omissions: bool,
+    indexed: bool,
+    omitted_images: bool,
 ) -> String {
     let mut value = serde_json::json!({
         "version": 1,
@@ -406,6 +435,12 @@ fn compaction_text_recovery_sidecar_text(
             serde_json::json!({"kind":"json_pointer", "pointer":"/summarized_items"});
         value["instruction"] =
             format!("{ARCHIVE_SCOPE} {SUMMARIZED_ORIGINALS} {ARCHIVED_SOURCE}").into();
+    }
+    if indexed {
+        value["index_instruction"] = ARCHIVE_INDEX.into();
+    }
+    if omitted_images {
+        value["omitted_image_selector"] = serde_json::json!({"kind":"json_pointer", "pointer":"/omitted_images"});
     }
     if has_omissions {
         value["omission_selector"] =

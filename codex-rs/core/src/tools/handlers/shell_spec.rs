@@ -55,11 +55,12 @@ const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the PowerShell 7 exe
 const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; PowerShell cmdlets and Windows batch files require explicit PowerShell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
 
+const RUNTIME_LIMIT: &str = "Optional authorized hard runtime limit in milliseconds. At expiry KD4 requests process tree shutdown and reports its disposition; a wait or stall timeout alone never stops the command.";
 fn yield_time_ms_description() -> String {
     format!(
         "Wait before yielding output; inside `exec`, noninteractive commands default to {nested} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {search} ms). Omit it when the cell needs the result; pass 1000 to leave a long command running while other work continues. \
          For independent non-writing commands, use Promise.allSettled in the same cell to overlap work and preserve each outcome. \
-         Interactive commands default to {interactive} ms or {validation} ms for recognized validation, build, install and discovery commands (including command chains). \
+         Nested writable pipes default to {minimum} ms for input. Interactive terminals default to {interactive} ms or {validation} ms for recognized validation, build, install and discovery commands (including command chains). \
          Explicit values are clamped to {minimum}-{maximum} ms. \
          On Windows, the session's first command may wait up to {windows_floor} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. \
          A shorter call option {{timeout_ms}} also yields the live session handle.",
@@ -184,6 +185,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
             JsonSchema::boolean(Some(SHELL_PIPE_STDIN_DESCRIPTION.into())),
         ),
         ("stall_timeout_ms".to_string(), stall_timeout_schema()),
+        ("runtime_timeout_ms".to_string(), bounded_integer(RUNTIME_LIMIT.into(), 1, u64::from(u32::MAX))),
         ("quiet_on_success".to_string(), quiet_on_success_schema()),
         ("artifact_only_on_success".into(), JsonSchema::boolean(Some(SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION.into()))),
         (

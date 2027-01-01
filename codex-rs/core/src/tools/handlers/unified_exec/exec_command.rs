@@ -189,7 +189,8 @@ impl ExecCommandHandler {
         let command = resolved_command.command;
         let safety_command = resolved_command.safety_command;
         let ExecCommandArgs {
-            tty, pipe_stdin, stall_timeout_ms, quiet_on_success, justification, prefix_rule, ..
+            tty, pipe_stdin, stall_timeout_ms, runtime_timeout_ms, kept_server,
+            quiet_on_success, justification, prefix_rule, ..
         } = args;
         // Carry only an in-memory target through launch. The output task
         // materializes durable storage only after output exceeds the inline
@@ -206,11 +207,32 @@ impl ExecCommandHandler {
         {
             super::append_notice(&mut repair_notice, "\n", notice);
         }
+        if kept_server.is_some() && (!nested || tty || pipe_stdin) {
+            const INVALID_SERVER: &str = "keep_server requires a noninteractive Code Mode command";
+            return Err(command_argument_refusal(INVALID_SERVER.into()));
+        }
         let process_id_reservation = manager
             .reserve_process_id()
             .await
             .map_err(|error| call_not_started(error.to_string()))?;
         let process_id = process_id_reservation.process_id();
+        let _kept_server_launch = if let Some(server) = kept_server {
+            use crate::unified_exec::process_inventory::KeptServerAdmission;
+            match manager
+                .reserve_kept_server(process_id, server, &arguments, &cancellation_token)
+                .await
+                .map_err(call_not_started)?
+            {
+                KeptServerAdmission::Launch(guard) => Some(guard),
+                KeptServerAdmission::Existing(result) => {
+                    return Ok(crate::tools::context::boxed_tool_output(
+                        codex_tools::JsonToolOutput::with_success(result, Some(true)),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let layout_probe = if !shell_wrapper_is_owned && !tty && !pipe_stdin {
             crate::tools::source_path_repair::completion::begin_probe(
                 &turn, site.native_cwd.as_path(), &command,
@@ -220,22 +242,36 @@ impl ExecCommandHandler {
         };
         let exact = !invocation_changed && !shell_wrapper_is_owned && !tty && !pipe_stdin
             && context.env_overrides.is_empty() && command == safety_command;
-        if let ToolCallSource::CodeMode { cell_id, .. } = &context.source
+        let expected_case = if let ToolCallSource::CodeMode { cell_id, .. } = &context.source
             && let Some(ledger) = turn.extension_data.get::<codex_verification::ledger::Ledger>()
         {
-            ledger.bind(cell_id, &call_id, &command, &site.cwd.inferred_native_path_string(), exact);
-        }
+            ledger.bind(
+                cell_id, &call_id, &command, &site.cwd.inferred_native_path_string(), exact,
+                (
+                    &attempt_context.approval_policy,
+                    &attempt_context.runtime,
+                    &attempt_context.input,
+                    &attempt_context.environment_hash,
+                ),
+            );
+            ledger.expected_case(cell_id, &call_id)
+        } else {
+            None
+        };
         crate::session::candidate::may_continue_work(&turn);
         crate::tools::command_edits::launching(&tracker, &call_id, &contents, &hook_command, site.native_cwd.as_path()).await;
         let edited = tracker.lock().await.behavior_edits().into_keys().collect();
         crate::tools::runs::launching(
-            &session, &call_id, &effective_environment, edited,
+            &session, &call_id, &effective_environment, edited, expected_case,
         ).await;
         if exact {
             crate::tools::reruns::launching(
                 &session, &call_id, &contents, &command, site.native_cwd.as_path(), &effective_environment,
             );
         }
+        let build_scope = crate::unified_exec::process_manager::checkout_build::Scope::for_launch(
+            &context, &site.turn_environment, site.native_cwd.as_path(), &contents,
+        ).await;
         if checks.as_ref().is_some_and(CommandChecks::has_checks) {
             edits_during_run::launched(&turn, &call_id, edits_during_run::Run {
                 preview: crate::unified_exec::process_inventory::command_preview(&hook_command),
@@ -259,6 +295,7 @@ impl ExecCommandHandler {
                     process_id,
                     yield_time_ms,
                     stall_timeout_ms,
+                    runtime_timeout_ms,
                     max_output_tokens,
                     cwd: site.cwd.clone(),
 
@@ -270,6 +307,7 @@ impl ExecCommandHandler {
                     prefix_rule,
                 },
                 process_id_reservation,
+                build_scope,
                 &context,
                 &cancellation_token,
             )

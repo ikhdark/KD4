@@ -40,6 +40,8 @@ pub struct OperationAttempt {
     strategy: codex_tools::ToolName,
     pub operation: String,
     input_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_recovery_revision: Option<String>,
     effective_input_known: bool,
     parameters: Option<Value>,
     configuration_revision: String,
@@ -143,6 +145,7 @@ impl OperationAttempt {
             thread_id: input.thread_id, turn_id: input.turn_id, call_id: input.call_id,
             source: input.source, strategy: input.strategy, operation: input.operation,
             input_revision: input.input_revision, effective_input_known: input.effective_input_known,
+            native_recovery_revision: None,
             parameters: input.parameters,
             configuration_revision: input.configuration_revision, observed_state_revision: input.observed_state_revision,
             outcome: AttemptOutcome::Unsettled(UnsettledOutcome::Unknown), failure_code: None, fingerprint: None,
@@ -168,6 +171,36 @@ impl OperationAttempt {
             AttemptOutcome::Known(ToolOutputOutcome::Success | ToolOutputOutcome::Skipped | ToolOutputOutcome::Yielded)
             | AttemptOutcome::Unsettled(_) => false,
         }
+    }
+
+    /// The registry established that this is native exec, not an external tool
+    /// with a similar name. Keep the exact input for diagnostics and replay.
+    pub fn mark_native_command(&mut self) {
+        let Some(mut launch) = self.parameters.clone().filter(|value| value["kind"] == "function") else {
+            return;
+        };
+        let Some(args) = launch["arguments"].as_object_mut() else {
+            return;
+        };
+        let direct = args.contains_key("program");
+        args.retain(|name, value| match name.as_str() {
+            "yield_time_ms" | "max_output_tokens" | "quiet_on_success" | "artifact_only_on_success" => false,
+            "tty" | "pipe_stdin" => value.as_bool() != Some(false),
+            "login" if direct => value.as_bool() != Some(false),
+            "env" => !value.as_object().is_some_and(|env| env.is_empty()),
+            "args" if direct => !value.as_array().is_some_and(Vec::is_empty),
+            _ => true,
+        });
+        self.native_recovery_revision = Some(digest(launch));
+    }
+
+    fn permits_declared_repeat(&self, next: &Self) -> bool {
+        self.configuration_revision == next.configuration_revision
+            && self.original_failure.as_ref().is_some_and(|owner| {
+                owner.retry_safe
+                    && owner.effects != ToolEffectsState::Unknown
+                    && owner.live_operations.is_empty()
+            })
     }
 
     pub fn mark_requested_input(&mut self) {
@@ -288,6 +321,13 @@ pub struct OperationAttemptAdvisory {
     /// The attempt and what came before it. A model reads `retry_advice` of it.
     pub record: Value,
     pending_recovery: Option<Arc<OperationAttempt>>,
+}
+
+impl OperationAttemptAdvisory {
+    pub fn permits_declared_repeat(&self, next: &OperationAttempt) -> bool {
+        next.native_recovery_revision.is_some()
+            && self.pending_recovery.as_ref().is_some_and(|owner| owner.permits_declared_repeat(next))
+    }
 }
 
 struct Remaining(usize);

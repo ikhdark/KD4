@@ -10,6 +10,8 @@ from pathlib import Path
 
 WINDOWS_LLVM_LLD_LINK_DEFAULT = Path("C:/Program Files/LLVM/bin/lld-link.exe")
 _SCOOP_LLVM_LLD_LINK = Path("apps/llvm/current/bin/lld-link.exe")
+# Apply to build and probe children, independently of the recipe or Cargo proxy.
+RUSTUP_NO_INSTALL = {"RUSTUP_AUTO_INSTALL": "0"}
 # Keep core compilation in its existing warm lane family.
 CORE_BUILD_PACKAGES = ("codex-core",)
 
@@ -90,7 +92,7 @@ def local_rust_env(
 ) -> dict[str, str]:
     """Shared, probe-free defaults for Just, lane and direct Cargo entrypoints."""
     # A build must never install a toolchain as a side effect.
-    updates = {**direct_compiler_env(env), "RUSTUP_AUTO_INSTALL": "0"}
+    updates = {**direct_compiler_env(env), **RUSTUP_NO_INSTALL}
     if env.get("CI", "").lower() not in ("", "0", "false", "no"):
         return updates
     if not env.get("CARGO_NET_GIT_FETCH_WITH_CLI"):

@@ -37,7 +37,7 @@ const DISPATCH_OWNERSHIP_UNAVAILABLE: &str = concat!(
     "Use the original read_call if supplied, not the inventory ID. If no original locator was retained, report that gap. Reading a call does not establish ownership or settlement.",
 );
 const DELEGATED_WORK_EVIDENCE: &str = concat!(
-    "Inspect read_attempt when supplied. If the attempt changed, inspect read_assignment before using its evidence. ",
+    "Reuse the complete seal of this exact attempt if delivered. Use read_attempt for missing receipt evidence; inspect read_assignment for changed attempts or current gates, sources and prerequisites. ",
     "Reconcile all assigned and remaining work. Use inventory.dispositions with the qualified ID and the plan revision: ",
     "verified for a completed outcome (observe changed behavior in a real run after the last edit), ",
     "no_defect when evidence rules out the required work, ",
@@ -223,6 +223,12 @@ impl PlanLineage {
         item: &InventoryItem,
     ) -> serde_json::Value {
         let mut row = serde_json::json!({"requirement": requirement.text});
+        if let Some(source) = &item.proposal {
+            row["proposal"] = serde_json::json!(source);
+        }
+        if let Some(source) = &item.finding {
+            row["finding"] = serde_json::json!(source);
+        }
         if item.native_followup {
             row["native_followup"] = serde_json::Value::Bool(true);
         }

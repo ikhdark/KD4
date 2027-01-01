@@ -115,6 +115,9 @@ where
 
     tokio::spawn(
         async move {
+            // Publish partial delivery before the captured attempt guards
+            // finalize their clock and telemetry on a cancelled relay.
+            let mut delivery = delivery;
             let mut tx_last_response = tx_last_response;
             let mut items_added: Vec<ResponseItem> = Vec::new();
             let mut selected_tools = SelectedOutputTools::default();

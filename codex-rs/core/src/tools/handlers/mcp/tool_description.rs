@@ -56,7 +56,7 @@ pub(super) fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec)
     parts.extend(
         [
             info.tool.title.as_deref(),
-            info.tool.description.as_deref(),
+            info.operation_description.as_deref(),
             info.namespace_description.as_deref(),
         ]
         .into_iter()

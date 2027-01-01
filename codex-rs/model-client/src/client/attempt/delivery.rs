@@ -10,7 +10,8 @@ use crate::client_common::ResponseEvent;
 use super::{ModelAttemptClock, ModelTokenReceipts, ProviderObservations, RequestServiceTierStatus, TokenReceiptBasis};
 use codex_api::ReasoningInputStatus;
 
-const INTER_CHUNK_STALL_US: u64 = 1_000_000;
+mod timing_coverage;
+use timing_coverage::TimingCoverage;
 
 /// Nonempty output-text deltas only, timed at the mapper rather than at UI publication.
 #[derive(serde::Serialize)]
@@ -57,6 +58,13 @@ pub(super) struct ModelStreamDelivery {
     response_silence: Option<codex_api::ResponseSilence>,
     physical_attempt_id: String,
     clock_id: &'static str,
+    timing_coverage: TimingCoverage,
+    /// Origin of mapper offsets in clock_id. Only compare process times in the same domain.
+    attempt_start_process_us: Option<u64>,
+    /// Approximate alignment across processes, never a duration clock.
+    dispatch_ready_unix_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ingress_process_us: Option<Box<codex_api::ResponseIngress>>,
     dispatch_ready_us: Option<u64>,
     completed_us: u64,
     connection_setup_us: u64,
@@ -90,6 +98,7 @@ impl ModelStreamDelivery {
         // Optional provider detail must not suppress the core timing receipt.
         self.provider_observations = None;
         self.complete = false;
+        self.timing_coverage = TimingCoverage::from_delivery(self, false);
         serde_json::to_string(self).unwrap_or_default()
     }
 
@@ -210,7 +219,7 @@ impl ModelStreamDeliveryObserver {
             let gap = now_us.saturating_sub(previous);
             summary.max_inter_chunk_gap_us =
                 Some(summary.max_inter_chunk_gap_us.unwrap_or(0).max(gap));
-            if gap >= INTER_CHUNK_STALL_US {
+            if gap >= codex_api::STREAM_STALL_US {
                 summary.inter_chunk_stall_count = summary.inter_chunk_stall_count.saturating_add(1);
                 summary.inter_chunk_stall_us = summary.inter_chunk_stall_us.saturating_add(gap);
             }
@@ -243,8 +252,12 @@ impl ModelStreamDeliveryObserver {
         }
         self.published = true;
         self.summary.complete = complete;
+        self.summary.attempt_start_process_us =
+            (clock.started_at_us != u64::MAX).then_some(clock.started_at_us);
+        self.summary.dispatch_ready_unix_us = offsets.dispatch_ready_unix_us;
+        let ingress = offsets.ingress.clone();
+        let completed_us = offsets.completed_us;
         self.summary.dispatch_ready_us = offsets.dispatch_ready_us;
-        self.summary.completed_us = offsets.completed_us.unwrap_or_else(|| clock.elapsed_us());
         self.summary.connection_setup_us = offsets.connection_setup_us;
         self.summary.stream_established_us = offsets.stream_established_us;
         self.summary.websocket_send_duration_us = offsets.websocket_send_duration_us;
@@ -268,6 +281,13 @@ impl ModelStreamDeliveryObserver {
             receipts
         });
         drop(offsets);
+        // On drop the socket can still be admitting frames. Snapshot before
+        // sampling the fallback end time, without nesting the two locks.
+        self.summary.ingress_process_us = ingress.map(|ingress| match ingress {
+            super::AttemptIngress::Live(tracker) => Box::new(tracker.snapshot()),
+            super::AttemptIngress::Terminal(snapshot) => snapshot,
+        });
+        self.summary.completed_us = completed_us.unwrap_or_else(|| clock.elapsed_us());
         self.summary.physical_attempt_id = identity.physical_attempt_id.clone();
         let first_token_process_us = self.summary.token_receipts.as_ref().and_then(|receipts| {
             if !receipts.complete || receipts.invalid || !self.summary.complete
@@ -284,6 +304,9 @@ impl ModelStreamDeliveryObserver {
             }
             clock.started_at_us.checked_add(first)
         });
+        self.summary.timing_coverage = TimingCoverage::from_delivery(
+            &self.summary, first_token_process_us.is_some(),
+        );
         let json = self.summary.bounded_json();
         clock.offsets.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

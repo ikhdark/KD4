@@ -14,6 +14,23 @@ function staleGuardedOriginal(path) {
   return staleOriginal(path) + "; reconcile the guarded revision before preview";
 }
 function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}, planBuilder) {
+  // Compare only explicit previews, not the internal render on the write
+  // path. Keep the exact validated strings, never re-read caller-owned rows.
+  const withSyntax = (result, inputs) => {
+    const candidates = result.expected.filter(file => file.text !== null);
+    const comparisons = previewSyntax(candidates.map(({path, source_sha256, text}) =>
+      [path, source_sha256 === undefined ? "" : inputs.get(path), text]));
+    const diagnostics = [];
+    const syntax_coverage = candidates.map(({path}, index) => {
+      const comparison = comparisons?.[index];
+      if (comparison?.diagnostic) diagnostics.push(comparison.diagnostic);
+      if (!comparison) diagnostics.push({
+        path, kind:"syntax_check_skipped", advisory:true, reason:"preview_unavailable",
+      });
+      return {path, status:comparison?.status ?? "skipped"};
+    });
+    return {...result, diagnostics, syntax_coverage};
+  };
   const checkOriginal = (text, hash, path) => {
     if (!text.isWellFormed() || snapshotBytes(text) !== hash)
       throw new Error(staleGuardedOriginal(path));
@@ -29,7 +46,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
     }
   };
   // As in native counted replacements, locate every site in one original, even if a replacement contains another term.
-  const previewReplacements = (before, edits) => {
+  const previewReplacements = (before, edits, inputs) => {
     if (!Array.isArray(before) || !before.length || before.length > patchReviewLimit ||
         !Array.isArray(edits) || !edits.length || edits.length > planRowLimit)
       throw new TypeError(`expected 1–32 originals and 1–${planRowLimit} replacements`);
@@ -110,16 +127,22 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       parts.push(original.slice(offset));
       const text = parts.join("");
       if (text === original) throw new Error("unchanged original: " + path);
+      inputs?.set(path, original);
       return { path, key, source_sha256: hash, text };
     });
     return { plan: { replace, ...(guard.length && {guard}) }, expected };
   };
-  Object.defineProperty(globalThis, "preview_replacements", { value: previewReplacements });
+  Object.defineProperty(globalThis, "preview_replacements", {
+    value: function preview_replacements(before, edits) {
+      const inputs = new Map();
+      return withSyntax(previewReplacements(before, edits, inputs), inputs);
+    },
+  });
 
   // Validate the same tuples as publication. No fresh guards, reads or
   // filesystem assertions: creates and dependencies still require admission.
   const preview = {
-    async prepare(plan, before, publication) {
+    async prepare(plan, before, publication, inputs) {
       const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
       const cached = before === undefined;
       const retained = cached ? Array.from(originals.values(), v => v.row) : before;
@@ -203,11 +226,14 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         for (const [path, hash] of draft[kind])
           claim(kind, path, kind === "update" ? chains.get(path)[0][1] : hash);
       const expected = [];
-      for (const [path, edits] of chains)
-        expected.push(planBuilder.rangeChain(path, edits, full_read_text(rows.get(path))));
+      for (const [path, edits] of chains) {
+        const original = full_read_text(rows.get(path));
+        expected.push(planBuilder.rangeChain(path, edits, original));
+        inputs?.set(path, original);
+      }
       if (draft.replace.length) expected.push(...previewReplacements(
         Array.from(kinds).filter(([, kind]) => kind === "replace").map(([path]) => rows.get(path)),
-        draft.replace.map(([p,,...rest]) => [p,...rest])).expected);
+        draft.replace.map(([p,,...rest]) => [p,...rest]), inputs).expected);
       for (const [path, content] of draft.add) {
         if (rows.has(path) && !rows.get(path)?.missing) throw new Error("create target exists: " + path);
         expected.push({path, text:typeof content === "string" ? content : content.map(line => line + "\n").join("")});
@@ -256,7 +282,9 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
 
   Object.defineProperty(globalThis, "preview_patch_plan", {
     value: async function preview_patch_plan(plan, before) {
-      return (await preview.prepare(plan, before)).result;
+      const inputs = new Map();
+      const {result} = await preview.prepare(plan, before, undefined, inputs);
+      return withSyntax(result, inputs);
     },
   });
   Object.defineProperty(globalThis, "review_replacements", {

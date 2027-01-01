@@ -13,6 +13,7 @@ pub(super) const READS: &str = concat!(
     "Use [file,start,end] or [file,pattern] by index or row path. ",
     "Store full rows for later decisions; a store key can replace rows. Do not reprint spans already shown. ",
     "For literal hits with context use `source_batch(rows).find(literals,context)` on full rows. ",
+    "For lexical change-impact candidates use `source_batch(rows).impact(identifier)`; check unexamined paths and omitted sites. ",
     "More: `/workflows/source_evidence`.",
 );
 
@@ -23,7 +24,7 @@ const FULL_READ_TEXT: &str = "full_read_text(row) returns the contiguous text of
 const BIND_SOURCE_LINES: &str = "Use bindSourceLines(read,index) instead of splitting one complete, exact lines result from an unmodified read_file receipt. The index (default 0) selects a delivered result, not a request; match its echoed selector. Returns {source,rows} with one-based [line,text] pairs preserving endings, or null if the span or identity is unavailable. No new read or freshness check.";
 const SEARCH_FILES_PAGING: &str = concat!(
     "Use result lines, context or enclosing for paging and repeat the same result with the cursor. ",
-    "page_size:1–1000 (matching lines per page) starts a paged search with at most 128 eligible files before pattern matching; it includes lines and no per-file limit. ",
+    "page_size:1–1000 (maximum matching lines per page) starts a paged search with at most 128 eligible files before pattern matching; it includes lines without dropping later matches. Hydrated pages cover at most 8 files and 32 hits per file. Check hydration on each page. Paged match_records_complete covers the native projection, not raw stdout. ",
     "For discovery that requires only matching files or totals, use the corresponding unpaged files or count result over the same scope. If all matching lines or hydrated sites are required and the paged inventory exceeds its limit, partition the original scope without changing matching or eligibility and exhaust the pages in every partition. ",
     "Pass the returned continuation as cursor with the same pattern and options; page_size and hydrate may then be omitted. ",
     "A null continuation ends iteration but does not prove coverage. Check complete, delivery and pagination.reason. Counts are page-local; pagination.totals covers the search scope for that cursor. ",
@@ -41,6 +42,15 @@ const SHOW_SOURCE: &str = concat!(
     "Unavailable rows, out-of-range indices and starts past EOF are named and skipped, even when nothing can be shown; malformed requests still fail. ",
     "No new reads, freshness checks or edit guards.",
 );
+const IMPACT: &str = concat!(
+    "b.impact(identifier,perRole=8) groups case-sensitive whole-identifier matches across the supplied rows only. ",
+    "Use one unqualified name (up to 256 UTF-16 units). ",
+    "files includes scanned paths even on misses, identities, lines_scanned and roles keyed by definition, import, consumer (call-like) or reference (other). ",
+    "Each present role has sites:[{line,column}] (one-based, UTF-16 columns) and omitted beyond perRole (1–32) per file. ",
+    "Check unexamined for rejected, partial, clipped, over-budget or non-original snapshots; scan budget 8 MiB. ",
+    "lexical_only: line-local hints can include comments and strings, miss aliases or multiline syntax and conflate scopes. ",
+    "Inspect the source before following an edge; no resolved relationships, freshness or workspace coverage.",
+);
 pub(super) fn source_evidence() -> serde_json::Value {
     serde_json::json!({
         "reads": concat!(
@@ -48,6 +58,11 @@ pub(super) fn source_evidence() -> serde_json::Value {
             "Whole-file reads share an 8 MiB canonical byte limit per batch. For Git reads, supply repository-relative paths and a full 40- or 64-hex commit OID as revision, not a ref. ",
             "source_hashes requires a 12–64 hex SHA-256 prefix for every requested path and rejects a file that differs. ",
             "Rows are settled {path,status,file_complete,value|reason}: check status before accessing value; reason contains a rejected read's evidence. Missing paths stay rejected with missing:true and unverified candidates. ",
+            "For aggregate full-read budget rejections read_files.remainder(rows) lists distinct pending {path,source_sha256,canonical_bytes,revision?,artifact_id?}. ",
+            "Pass the intact original rows to const next = await read_files.resume(rows) for one additional batch of up to 8 MiB in order. ",
+            "Only those rejected paths are checked against their full original identities; complete receipts and retained snapshots are reused when available. ",
+            "It returns a new array with prior siblings untouched (not refreshed). Inspect each status and read_files.remainder(next) again. ",
+            "No continuation for stale, individually oversized or other failed reads. An empty remainder is not proof of success. ",
             "Resolved Rust modules name the actual source in path and keep requested_path; see value.initial.module_resolution. ",
             "file_complete:true means whole-file coverage. Exact text is in value.initial.results or value.pages[].results; use full_read_text for a whole file. value.total_lines is the line count when available. ",
             "line_ranges maps each requested path to inclusive [start,end] pairs (64 per path, 256 total; not with full) and gives ordered value.line_windows. ",
@@ -55,7 +70,7 @@ pub(super) fn source_evidence() -> serde_json::Value {
             "row.criterion_evidence is a non-enumerable source-inspection reference when the native receipt issued one; the native owner still validates its scope and freshness. ",
             "For symbols, an outline or structured records of one file use the selectors of tools.read_file.",
         ),
-        "helpers": ["read_files", "show_source", "source_batch", "full_read_text",
+        "helpers": ["read_files", "read_files.remainder", "read_files.resume", "show_source", "source_batch", "full_read_text",
             "bindSourceLines", "read_source_lines", "read_context", "search_files"],
         "native": {"read_file": ["raw_byte_ranges", "structured", "json_pointer"],
             "inspect_files": ["search"]},
@@ -79,7 +94,8 @@ pub(super) fn source_evidence() -> serde_json::Value {
         "source_batch": {
             "inputs": "const b = source_batch(rows) on retained, unmodified read_files rows, one row per path. b.rows keeps the raw receipts; projections are not proofs.",
             "find": "b.find(literalOrArray,context=0) on full rows returns one entry per file with matches:[{start,end,hits,text}] for 1–32 distinct line literals, hits as one-based lines, with 0–20 lines of context.",
-            "limits": "Up to 256 rows, 250000 indexed lines per source and 50000 matching lines per call. Oversized requests fail rather than silently clip."
+            "impact": IMPACT,
+            "limits": "Up to 256 rows and 250000 indexed lines per source. find allows 50000 matching lines per call. Oversized requests fail unless reported as unexamined or omitted by impact."
         },
         "read_context": concat!(
             "await read_context(path, {selectors}) reads native read_file selectors of one file and returns {query,initial,pages,selection_complete}. ",

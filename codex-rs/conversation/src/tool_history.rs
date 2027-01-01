@@ -279,6 +279,20 @@ pub struct WorkspaceEvidenceObservation {
 }
 
 impl ToolHistoryState {
+    /// Keep live proofs separate from snapshots and their artifact recoveries.
+    pub fn worker_line_reads(
+        &self, thread: &str, attempt: codex_agent_task_store::AttemptId,
+    ) -> BTreeMap<&str, Vec<&codex_tool_artifacts::source::ranges::LiveLineRead>> {
+        let mut reads = BTreeMap::<_, Vec<_>>::new();
+        for call in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
+            if let Some(read) = call.worker_observation(thread, attempt)
+                .and_then(|observation| observation.live_lines.as_ref())
+            {
+                reads.entry(read.uri.as_str()).or_default().push(read);
+            }
+        }
+        reads
+    }
     pub fn pending_operation_calls(&self) -> std::collections::BTreeSet<(String, String)> {
         self.operation_attempts.iter().flat_map(|(operation, attempts)| attempts.pending(operation))
             .map(|attempt| (attempt.turn_id.clone(), attempt.model_call_id().to_owned())).collect()

@@ -1,5 +1,8 @@
 //! Owns the graph of recorded edits shown on resume.
 
+mod observations;
+
+use observations::Observations;
 use std::collections::VecDeque;
 
 use codex_protocol::items::TurnItem;
@@ -19,13 +22,15 @@ const RECORDED_EFFECTS_MEANING: &str =
 // Keep only recent endpoints, not a second copy of the rollout's source bodies.
 #[derive(Default)]
 pub(super) struct WorkGraph {
+    evidence: Observations,
     patches: VecDeque<Value>,
     omitted: usize,
     uncertain: usize,
 }
 
 impl WorkGraph {
-    pub(super) fn observe_patch(&mut self, index: usize, item: &RolloutItem) {
+    pub(super) fn observe(&mut self, index: usize, item: &RolloutItem, session: &Session) {
+        self.evidence.observe(index, item, session);
         let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) = item else { return };
         let TurnItem::FileChange(file) = &event.item else { return };
         let Some(effects) = &file.effects else {
@@ -44,13 +49,20 @@ impl WorkGraph {
                 self.patches.pop_front();
                 self.omitted += 1;
             }
+            let after = edit.after.as_ref().map(digest);
+            if event.thread_id == session.thread_id && effects.exact
+                && file.environment.as_ref().is_some_and(|e| e.environment_id == codex_protocol::items::LOCAL_ENVIRONMENT_ID)
+                && let Ok(path) = edit.path.to_abs_path()
+            {
+                self.evidence.edit(index, path.as_path(), after.as_deref());
+            }
             self.patches.push_back(json!({
                 "rollout_item_index": index, "endpoint_index": ordinal,
                 "turn_id": event.turn_id, "thread_id": event.thread_id,
                 "call_id": file.id, "environment": file.environment,
                 "exact_effect_inventory": effects.exact, "path": edit.path,
                 "before_sha256": edit.before.as_ref().map(digest),
-                "after_sha256": edit.after.as_ref().map(digest),
+                "after_sha256": after,
             }));
         }
     }
@@ -58,6 +70,7 @@ impl WorkGraph {
     pub(super) async fn project(
         mut self,
         session: &Session,
+        turn: &super::super::turn_context::TurnContext,
     ) -> (Value, Value) {
         let mut gaps = Vec::new();
         for index in 0..self.patches.len() {
@@ -92,12 +105,21 @@ impl WorkGraph {
             "endpoints": self.patches, "preimage_gaps": gaps, "plan": null,
             "scope": RECORDED_EFFECTS_MEANING
         });
+        self.evidence.project(turn, &mut graph, &mut summary);
         if let Some(plan) = session.services.plan_store.execution_snapshot().await {
             let open = &plan.obligations.unresolved;
+            let lineage = plan.repair_lineage();
+            let selected = &open[..open.len().min(64)];
+            let owners = session.observe_plan_delegations(lineage, selected).await;
+            let routes = lineage.pending_with_delegations(selected, &owners);
             graph["plan"] = json!({
+                "omitted_open": open.len() - selected.len(),
+                "completed": plan.completed_requirement_ids.len(),
+                "withdrawn": plan.withdrawn_requirement_ids.len(),
                 "revision": plan.revision,
                 "open": open.iter().take(64).map(|id| json!({
                     "id": id, "input": plan.original_input_sources.get(id),
+                    "route": routes.get(id), "proposal": lineage.proposal_source(id),
                 })).collect::<Vec<_>>(),
             });
             summary["plan"] = json!({

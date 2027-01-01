@@ -11,8 +11,6 @@ use std::sync::Weak;
 
 use codex_file_system::AtomicWriteLock;
 use codex_file_system::acquire_atomic_write_lock;
-use sha2::Digest;
-use sha2::Sha256;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 
@@ -94,9 +92,9 @@ struct RetentionInterprocessRootState {
 }
 
 pub(crate) fn retention_interprocess_lock_target(root: &Path) -> PathBuf {
-    let normalized_root = normalized_tool_output_root(root);
-    let identity = hex::encode(Sha256::digest(normalized_root.to_string_lossy().as_bytes()));
-    std::env::temp_dir().join(format!("openai-codex-tool-output-retention-v2-{identity}"))
+    // All aliases of a store reach the same generation and its adjacent
+    // atomic-write lock. Root scans enumerate thread directories, not files.
+    normalized_tool_output_root(root).join("retention-v1.generation")
 }
 
 fn retention_interprocess_states()

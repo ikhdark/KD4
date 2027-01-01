@@ -4839,9 +4839,11 @@ def run_in_cargo_lane(
                         "scripts/build/rust_build_status.py",
                         "scripts/build/rust_build_status_support.py",
                         "scripts/build/cargo_resources.py",
+                        "scripts/build/cargo_config.py",
                         "scripts/build/rust_tool_env.py",
                         "scripts/common/file_digest.py",
                         "scripts/common/process_owner.py",
+                        "scripts/common/windows_process.py",
                         "scripts/common/tool_versions.py",
                     )
                 },

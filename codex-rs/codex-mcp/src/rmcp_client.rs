@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::connection_manager::DeferredCatalogRegistration;
+use crate::connection_manager::DeferredCatalogKey;
 use crate::connection_manager::LiveDeferredCatalog;
 use crate::connection_manager::McpDiagnostics;
 use crate::elicitation::ElicitationRequestManager;
@@ -35,10 +35,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use tracing::warn;
 
+mod catalog_refresh;
 mod duration_metric;
 mod startup;
 mod tool_catalog;
 
+pub(crate) use catalog_refresh::CatalogRefresh;
+use catalog_refresh::SETTLE_TIMEOUT;
 pub(crate) use tool_catalog::ManagedCatalogListing;
 pub(crate) use tool_catalog::NegotiatedCatalog;
 use tool_catalog::ToolDiscoveryTimeout;
@@ -62,8 +65,8 @@ pub(crate) const MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC: &str =
 #[derive(Clone)]
 pub(crate) struct ManagedClient {
     pub(crate) client: Arc<RmcpClient>,
-    pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
-    tool_catalog_refresh: Sender<()>,
+    catalog: Arc<ArcSwap<NegotiatedCatalog>>,
+    tool_catalog_refresh: Arc<CatalogRefresh>,
     live_deferred_catalog: Option<Arc<LiveDeferredCatalog>>,
     catalog_refresh_cancel: CancellationToken,
     pub(crate) tool_filter: ToolFilter,
@@ -72,6 +75,20 @@ pub(crate) struct ManagedClient {
 
 impl ManagedClient {
     pub(crate) fn current_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
+        if self.catalog_refresh_cancel.is_cancelled() {
+            return None;
+        }
+        self.tool_catalog_refresh.current(&self.catalog)
+    }
+
+    /// The same after a refresh that is under way. Only the check at the dispatch itself cannot wait.
+    pub(crate) async fn settled_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
+        self.tool_catalog_refresh.settled(SETTLE_TIMEOUT, &self.catalog_refresh_cancel).await;
+        self.current_catalog()
+    }
+
+    /// Initialize-time metadata remains valid while the tool list refreshes.
+    pub(crate) fn negotiated_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
         (!self.catalog_refresh_cancel.is_cancelled()).then(|| self.catalog.load_full())
     }
 }
@@ -97,8 +114,7 @@ pub(crate) struct AsyncManagedClient {
     pub(crate) approval_incarnation: u64,
     pub(crate) client: ManagedClientFuture,
     pub(crate) tool_filter: ToolFilter,
-    catalog_invalidated: Arc<AtomicBool>,
-    deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
+    tool_catalog_refresh: Arc<CatalogRefresh>,
     pub(crate) startup_complete: Arc<AtomicBool>,
     pub(crate) tool_plugin_provenance: Arc<ToolPluginProvenance>,
     pub(crate) cancel_token: CancellationToken,
@@ -194,10 +210,11 @@ impl AsyncManagedClient {
         supports_openai_form_elicitation: bool,
         tool_catalog_revision: Arc<AtomicU64>,
         discover_tools: bool,
-        deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
+        deferred_key: Option<DeferredCatalogKey>,
     ) -> Self {
         let tool_filter = ToolFilter::from_config(&server);
         let startup_complete = Arc::new(AtomicBool::new(false));
+        let (tool_catalog_refresh, notifications) = CatalogRefresh::new(Arc::clone(&tool_catalog_revision));
         let client = ManagedClientStartup {
             server_name,
             server,
@@ -207,10 +224,11 @@ impl AsyncManagedClient {
             runtime_context,
             client_elicitation_capability,
             supports_openai_form_elicitation,
-            tool_catalog_revision: Arc::clone(&tool_catalog_revision),
+            tool_catalog_refresh: Arc::clone(&tool_catalog_refresh),
+            notifications,
             cancel_token: cancel_token.clone(),
             provenance: Arc::clone(&tool_plugin_provenance),
-            deferred_registration: deferred_registration.clone(),
+            deferred_key,
             startup_complete: Arc::clone(&startup_complete),
             discover_tools,
         }.start();
@@ -220,8 +238,7 @@ impl AsyncManagedClient {
             approval_incarnation: Self::next_approval_incarnation(),
             tool_filter,
             startup_complete,
-            catalog_invalidated: Arc::new(AtomicBool::new(false)),
-            deferred_registration,
+            tool_catalog_refresh,
             tool_plugin_provenance,
             cancel_token,
             manager_owners: Arc::new(AtomicUsize::new(1)),
@@ -262,39 +279,28 @@ impl AsyncManagedClient {
     }
 
     pub(crate) async fn initial_startup_result(&self) -> Result<(), StartupOutcomeError> {
-        self.drive_startup();
-        let initial = self.client.clone().await;
-        if let Ok(client) = &initial {
-            self.refresh_catalog_if_invalidated(client);
-        }
-        initial.map(|_| ())
+        self.client().await.map(|_| ())
     }
 
     pub(crate) async fn client(&self) -> Result<ManagedClient, StartupOutcomeError> {
         self.drive_startup();
-        let client = self.client.clone().await?;
-        self.refresh_catalog_if_invalidated(&client);
+        self.client.clone().await
+    }
+
+    /// Started, and with its tools as they are now if they arrive within the limit.
+    pub(crate) async fn ready(&self, limit: Duration) -> Result<ManagedClient, StartupOutcomeError> {
+        let client = self.client().await?;
+        self.tool_catalog_refresh.settled(limit, &self.cancel_token).await;
         Ok(client)
     }
 
-    pub(crate) fn invalidate_tool_catalog(&self) {
-        if let Some(registration) = &self.deferred_registration {
-            registration.invalidate();
-        }
-        self.catalog_invalidated.store(true, Ordering::Release);
-        self.revoke_deferred_snapshot();
-        if let Some(Ok(client)) = self.client.peek() {
-            self.refresh_catalog_if_invalidated(client);
-        }
-        // Otherwise client() forwards this request after startup completes.
+    pub(crate) fn is_refreshing(&self) -> bool {
+        self.startup_complete.load(Ordering::Acquire) && self.tool_catalog_refresh.is_pending()
     }
 
-    fn refresh_catalog_if_invalidated(&self, client: &ManagedClient) {
-        if self.catalog_invalidated.swap(false, Ordering::AcqRel) {
-            // Full means a refresh is already queued; the existing worker owns
-            // retries and notifications received while discovery is in flight.
-            let _ = client.tool_catalog_refresh.try_send(());
-        }
+    pub(crate) fn invalidate_tool_catalog(&self) {
+        self.tool_catalog_refresh.invalidate();
+        self.revoke_deferred_snapshot();
     }
 
     pub(crate) async fn client_for_operation(&self) -> Result<ManagedClient, StartupOutcomeError> {

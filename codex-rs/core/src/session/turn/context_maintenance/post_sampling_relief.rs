@@ -264,6 +264,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
                 state.last_agent_message =
                     sampling_request_last_agent_message.or(state.last_agent_message.take());
                 state.defer_pending_input |= has_pending_input;
+                state.defer_input_after(&err);
                 return Ok(PostSamplingRelief::EndTurn);
             }
         };

@@ -2,7 +2,6 @@
 //! not exclude editors/commands that do not participate.
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -164,17 +163,11 @@ fn try_lock_endpoints(
     stopped: &AtomicBool,
 ) -> anyhow::Result<LockAttempt> {
     check_cancelled(stopped.load(Ordering::Relaxed))?;
-    // Stable across CODEX_HOME/checkouts. The account-private directory is the
-    // lease namespace; participants must share it. Do not silently fall back to
-    // a second namespace, where two callers could lock different inodes.
-    let directory = lease_directory()?;
     let mut locks = Vec::with_capacity(keys.len());
     for (key, mutated) in keys {
         check_cancelled(stopped.load(Ordering::Relaxed))?;
         let digest = hex::encode(Sha256::digest(key.as_bytes()));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        let file = options.open(directory.join(digest))?;
+        let file = codex_file_system::open_patch_lock(&digest)?;
         check_cancelled(stopped.load(Ordering::Relaxed))?;
         // Patches that only guard an endpoint share it; mutation excludes all.
         let locked = if *mutated {
@@ -211,10 +204,4 @@ fn endpoint_busy() -> io::Error {
         io::ErrorKind::WouldBlock,
         ENDPOINT_BUSY,
     )
-}
-
-fn lease_directory() -> io::Result<std::path::PathBuf> {
-    let directory = std::env::temp_dir().join("codex-patch-transactions-v1");
-    std::fs::create_dir_all(&directory)?;
-    Ok(directory)
 }

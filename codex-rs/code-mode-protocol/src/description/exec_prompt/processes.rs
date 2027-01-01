@@ -7,6 +7,8 @@ const NESTED_COMMANDS: &str = concat!(
 const COMMAND_RESULTS: &str = concat!(
     "- Require successful completion before dependent work. Check done.ok and terminal outcome. ",
     "Unexpected exits reject with error.evidence. Use done.output for display, done.stdout and done.stderr for exact data only when done.streams_complete is true.\n",
+    "- For independent programs use `await run_commands([{program,args}, ...])` (1–4) instead of a shell chain that can mask failures. ",
+    "Inspect each ordered allSettled row: value is a run_command result; on rejection keep reason.evidence and reason.tool_failure. Never repeat successful siblings.\n",
 );
 const NO_NESTED_COMMANDS: &str = "No native `exec_command` is registered.";
 
@@ -42,7 +44,7 @@ pub(super) const WAIT: &str = concat!(
 );
 
 pub(crate) const FINISH_STDIN: &str = concat!(
-    "For one text input and EOF: `const launch=await tools.exec_command({program,args,pipe_stdin:true,yield_time_ms:250})` (non-TTY). ",
+    "For one text input and EOF: `const launch=await tools.exec_command({program,args,pipe_stdin:true})` (non-TTY; defaults to a short input handoff). ",
     "Only on an owned running pipe with stdin and close_stdin, use `const {collection}=await finish_stdin(launch,chars)`. ",
     "Sends once (empty means EOF only), closes the same pipe and returns {sent,eof,collection,terminal} with prior observations in collection. ",
     "Keep error.evidence (failure.terminal on unexpected exit); never resend, reclose or relaunch on uncertainty. ",
@@ -55,8 +57,18 @@ const KEEP_SERVER: &str = concat!(
     "ready holds literal texts of which one must be printed (up to timeout_ms, 1000–240000, default 60000). A wait that ends early keeps the server; call again with the same arguments. Ready text is not proof that a page or API works: check that yourself. ",
     "Reuse one folder and one port for the same source instead of copying it for each check. Stop it with tools.manage_process({operation:'interact', arguments:{...r.server, terminate:true}}).",
 );
+const RUN_COMMANDS: &str = concat!(
+    "await run_commands(steps) runs 1–4 independent noninteractive programs concurrently, once per step. ",
+    "Each step takes exec_command fields (program, optional args, no cmd or script_body) plus optional expected_exit_code and recover_streams. ",
+    "Returns Promise.allSettled rows in input order. Check each value.ok and terminal outcome; a fulfilled probe need not be successful. ",
+    "A rejected row retains the original reason, including any evidence and live handles. Never retry the batch. ",
+    "Keep dependent steps separate and check the prerequisite before launching the next.",
+);
 const COMMAND_BOUNDARY: &str = concat!(
     "For long noninteractive work await_command retains the same live handle and accumulated observations across wait windows; no custom poll loop. ",
+    "Silence is live progress metadata in session_capabilities.observation, not output or a request to restart. ",
+    "Wait and stall limits do not terminate commands. ",
+    "For an authorized hard limit, set runtime_timeout_ms on launch; inspect error and shutdown for confirmation, not exit code 124. ",
     "Resume the owned handle; readiness and exit observation are not collected success. ",
     "Collection requests the same owner's exact UTF-8 streams on resumption or a known gap if the observed bytes still fit. ",
     "run_command skips this automatic request for quiet_on_success or artifact_only_on_success launches. ",
@@ -64,12 +76,14 @@ const COMMAND_BOUNDARY: &str = concat!(
     "artifact_only_on_success:true separately requests omission of inline streams. ",
     "Check streams_complete. ",
     "To require exact streams after a bounded stop use await_command(error.evidence.terminal, {recover_streams:true}); false keeps ordinary deltas. ",
-    "A retired owner may return exact streams from its command ledger without a fresh execution; durable-history-only receipts and combined logs do not provide separate streams.",
+    "A retired owner may return exact streams from its command ledger without a fresh execution. ",
+    "On indexed logs, append :stdout or :stderr to raw_output_artifact_id for read_tool_output; legacy mixed logs cannot separate streams.",
 );
 
 pub(super) fn processes() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["run_command", "await_command", "finish_stdin", "keep_server"],
+        "helpers": ["run_command", "run_commands", "await_command", "finish_stdin", "keep_server"],
+        "run_commands": RUN_COMMANDS,
         "finish_stdin": FINISH_STDIN,
         "keep_server": KEEP_SERVER,
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",

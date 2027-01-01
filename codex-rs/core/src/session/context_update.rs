@@ -1,3 +1,5 @@
+//! Prepare model-visible context and commit it with its realization receipts.
+
 use super::*;
 use super::step_context::StepContextTimer;
 use codex_protocol::protocol::AcceptedAttemptProvenance;
@@ -13,13 +15,23 @@ const UNCONDITIONAL_COMMIT_STALE: &str = "unconditional context commit was stale
 pub(crate) struct PreparedContextUpdate {
     turn_context: Arc<TurnContext>,
     world_state: Arc<WorldState>,
+    history: ContextManager,
     context_items: Vec<ResponseItem>,
     baseline: ContextBaselineCandidate,
 }
 
 impl PreparedContextUpdate {
-    pub(crate) fn context_items(&self) -> &[ResponseItem] {
-        &self.context_items
+    pub(crate) fn history(&self) -> &ContextManager {
+        &self.history
+    }
+
+    // Keep the unfiltered candidate for the locked publication check. In
+    // particular, an unconditional commit may observe a newer slot value.
+    pub(crate) fn context_items(&self) -> Vec<ResponseItem> {
+        crate::stable_context::filter_unchanged_stable_context_items(
+            self.history.raw_items(),
+            self.context_items.clone(),
+        )
     }
 }
 
@@ -53,8 +65,8 @@ impl Session {
 
     // Diff against the same local baseline for both a step-only update and a
     // prepared context. Only the caller knows whether an empty diff will commit.
-    async fn project_world_state_delta(
-        &self,
+    fn project_world_state_delta(
+        mut history: ContextManager,
         world_state: &WorldState,
         staged: Option<&WorldStateSnapshot>,
     ) -> (
@@ -62,7 +74,6 @@ impl Session {
         Option<WorldStateItem>,
         WorldStateSnapshot,
     ) {
-        let mut history = self.clone_history().await;
         if let Some(snapshot) = staged {
             history.set_world_state_baseline(snapshot.clone());
         }
@@ -116,15 +127,19 @@ impl Session {
         // provider-realized yet, but its context is already in history: diff against
         // it, as context preparation does, so the first step after a context commit or
         // compaction does not resend every retained section as unknown.
-        let staged_world_state = self
-            .state
-            .lock()
-            .await
-            .pending_context_baseline_ref()
-            .map(|candidate| candidate.world_state_snapshot.clone());
-        let (items, world_state_item, world_state_snapshot) = self
-            .project_world_state_delta(&world_state, staged_world_state.as_ref())
-            .await;
+        let (history, staged_world_state) = {
+            let state = self.state.lock().await;
+            (
+                state.clone_history(),
+                state.pending_context_baseline_ref()
+                    .map(|candidate| candidate.world_state_snapshot.clone()),
+            )
+        };
+        let (items, world_state_item, world_state_snapshot) = Self::project_world_state_delta(
+            history.clone(),
+            &world_state,
+            staged_world_state.as_ref(),
+        );
         if world_state_item.is_some() || !items.is_empty() {
             // A world-state-only update must preserve the fragment receipts that were actually
             // accepted by the previous request. Rebuilding every contributor here both repeats
@@ -146,7 +161,11 @@ impl Session {
                 PreparedContextUpdate {
                     turn_context: Arc::clone(&step_context.turn),
                     world_state: Arc::clone(&world_state),
-                    context_items: items,
+                    history,
+                    context_items: Self::prepare_owned_conversation_items_for_history(
+                        &turn_context.sub_id,
+                        items,
+                    ),
                     baseline: ContextBaselineCandidate::delta(
                         turn_context_item,
                         world_state_snapshot,
@@ -280,9 +299,10 @@ impl Session {
         step_context: &StepContext,
     ) -> PreparedContextUpdate {
         let turn_context = Arc::clone(&step_context.turn);
-        let (reference_context_item, pending_context_baseline) = {
+        let (history, reference_context_item, pending_context_baseline) = {
             let state = self.state.lock().await;
             (
+                state.clone_history(),
                 state.reference_context_item(),
                 state.pending_context_baseline(),
             )
@@ -354,9 +374,8 @@ impl Session {
                     represented_fragment_digests.is_some(),
                 )
                 .await;
-            let (world_state_items, world_state_item, world_state_snapshot) = self
-                .project_world_state_delta(&world_state, staged_world_state)
-                .await;
+            let (world_state_items, world_state_item, world_state_snapshot) =
+                Self::project_world_state_delta(history.clone(), &world_state, staged_world_state);
             context_items.extend(world_state_items);
             let baseline = ContextBaselineCandidate::delta(
                 turn_context_item,
@@ -414,9 +433,13 @@ impl Session {
             ],
         );
         PreparedContextUpdate {
+            context_items: Self::prepare_owned_conversation_items_for_history(
+                &turn_context.sub_id,
+                context_items,
+            ),
+            history,
             turn_context,
             world_state,
-            context_items,
             baseline,
         }
     }
@@ -495,24 +518,26 @@ impl Session {
             let PreparedContextUpdate {
                 turn_context,
                 world_state,
+                history,
                 context_items,
                 baseline,
             } = prepared;
-            let context_items = Self::prepare_owned_conversation_items_for_history(
-                &turn_context.sub_id,
-                context_items,
-            );
             let persistence_timing_guard = turn_context
                 .turn_timing_state
                 .begin_local_phase(TurnLocalPhase::Persistence);
             // Invalidation also owns this lock. Keep its generation check and
             // append acceptance indivisible with respect to publication.
             let mut state = session.state.lock().await;
-            if expected_planning_generation
-                .is_some_and(|expected| session.services.planning_generation() != expected)
-            {
+            // Ordinary appends need not invalidate the router generation.
+            // Do not publish a plan priced against a different history.
+            if expected_planning_generation.is_some_and(|expected| {
+                session.services.planning_generation() != expected
+                    || !state.history.matches_retirement_source(&history)
+                    || state.reference_context_item() != history.reference_context_item()
+            }) {
                 return Ok(None);
             }
+            drop(history);
             if initial_unless_owned && state.has_reference_context_item() {
                 return Ok(Some(world_state));
             }

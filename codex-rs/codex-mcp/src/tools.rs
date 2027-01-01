@@ -42,6 +42,9 @@ pub struct ToolInfo {
     /// Model-visible namespace description.
     #[serde(default)]
     pub namespace_description: Option<String>,
+    /// Search metadata before plugin provenance is appended to the exposed description.
+    #[serde(skip)]
+    pub operation_description: Option<String>,
     /// Raw MCP tool definition; `tool.name` is sent back to the MCP server.
     pub tool: Tool,
     #[serde(default)]

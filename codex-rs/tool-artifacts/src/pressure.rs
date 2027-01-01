@@ -127,6 +127,8 @@ pub(super) fn before_eviction(base: &Path, members: &[(PathBuf, bool)]) -> Value
 /// An explicit audit pays for allocation queries; ordinary recovery and
 /// retention reconciliation keep their existing fast listing-only path.
 pub async fn audit(directory: PathBuf, artifact_id: String) -> Value {
+    let artifact_id = crate::command_log::parse_handle(&artifact_id)
+        .map_or(artifact_id, |(id, _)| id.to_string());
     if artifact_id.parse::<super::ToolOutputArtifactId>().is_err() {
         return serde_json::json!({"status":StorageStatus::Unknown, "reason":crate::ArtifactAccessReason::InvalidArtifactId});
     }

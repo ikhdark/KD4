@@ -1,4 +1,5 @@
 //! Private on-disk indirection; public rollout readers still return full records.
+use crate::history_gap::Cause;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use sha2::Digest;
@@ -68,8 +69,6 @@ const INVALID_REFERENCE: &str = "invalid rollout payload reference";
 const HASH_MISSING: &str = "missing payload hash";
 const PAYLOAD_TOO_LARGE: &str = "rollout payload exceeds 256 MiB size limit";
 const SPOOLED_RECORD_TOO_LARGE: &str = "spooled record exceeds rollout payload size limit";
-const PAYLOAD_INCOMPLETE: &str = "rollout payload is missing, replaced, or incomplete";
-const CHECKSUM_MISMATCH: &str = "rollout payload checksum mismatch";
 
 struct PayloadLayout {
     objects: Vec<(PathBuf, u64)>,
@@ -233,13 +232,23 @@ pub(crate) fn store_replay(
 /// must exist at its recorded size, then it is enrolled for the durable barrier.
 /// It is not read, hashed or parsed; append visitors never consume replay bodies,
 /// and full diagnostic readers still hydrate and verify them.
-pub(crate) fn enroll_replay_reference(path: &Path, line: &str) -> io::Result<()> {
+pub(crate) fn enroll_replay_reference(
+    path: &Path,
+    line: &str,
+    reference: &mut Option<crate::history_gap::Reference>,
+) -> io::Result<()> {
     let record: serde_json::Value = serde_json::from_str(line)?;
-    for (object, bytes) in objects(&root(path), &record["payload"])? {
-        let meta = std::fs::symlink_metadata(&object)?;
-        if !meta.file_type().is_file() || meta.len() != bytes {
-            return Err(io::Error::other(PAYLOAD_INCOMPLETE));
-        }
+    *reference = Some(crate::history_gap::Reference::from_payload(&record["payload"]));
+    let payload = &record["payload"];
+    let objects = objects(&root(path), payload).map_err(|_| io::Error::other(Cause::InvalidReference))?;
+    for (object, bytes) in objects {
+        check_object(&object, bytes).map_err(|error| {
+            if payload.get(replay_chunks::KEY).is_some() && let Some(hash) = object.file_stem().and_then(|s| s.to_str()) {
+                crate::history_gap::Failure::in_chunk(error, hash, bytes)
+            } else {
+                error
+            }
+        })?;
         enroll_payload_path_for_sync(path, object);
     }
     Ok(())
@@ -388,19 +397,27 @@ fn verify_object(path: &Path, bytes: u64, expected: &str) -> io::Result<()> {
         hasher.update(&buffer[..count]);
     }
     if read != bytes || hex::encode(hasher.finalize()) != expected {
-        return Err(io::Error::other(CHECKSUM_MISMATCH));
+        return Err(io::Error::other(Cause::ChecksumMismatch));
+    }
+    Ok(())
+}
+
+fn check_object(path: &Path, bytes: u64) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other(Cause::NotRegularFile));
+    }
+    if metadata.len() != bytes {
+        return Err(io::Error::other(Cause::LengthMismatch));
     }
     Ok(())
 }
 
 fn open_payload_object(path: &Path, bytes: u64) -> io::Result<std::fs::File> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.len() != bytes {
-        return Err(io::Error::other(PAYLOAD_INCOMPLETE));
-    }
+    check_object(path, bytes)?;
     let (file, opened) = codex_file_system::open_regular_file_for_read(path)?;
     if opened.len() != bytes {
-        return Err(io::Error::other(PAYLOAD_INCOMPLETE));
+        return Err(io::Error::other(Cause::LengthMismatch));
     }
     Ok(file)
 }
@@ -412,5 +429,8 @@ fn read_object(path: &Path, bytes: u64, payload: &mut Vec<u8>) -> io::Result<()>
         .try_reserve_exact(bytes as usize + 1)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     file.take(bytes.saturating_add(1)).read_to_end(payload)?;
+    if payload.len() as u64 != bytes {
+        return Err(io::Error::other(Cause::LengthMismatch));
+    }
     Ok(())
 }

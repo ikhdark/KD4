@@ -36,6 +36,13 @@ pub fn select_file_snapshot_for_script(
     canonical: &CanonicalToolResult,
     selectors: Option<Vec<ToolOutputSelector>>,
 ) -> Result<(ReadToolOutputResult, Option<ToolOutputSelector>), ReadToolOutputError> {
+    select_with_size(canonical, selectors).map(|(selection, _)| selection)
+}
+
+pub(super) fn select_with_size(
+    canonical: &CanonicalToolResult,
+    selectors: Option<Vec<ToolOutputSelector>>,
+) -> Result<(super::PreparedFileSelection, usize), ReadToolOutputError> {
     let default_read = selectors.is_none();
     // Preview/full_snapshot callers reserve one page and consume a byte
     // continuation. Explicit requests instead span script pages of this same
@@ -233,10 +240,10 @@ pub fn select_file_snapshot_for_script(
             end: canonical.exact_bytes,
         });
     }
-    if !script_pages::serialized_len(&response).is_ok_and(|bytes| bytes <= selection_limit) {
-        return Err(ReadToolOutputError::InvalidRange(
-            SCRIPT_SELECTION_TOO_LARGE.into(),
-        ));
-    }
-    Ok((response, continuation))
+    // Cache admission charges this exact response, before the caller binds its artifact.
+    let encoded = script_pages::serialized_len(&response)
+        .ok()
+        .filter(|&bytes| bytes <= selection_limit)
+        .ok_or_else(|| ReadToolOutputError::InvalidRange(SCRIPT_SELECTION_TOO_LARGE.into()))?;
+    Ok(((response, continuation), encoded))
 }

@@ -132,7 +132,8 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
             let handler = Self;
             // The tracked owner holds the reservation from admission through
             // filesystem finalization and the durable receipt write.
-            terminal_tasks.spawn(async move {
+            let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
+            let operation = async move {
                 let admission = tokio::task::spawn_blocking(move || operations::begin(&home, &thread, &id, binding))
                     .await.map_err(|e| FunctionCallError::Fatal(format!("Patch operation admission failed: {e}")))??;
                 let operation = match admission {
@@ -178,6 +179,12 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                         .map_err(|e| FunctionCallError::Fatal(format!("Patch receipt owner failed: {e}")))??;
                 }
                 result.map(boxed_tool_output)
+            };
+            terminal_tasks.spawn(async move {
+                match timing {
+                    Some(timing) => crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing(timing, operation).await,
+                    None => operation.await,
+                }
             }).await.map_err(|e| FunctionCallError::Fatal(format!("Patch operation owner failed: {e}")))?
         })
     }
@@ -345,6 +352,7 @@ impl ApplyPatchHandler {
                     return Err(error.into());
                 }
             };
+            workspace_operation_permit.set_phase(crate::scoped_workspace_gate::OperationPhase::PatchVerification);
             if let Some(id) = &retry_id {
                 session.services.retained_patches.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -414,6 +422,7 @@ impl ApplyPatchHandler {
                         auto_approved: apply.auto_approved,
                         environment: turn_environment.clone(),
                     };
+                    workspace_operation_permit.set_phase(crate::scoped_workspace_gate::OperationPhase::PatchExecution);
                     let req = ApplyPatchRequest {
                         native_checkpoint: checkpoint,
                         workspace_lease: Arc::new(workspace_operation_permit),

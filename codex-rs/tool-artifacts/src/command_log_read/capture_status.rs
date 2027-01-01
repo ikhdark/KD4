@@ -7,6 +7,8 @@ use std::time::SystemTime;
 
 use crate::ReadToolOutputError;
 
+const PIPE_CAPTURE_MISMATCH: &str = "Cannot select a pipe without matching terminal command-log metadata.";
+
 /// A log that stopped at its ceiling ends mid-stream; every read says so.
 pub(super) struct CaptureCeiling {
     pub(super) omitted: u64,
@@ -18,6 +20,8 @@ pub(super) struct CaptureCeiling {
 
 pub(super) struct CaptureStatus {
     pub(super) retained_bytes: u64,
+    pub(super) pipe: Option<crate::command_log::PipeView>,
+    mixed_bytes: u64,
     pub(super) claimed_sha256: Option<String>,
     /// Producer call that wrote the log; diagnostic attribution only.
     pub(super) origin: Option<String>,
@@ -34,7 +38,7 @@ impl CaptureStatus {
     pub(super) fn recheck_shared_read(&self, file: &File) -> Result<(), ReadToolOutputError> {
         if let Some(modified) = self.shared_read_modified {
             let metadata = file.metadata().map_err(ReadToolOutputError::inspect_failed)?;
-            if metadata.len() != self.retained_bytes
+            if metadata.len() != self.mixed_bytes
                 || metadata.modified().map_err(ReadToolOutputError::inspect_failed)? != modified
             {
                 return Err(ReadToolOutputError::Io("command log changed during recovery".into()));
@@ -63,6 +67,8 @@ fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputEr
 /// Return None when there is no command log at `path`.
 pub(super) fn read_capture_status(
     path: &Path, thread_id: &str, artifact_id: &str,
+    stream: Option<&codex_protocol::protocol::ExecOutputStream>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<(File, CaptureStatus)>, crate::ReadToolOutputError> {
     use crate::ReadToolOutputError as Error;
 
@@ -138,8 +144,16 @@ pub(super) fn read_capture_status(
     let capture_complete = status["complete"] == true
         && claimed_sha256.is_some()
         && status["ceiling"].is_null();
+    let pipe = stream.map(|stream| {
+        if claimed_sha256.is_none() { return Err(Error::Corrupt(PIPE_CAPTURE_MISMATCH.into())); }
+        crate::command_log::PipeView::open(path, &status, stream, cancellation)
+    }).transpose()?;
+    let retained_bytes = pipe.as_ref().map_or(metadata.len(), |pipe| pipe.bytes());
     let ceiling = status["ceiling"].as_object().map(|gap| {
-        let omitted = gap.get("omitted_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let omitted = pipe.as_ref().map_or_else(
+            || gap.get("omitted_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            |pipe| pipe.omitted,
+        );
         let exact = gap.get("other_loss") == Some(&serde_json::Value::Bool(false));
         CaptureCeiling {
             omitted,
@@ -148,12 +162,16 @@ pub(super) fn read_capture_status(
                 "capture stopped at the per-command log ceiling; {}{omitted} later producer bytes were not captured",
                 if exact { "" } else { "at least " },
             ),
-            limit: gap.get("limit_bytes").and_then(serde_json::Value::as_u64),
+            limit: gap.get("limit_bytes").and_then(serde_json::Value::as_u64)
+                .filter(|&limit| limit == metadata.len()).map(|_| retained_bytes),
         }
     });
     Ok(Some((file, CaptureStatus {
-        retained_bytes: metadata.len(),
-        claimed_sha256: claimed_sha256.map(str::to_owned),
+        retained_bytes,
+        mixed_bytes: metadata.len(),
+        claimed_sha256: pipe.as_ref().map(|pipe| pipe.sha256.clone())
+            .or_else(|| claimed_sha256.map(str::to_owned)),
+        pipe,
         origin,
         complete: capture_complete,
         ceiling,

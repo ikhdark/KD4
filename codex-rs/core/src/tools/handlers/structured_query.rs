@@ -22,7 +22,7 @@ const QUERY_STRUCTURED_DESCRIPTION: &str = concat!(
     "query:{format:jsonl|json,select:{alias:pointer or {op:byte_len|prefix,pointer,n?:prefix chars}},",
     "filter?:{pointer,op:eq|ne|lt|le|gt|ge|contains|exists|missing,value?} or {eq:[pointer,value]} or {pointer,regex} or {pointer,in:[...]} or {all:[...]}|{any:[...]}|{not:...},",
     "group_by?:aliases[] (counts matching rows per key),",
-    "top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),malformed_rows?:error|skip|report}. ",
+    "top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),malformed_rows?:error|skip|report,continuation?:object}. ",
     "JSON array elements or one value. ",
     "LF pins exclude incomplete tails except JSON. ",
     "File order then byte order. ",
@@ -32,8 +32,15 @@ const QUERY_STRUCTURED_DESCRIPTION: &str = concat!(
     "top_k accepts finite numbers and numeric strings. ",
     "Locators reference pins[source], not edit guards or inspection evidence. ",
     "Returns pins:object keyed by path, groups:array of {key,count}, rows:array of {fields,locator}, scanned: number, matched: number, top:array of [score,event]. ",
-    "Check malformed count, tail_bytes and rows_omitted.",
+    "Check malformed count, tail_bytes and rows_omitted. ",
+    "Repeat the same query with the returned continuation until null; limit:0 requests totals only. ",
+    "Append rows at row_start. Groups, top and errors are delivered only on the first page.",
 );
+
+const MAX_QUERY_BYTES: usize = 64 * 1024;
+/// A page that fitted has to have a next one, so the cursor that KD4 adds to it counts by itself.
+const MAX_CONTINUATION_BYTES: usize = 64 * 1024;
+const QUERY_TOO_LARGE: &str = "query too large";
 
 pub(crate) struct StructuredQueryHandler;
 
@@ -58,6 +65,7 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
         let aliases = || JsonSchema::array(JsonSchema::string(None), None).allow_null();
         let query = JsonSchema::object(BTreeMap::from([
             ("filter".into(), JsonSchema::object(BTreeMap::new(), None, Some(true.into())).allow_null()),
+            ("continuation".into(), JsonSchema::object(BTreeMap::new(), None, Some(true.into())).allow_null()),
             ("group_by".into(), aliases()),
             ("limit".into(), JsonSchema {
                 minimum: Some(0.into()),
@@ -86,10 +94,13 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(fail("expected query arguments".into()));
             };
-            if arguments.len() > 65536 {
-                return Err(fail("query too large".into()));
+            if arguments.len() > MAX_QUERY_BYTES + MAX_CONTINUATION_BYTES {
+                return Err(fail(QUERY_TOO_LARGE.into()));
             }
             let args: Arguments = parse_arguments(arguments)?;
+            if arguments.len().saturating_sub(args.query.continuation_bytes()) > MAX_QUERY_BYTES {
+                return Err(fail(QUERY_TOO_LARGE.into()));
+            }
             let turn = &invocation.step_context.turn;
             let token = &invocation.cancellation_token;
             let env = wait_for_tool_environment(&invocation.step_context.environments, token)

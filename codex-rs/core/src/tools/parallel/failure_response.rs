@@ -47,13 +47,11 @@ impl ToolCallRuntime {
         failure.message = message[..end].to_string();
         // Reuse the untrusted contextual envelope so discovery diagnostics do
         // not become a new user turn in history projection or compaction.
-        crate::context::ContextualUserFragment::into(
-            crate::context::AdditionalContextUserFragment::new(
-                "tool_search_failure".to_string(),
-                serde_json::json!({
+        crate::context::AdditionalContextUserFragment::runtime_notice(
+            "tool_search_failure",
+            &serde_json::json!({
                 "tool_search_failure": {"call_id":call_id,"kind":kind,"message":&message[..end],"truncated":end < message.len(),"tool_failure":failure}
-                }).to_string(),
-            ),
+            }).to_string(),
         )
     }
 

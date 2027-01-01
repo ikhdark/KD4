@@ -5,8 +5,15 @@ use super::super::*;
 /// Recovery shares the immutable insert but has its own eligibility check and rollback.
 pub(in crate::local) async fn insert_receipt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    receipt: &AgentReceipt,
+    assignment: &Assignment,
+    receipt: &mut AgentReceipt,
 ) -> StoreResult<()> {
+    if receipt.status != AgentStatusClaim::Completed {
+        let ledger = super::patch_ledger::PatchLedger::for_receipt_tx(
+            transaction, assignment, receipt.attempt_id, &mut receipt.risks,
+        ).await?;
+        super::host_recorded::append_patched(receipt, ledger.postimages.into_keys());
+    }
     sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")
         .bind(receipt.attempt_id.to_string())
         .bind(receipt.assignment_id.to_string())
@@ -20,9 +27,10 @@ pub(in crate::local) async fn insert_receipt_tx(
 
 pub(in crate::local) async fn seal_active_receipt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    receipt: &AgentReceipt,
+    assignment: &Assignment,
+    receipt: &mut AgentReceipt,
 ) -> StoreResult<()> {
-    insert_receipt_tx(transaction, receipt).await?;
+    insert_receipt_tx(transaction, assignment, receipt).await?;
     let updated = sqlx::query(
         "UPDATE attempts SET state = ?, sealed_at = ? WHERE attempt_id = ? AND state = ?",
     )

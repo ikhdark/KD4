@@ -12,6 +12,7 @@ use crate::AppInfo;
 use crate::AppMetadata;
 
 mod apps;
+pub(super) mod budget;
 pub(super) mod cache;
 pub(super) mod refresh;
 

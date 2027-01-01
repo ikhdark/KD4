@@ -46,6 +46,7 @@ pub enum ApplyPatchError {
         #[source]
         error: Box<ApplyPatchError>,
         rejected: Vec<PreflightEndpointFailure>,
+        guard_conflicts: Option<crate::RevisionGuardConflicts>,
     },
     /// A patch chunk did not match, with bounded context from the exact source
     /// snapshot observed by the confined patch runtime when safely available.
@@ -100,6 +101,13 @@ impl ApplyPatchError {
         }
     }
 
+    /// Only file-guard observations, never synthetic revisions from chained hunks.
+    pub fn revision_guard_conflicts(&self) -> Option<&crate::RevisionGuardConflicts> {
+        match self {
+            Self::PreflightRejected { guard_conflicts, .. } => guard_conflicts.as_ref(),
+            _ => None,
+        }
+    }
     /// Ordered mismatch evidence, independent of endpoint rejection attribution.
     pub fn context_mismatches(&self) -> &[PatchContextMismatch] {
         match self.primary_error() {

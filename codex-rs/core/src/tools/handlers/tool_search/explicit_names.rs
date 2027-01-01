@@ -74,7 +74,10 @@ impl ToolSearchHandler {
                     .any(|term| self.exact_name_index.contains_key(term)) => {}
                 [] => key.query = folded,
                 _ => {
-                    return Err(FunctionCallError::RespondToModel(ambiguous_tool_name_casing(alternatives.join(", "))));
+                    return Err(self.discovery_failure(
+                        super::SearchReason::AmbiguousName,
+                        ambiguous_tool_name_casing(alternatives.join(", ")),
+                    ));
                 }
             }
         }

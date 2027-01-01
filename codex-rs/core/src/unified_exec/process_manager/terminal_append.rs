@@ -219,15 +219,16 @@ pub(in crate::unified_exec::process_manager) fn note_background_termination(
     process_id: u32,
     process: &UnifiedExecProcess,
 ) {
-    let incarnation = process.incarnation();
+    // A deadline may settle before promotion. Only an enrolled watcher
+    // already owns a bound incarnation; do not initialize a provisional one.
     let mut retained = owners
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(confirmed) = retained.iter_mut().find_map(|owner| match owner {
         PendingProcessOwner::BackgroundAppend(pending)
             if pending.process_id == process_id
-                && pending.incarnation == incarnation
-                && pending.owner == TerminalAppendOwner::ExitWatcher =>
+                && pending.owner == TerminalAppendOwner::ExitWatcher
+                && pending.incarnation == process.incarnation() =>
         {
             pending.native_termination_confirmed.take()
         }

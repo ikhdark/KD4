@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use codex_agent_task_store::AttemptId;
 use codex_protocol::items::LOCAL_ENVIRONMENT_ID;
+use codex_tool_artifacts::source::ranges::LiveLineRead;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::is_sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -15,12 +16,16 @@ use super::OperationAttempt;
 pub(crate) struct WorkerObservation {
     attempt_id: AttemptId,
     pub(crate) read: Option<WorkerRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) live_lines: Option<LiveLineRead>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct WorkerRead {
     pub(crate) source: ReadSource,
     pub(crate) sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_sha256: Option<String>,
     pub(crate) bytes: u64,
     pub(crate) ranges: Vec<(u64, u64)>,
 }
@@ -68,7 +73,8 @@ impl WorkerRead {
         if ranges.is_empty() && !matches!(source, ReadSource::File { snapshot: Some(_), .. }) {
             return None;
         }
-        Some(Self { source, sha256: sha256.to_ascii_lowercase(), bytes, ranges })
+        let source_sha256 = receipt["sourceSha256"].as_str().filter(|hash| is_sha256_hex(hash)).map(str::to_ascii_lowercase);
+        Some(Self { source, sha256: sha256.to_ascii_lowercase(), source_sha256, bytes, ranges })
     }
 }
 
@@ -77,8 +83,10 @@ impl OperationAttempt {
     /// Only literal file and recovery signals can establish source coverage.
     pub fn record_worker_observation(&mut self, attempt_id: AttemptId, signal: Option<&Value>) {
         let read = signal.and_then(WorkerRead::from_signal);
-        if signal.is_none() || read.is_some() {
-            self.worker_observation = Some(Arc::new(WorkerObservation { attempt_id, read }));
+        let live_lines = signal.and_then(|s| s.get("live_line_read"))
+            .and_then(|value| LiveLineRead::deserialize(value).ok());
+        if signal.is_none() || read.is_some() || live_lines.is_some() {
+            self.worker_observation = Some(Arc::new(WorkerObservation { attempt_id, read, live_lines }));
         }
     }
 

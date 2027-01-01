@@ -28,6 +28,7 @@ pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> 
 pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex_protocol::tool_failure::ToolFailure {
     use codex_apply_patch::{ApplyPatchError, PatchContextMismatchKind};
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
+    let guard_conflicts = error.revision_guard_conflicts();
     let error = error.primary_error();
     let mismatch_code = |kind| match kind {
         PatchContextMismatchKind::StaleRange => ToolFailureCode::StaleInput,
@@ -123,6 +124,10 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
     }
     if let ApplyPatchError::ComputeReplacements(diagnostic) | ApplyPatchError::NonUtf8(diagnostic) = error {
         failure.details = Some(serde_json::json!({"owner_diagnostic": diagnostic}));
+    }
+    if let Some(conflicts) = guard_conflicts {
+        failure.details.get_or_insert_with(|| serde_json::json!({}))["revision_guard_conflicts"] =
+            serde_json::json!(conflicts);
     }
     failure
 }

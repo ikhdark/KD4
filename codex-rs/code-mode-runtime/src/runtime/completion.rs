@@ -137,6 +137,7 @@ fn unawaited_tool_error(scope: &v8::PinScope<'_, '_>) -> Option<String> {
 }
 
 const EDIT_DRAFT_PREFIX: &str = "edit_source:";
+const SCRIPT_EXCEPTION: &str = "Script exception: ";
 /// A new draft retires the oldest one, so the model never has to clean up.
 const MAX_EDIT_DRAFTS: usize = 4;
 const EDIT_DRAFT_KEPT: &str = "This cell's text is kept for the next cell:";
@@ -175,11 +176,9 @@ pub(super) fn send_result(
     // Catching an admission error and completing successfully can compact and
     // commit retained evidence. A failed quota-exceeding cell is transactional:
     // do not commit the prefix of its writes.
-    if error_text.is_some()
-        && scope
-            .get_slot::<RuntimeState>()
-            .is_some_and(|state| state.storage_limit_rejected)
-    {
+    let rollback = error_text.is_some()
+        && scope.get_slot::<RuntimeState>().is_some_and(|state| state.storage_limit_rejected);
+    if rollback {
         stored_value_writes.clear();
     }
     // Preserve the normal store transaction, including concurrent read checks,
@@ -322,7 +321,17 @@ pub(super) fn send_result(
             }
             return clip_runtime_error(&text);
         }
+        // Never promote a thrown value (including a custom stack) to a runtime receipt.
+        if text.trim_start().starts_with('{')
+            && let Ok(value) = serde_json::from_str::<JsonValue>(&text)
+            && matches!(value["kind"].as_str(), Some("code_mode_store_commit_failure" | "code_mode_helper_failure"))
+        {
+            return format!("{SCRIPT_EXCEPTION}{text}");
+        }
         text
+    });
+    let error_text = error_text.map(|error| {
+        if rollback { crate::session_runtime::quota_rejection(&error) } else { error }
     });
     let _ = event_tx.send(RuntimeEvent::Result {
         stored_value_writes,

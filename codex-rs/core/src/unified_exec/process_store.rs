@@ -24,6 +24,7 @@ pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;
 #[derive(Default)]
 pub(crate) struct ProcessStore {
     pub(super) processes: HashMap<u32, ProcessEntry>,
+    pub(super) kept_servers: HashMap<String, super::process_inventory::KeptServer>,
     pub(super) reserved_process_ids: HashSet<u32>,
     pub(super) process_id_history: ProcessIdHistory,
     pub(super) finished: VecDeque<FinishedProcess>,
@@ -80,6 +81,7 @@ impl ProcessStore {
     }
 
     pub(super) fn release_reservation(&mut self, id: u32) {
+        self.kept_servers.retain(|_, server| server.process_id != id);
         self.reserved_process_ids.remove(&id);
         self.reserved_process_slots.remove(&id);
     }

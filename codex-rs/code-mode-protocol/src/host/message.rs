@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
+use super::ControlStatus;
 use super::DelegateRequestId;
 use super::RequestId;
 use super::SessionId;
@@ -56,6 +57,8 @@ pub enum HostToClient {
         id: RequestId,
         result: WireResult<HostResponse>,
     },
+    #[serde(rename = "operation/controlStatus")]
+    ControlStatus { id: RequestId, status: ControlStatus },
     #[serde(rename = "execute/initialResponse")]
     InitialResponse {
         id: RequestId,

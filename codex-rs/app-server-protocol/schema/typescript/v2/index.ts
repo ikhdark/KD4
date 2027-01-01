@@ -59,6 +59,7 @@ export type { CommandExecutionRequestApprovalParams } from "./CommandExecutionRe
 export type { CommandExecutionRequestApprovalResponse } from "./CommandExecutionRequestApprovalResponse";
 export type { CommandExecutionSource } from "./CommandExecutionSource";
 export type { CommandExecutionStatus } from "./CommandExecutionStatus";
+export type { CommandOutputDisplay } from "./CommandOutputDisplay";
 export type { ComputerUseRequirements } from "./ComputerUseRequirements";
 export type { Config } from "./Config";
 export type { ConfigBatchWriteParams } from "./ConfigBatchWriteParams";
@@ -334,6 +335,7 @@ export type { RemoteControlClientsListOrder } from "./RemoteControlClientsListOr
 export type { RemoteControlConnectionStatus } from "./RemoteControlConnectionStatus";
 export type { RemoteControlStatusChangedNotification } from "./RemoteControlStatusChangedNotification";
 export type { RemoteMarketplaceLoadErrorInfo } from "./RemoteMarketplaceLoadErrorInfo";
+export type { ReplayDisposition } from "./ReplayDisposition";
 export type { ResidencyRequirement } from "./ResidencyRequirement";
 export type { ResponseQueueTiming } from "./ResponseQueueTiming";
 export type { SandboxMode } from "./SandboxMode";

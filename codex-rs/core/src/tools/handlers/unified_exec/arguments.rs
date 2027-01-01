@@ -27,10 +27,12 @@ pub(crate) struct ExecCommandArgs {
     pub(super) login: Option<bool>,
     pub(super) tty: bool,
     pub(super) pipe_stdin: bool,
+    pub(super) kept_server: Option<crate::unified_exec::process_inventory::KeptServerRequest>,
     pub(super) yield_time_ms: u64,
     /// Whether the caller chose `yield_time_ms` rather than its default.
     pub(super) yield_time_requested: bool,
     pub(super) stall_timeout_ms: Option<u64>,
+    pub(super) runtime_timeout_ms: Option<std::num::NonZeroU32>,
     pub(super) stall_timeout_requested: bool,
     pub(super) max_output_tokens: Option<usize>,
     pub(super) quiet_on_success: bool,
@@ -61,6 +63,8 @@ struct RawExecCommandArgs {
     #[serde(default)]
     pipe_stdin: bool,
     #[serde(default)]
+    kept_server: Option<crate::unified_exec::process_inventory::KeptServerRequest>,
+    #[serde(default)]
     yield_time_ms: Option<ExecObservationWindow>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
@@ -74,6 +78,8 @@ struct RawExecCommandArgs {
     artifact_only_on_success: Option<bool>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    runtime_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default)]
     workdir: Option<String>,
 }
@@ -163,6 +169,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             login: raw.login,
             tty: raw.tty,
             pipe_stdin: raw.pipe_stdin,
+            kept_server: raw.kept_server,
             yield_time_ms,
             yield_time_requested: raw.yield_time_ms.is_some(),
             stall_timeout_ms: raw
@@ -170,6 +177,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
                 .or(Some(crate::exec::DEFAULT_COMMAND_STALL_TIMEOUT_MS))
                 .filter(|timeout| *timeout != 0),
             stall_timeout_requested: raw.stall_timeout_ms.is_some(),
+            runtime_timeout_ms: raw.runtime_timeout_ms,
             max_output_tokens: raw.max_output_tokens,
             quiet_on_success: raw.quiet_on_success,
             justification: raw.justification,

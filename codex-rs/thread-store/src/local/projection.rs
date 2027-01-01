@@ -53,7 +53,7 @@ pub(super) struct LocalThreadProjection {
     builder: ThreadHistoryBuilder,
     initialized: bool,
     deferred: Option<DeferredHistory>,
-    source_partial: bool,
+    source_error: Option<std::io::Error>,
     index: TurnItemIndex,
     pending_items: Vec<RolloutItem>,
 }
@@ -64,7 +64,7 @@ impl Default for LocalThreadProjection {
             builder: ThreadHistoryBuilder::new(),
             initialized: false,
             deferred: None,
-            source_partial: false,
+            source_error: None,
             index: TurnItemIndex::default(),
             pending_items: Vec::new(),
         }
@@ -74,7 +74,7 @@ impl Default for LocalThreadProjection {
 impl LocalThreadProjection {
     fn initialize(&mut self, items: Cow<'_, [RolloutItem]>) -> ThreadStoreResult<()> {
         let mut replacement = Self {
-            source_partial: codex_rollout::ensure_rollout_source_integrity(&items).is_err(),
+            source_error: codex_rollout::ensure_rollout_source_integrity(&items).err(),
             ..Default::default()
         };
         let persisted_items = match items {
@@ -94,7 +94,9 @@ impl LocalThreadProjection {
     }
 
     fn apply_persisted_items(&mut self, items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.source_partial |= codex_rollout::ensure_rollout_source_integrity(items).is_err();
+        if let Err(error) = codex_rollout::ensure_rollout_source_integrity(items) {
+            self.source_error = Some(error);
+        }
         if items.is_empty() {
             return Ok(());
         }
@@ -199,7 +201,9 @@ impl LocalThreadProjectionEntry {
     }
 
     pub(super) async fn mark_incomplete(&self) {
-        self.state.lock().await.source_partial = true;
+        self.state.lock().await.source_error.get_or_insert_with(|| {
+            std::io::Error::other("durable history projection could not be committed")
+        });
     }
 
     pub(super) async fn commit_pending(&self) -> ThreadStoreResult<()> {

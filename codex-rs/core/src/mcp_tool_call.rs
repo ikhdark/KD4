@@ -54,6 +54,7 @@ use telemetry::McpToolCallSpanFields;
 use telemetry::mcp_tool_call_span;
 
 const TOOL_NO_LONGER_AVAILABLE: &str = "MCP tool is no longer available; no tool was executed";
+const TOOLS_REFRESHING: &str = "The MCP server is updating its tool list, so the current contract of this tool is not known yet; no tool was executed. Call it again.";
 const PROVIDER_AUTHORITY_CHANGED: &str =
     "MCP provider authority changed during approval; no tool was executed. Request fresh consent.";
 
@@ -135,6 +136,9 @@ pub(crate) async fn handle_mcp_tool_call(
                     changed_mcp_contract_message(tool),
                     McpFailurePhase::CatalogContractChanged,
                 ),
+                None if step_context.mcp.manager().is_refreshing_tools(sampled_server) => {
+                    (TOOLS_REFRESHING.to_string(), McpFailurePhase::CatalogUnavailable)
+                }
                 None => (
                     format!(
                         "MCP tool `{sampled_server}/{sampled_tool_name}` is no longer available to the model"
@@ -312,7 +316,8 @@ async fn execute_approved_mcp_tool_call(
                 live.as_ref()
                     .map(changed_mcp_contract_message)
                     .unwrap_or_else(|| {
-                        TOOL_NO_LONGER_AVAILABLE.to_string()
+                        let is_refreshing = step_context.mcp.manager().is_refreshing_tools(server);
+                        if is_refreshing { TOOLS_REFRESHING } else { TOOL_NO_LONGER_AVAILABLE }.to_string()
                     }),
                 McpFailure::new(
                     ToolFailureCode::StaleInput,

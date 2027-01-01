@@ -13,7 +13,7 @@ from typing import AsyncIterator, Callable, ParamSpec, TypeVar
 from pydantic import BaseModel
 
 from ._run import _raise_for_failed_turn
-from .client import ApprovalHandler, CodexClient, CodexConfig, _CONTROL_METHODS, _Operation
+from .client import _CONTROL_METHODS, ApprovalHandler, CodexClient, CodexConfig, _Operation
 from .errors import CodexError, InvalidRequestError, TransportClosedError
 from .generated.v2_all import (
     AccountLoginCompletedNotification,

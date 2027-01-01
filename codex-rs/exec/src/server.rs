@@ -37,14 +37,14 @@ pub(super) async fn send_bootstrap_request_with_response<T: serde::de::Deseriali
     client: &mut InProcessClientHandle,
     events: &mut std::collections::VecDeque<InProcessServerEvent>,
     request: ClientRequest,
-    method: &str,
 ) -> Result<T, String> {
+    let method = request.method_name();
     let sender = client.sender();
     let pending = sender.request_typed::<T>(request);
     tokio::pin!(pending);
     loop {
         tokio::select! {
-            result = &mut pending => return result.map_err(|error| format!("{method}: {error}")),
+            result = &mut pending => return result.map_err(|error| error.to_string()),
             event = client.next_event() => match event {
                 Some(InProcessServerEvent::ServerRequest(request)) => {
                     let mut error_seen = false;
@@ -61,18 +61,15 @@ pub(super) async fn send_bootstrap_request_with_response<T: serde::de::Deseriali
 pub(super) async fn send_request_with_response<T>(
     client: &InProcessClientHandle,
     request: ClientRequest,
-    method: &str,
 ) -> Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    client.sender().request_typed(request).await.map_err(|err| {
-        if method.is_empty() {
-            err.to_string()
-        } else {
-            format!("{method}: {err}")
-        }
-    })
+    client
+        .sender()
+        .request_typed(request)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(super) async fn request_shutdown(
@@ -86,7 +83,7 @@ pub(super) async fn request_shutdown(
             thread_id: thread_id.to_string(),
         },
     };
-    send_request_with_response::<ThreadUnsubscribeResponse>(client, request, "thread/unsubscribe")
+    send_request_with_response::<ThreadUnsubscribeResponse>(client, request)
         .await
         .map(|_| ())
 }

@@ -474,6 +474,7 @@ pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut run
             }),
             PersistenceShutdownError::Failed(error) => EventMsg::Error(ErrorEvent {
                 message: format!("Failed to confirm thread persistence shutdown: {error}"),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::Other),
             }),
         };

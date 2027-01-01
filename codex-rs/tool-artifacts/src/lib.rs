@@ -1,5 +1,6 @@
 //! Retained tool artifacts and bounded selectors. Callers retain authorization and delivery policy.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
+pub mod command_log;
 mod command_log_read;
 pub mod exact_reuse;
 mod generated_images;

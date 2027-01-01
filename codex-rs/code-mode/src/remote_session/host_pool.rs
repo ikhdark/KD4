@@ -9,13 +9,15 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use codex_code_mode_protocol::CodeModeSessionDelegate;
+use codex_code_mode_protocol::host::ControlStatus;
+use codex_code_mode_protocol::host::HostRequestError;
 use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
-use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
 use tokio::sync::Semaphore;
 
 use super::SessionBinding;
 use super::connection::Connection;
+use super::connection::ControlRequestError;
 use super::connection::RemoteSession;
 pub(super) use host_program::default_host_program;
 use host_program::locate_host_program;
@@ -88,8 +90,10 @@ impl ProcessHosts {
                 Ok(cleanup) => cleanup,
                 // A pre-admission rejection is the only remote failure that
                 // may route elsewhere. A timeout could still own a session.
-                Err(err) if err == SESSION_OPEN_CAPACITY => continue,
-                Err(err) => return Err(err),
+                Err(ControlRequestError::Request(HostRequestError::Status(
+                    ControlStatus::SessionOpenCapacity,
+                ))) => continue,
+                Err(err) => return Err(err.into_message()),
             };
             if let Some(lease) = lease {
                 let released = host_lease

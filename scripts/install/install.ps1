@@ -135,6 +135,286 @@ function Resolve-AbsolutePath {
     return $resolved
 }
 
+function Add-BoundedProcessSupportType {
+    if (([System.Management.Automation.PSTypeName]'CodexInstaller.BoundedProcess').Type) {
+        return
+    }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+namespace CodexInstaller
+{
+    public static class BoundedProcess
+    {
+        public static int Run(string executable, string[] arguments, string workingDirectory, string output, bool includeStderr, int timeoutMilliseconds)
+        {
+            return CodexPublisher.BoundedProcess.RunInstaller(executable, arguments, workingDirectory, output, includeStderr, timeoutMilliseconds);
+        }
+    }
+}
+
+namespace CodexPublisher
+{
+    public sealed class UnconfirmedProbeCleanup : InvalidOperationException
+    {
+        public UnconfirmedProbeCleanup(string message) : base(message) { }
+    }
+
+    public static class BoundedProcess
+    {
+        // Assign the job at creation: no child can run (or survive interruption)
+        // outside the job between CreateProcess and a later manual assignment.
+        private const int JobList = 0x0002000D;
+        private const int HandleList = 0x00020002;
+        private const uint ExtendedStartupInfo = 0x00080000;
+        private const uint NoWindow = 0x08000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes
+        {
+            public int Length;
+            public IntPtr SecurityDescriptor;
+            public int InheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo
+        {
+            public int Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute, Flags;
+            public ushort ShowWindow, ReservedSize;
+            public IntPtr ReservedData, Stdin, Stdout, Stderr;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfoEx
+        {
+            public StartupInfo Info;
+            public IntPtr Attributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public IntPtr Process, Thread;
+            public uint ProcessId, ThreadId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicAccounting
+        {
+            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, IntPtr info, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(SafeFileHandle job, int infoClass, out BasicAccounting info, uint length, IntPtr returnLength);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
+        [DllImport("kernel32.dll")]
+        private static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes sa, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateProcessW(string executable, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string workingDirectory, ref StartupInfoEx startup, out ProcessInformation process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
+
+        private static void Check(bool ok)
+        {
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        private static void CheckJobStatus(bool ok, bool probe)
+        {
+            if (ok) return;
+            var error = new Win32Exception(Marshal.GetLastWin32Error());
+            if (probe)
+                throw new UnconfirmedProbeCleanup("Could not confirm the Codex publisher probe job state: " + error.Message);
+            throw new InvalidOperationException("Could not confirm the Codex installer subprocess job state.", error);
+        }
+
+        private static bool IsEmpty(SafeFileHandle job, bool probe)
+        {
+            BasicAccounting info;
+            CheckJobStatus(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(BasicAccounting)), IntPtr.Zero), probe);
+            return info.ActiveProcesses == 0;
+        }
+
+        private static void SetAttribute(IntPtr list, int attribute, IntPtr value, int size)
+        {
+            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(attribute), value, new IntPtr(size), IntPtr.Zero, IntPtr.Zero));
+        }
+
+        private static string QuoteArgument(string argument)
+        {
+            // Windows argv rules include backslashes before quotes and before
+            // the closing quote, e.g. for paths that end in a separator.
+            var quoted = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in argument)
+            {
+                if (c == '\\') { ++slashes; continue; }
+                quoted.Append('\\', c == '"' ? 2 * slashes + 1 : slashes);
+                quoted.Append(c);
+                slashes = 0;
+            }
+            return quoted.Append('\\', 2 * slashes).Append('"').ToString();
+        }
+
+        internal static int RunInstaller(string executable, string[] arguments, string workingDirectory, string output, bool includeStderr, int timeoutMilliseconds)
+        {
+            var sa = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = 1 };
+            using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
+            {
+                Check(!job.IsInvalid);
+                using (var stdout = CreateFileW(output, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero))
+                {
+                    Check(!stdout.IsInvalid);
+                    using (var nul = CreateFileW("NUL", 0xC0000000, 3, ref sa, 3, 0x80, IntPtr.Zero))
+                    {
+                        Check(!nul.IsInvalid);
+                        return RunInJob(job, stdout, includeStderr ? stdout : nul, nul, executable, arguments, workingDirectory, null, timeoutMilliseconds);
+                    }
+                }
+            }
+        }
+
+        public static int Run(string executable, string[] arguments, string workingDirectory, string output, string error, IDictionary overrides, int timeoutMilliseconds)
+        {
+            var sa = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = 1 };
+            using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
+            using (var stdout = CreateFileW(output, 0x40000000, 1, ref sa, 5, 0x80, IntPtr.Zero))
+            using (var stderr = CreateFileW(error, 0x40000000, 1, ref sa, 5, 0x80, IntPtr.Zero))
+            using (var nul = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0x80, IntPtr.Zero))
+            {
+                Check(!job.IsInvalid && !stdout.IsInvalid && !stderr.IsInvalid && !nul.IsInvalid);
+                return RunInJob(job, stdout, stderr, nul, executable, arguments, workingDirectory, overrides, timeoutMilliseconds);
+            }
+        }
+
+        private static int RunInJob(SafeFileHandle job, SafeFileHandle stdout, SafeFileHandle stderr, SafeFileHandle nul, string executable, string[] arguments, string workingDirectory, IDictionary overrides, int timeoutMilliseconds)
+        {
+            // A publisher probe inherits a separate stderr handle. The installer
+            // deliberately redirects stderr to one of its two existing handles.
+            bool probe = stderr != stdout && stderr != nul;
+            int handleBytes = (probe ? 3 : 2) * IntPtr.Size;
+            string role = probe ? "Codex publisher probe" : "Codex installer subprocess";
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Keep all other limits unset.
+            // A 64-bit OS can also run the 32-bit PowerShell host.
+            int limitsSize = IntPtr.Size == 8 ? 144 : 112;
+            var limits = new byte[limitsSize];
+            limits[17] = 0x20; // BasicLimitInformation.LimitFlags = KILL_ON_JOB_CLOSE (0x2000).
+            IntPtr bytes = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
+            Check(bytes != IntPtr.Zero);
+            IntPtr attributes = Marshal.AllocHGlobal(bytes);
+            IntPtr handles = IntPtr.Zero;
+            IntPtr jobHandle = IntPtr.Zero;
+            IntPtr limitBuffer = IntPtr.Zero;
+            IntPtr environment = IntPtr.Zero;
+            bool initialized = false;
+            try
+            {
+                limitBuffer = Marshal.AllocHGlobal(limitsSize);
+                Marshal.Copy(limits, 0, limitBuffer, limitsSize);
+                Check(SetInformationJobObject(job, 9, limitBuffer, (uint)limitsSize));
+                Check(InitializeProcThreadAttributeList(attributes, 2, 0, ref bytes));
+                initialized = true;
+                handles = Marshal.AllocHGlobal(handleBytes);
+                jobHandle = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(handles, stdout.DangerousGetHandle());
+                Marshal.WriteIntPtr(handles, IntPtr.Size, nul.DangerousGetHandle());
+                if (probe) Marshal.WriteIntPtr(handles, 2 * IntPtr.Size, stderr.DangerousGetHandle());
+                Marshal.WriteIntPtr(jobHandle, job.DangerousGetHandle());
+                SetAttribute(attributes, HandleList, handles, handleBytes);
+                SetAttribute(attributes, JobList, jobHandle, IntPtr.Size);
+
+                var startup = new StartupInfoEx { Attributes = attributes };
+                startup.Info.Size = Marshal.SizeOf(typeof(StartupInfoEx));
+                startup.Info.Flags = 0x100; // STARTF_USESTDHANDLES.
+                startup.Info.Stdin = nul.DangerousGetHandle();
+                startup.Info.Stdout = stdout.DangerousGetHandle();
+                startup.Info.Stderr = stderr.DangerousGetHandle();
+                var command = new StringBuilder(QuoteArgument(executable));
+                foreach (string argument in arguments) command.Append(' ').Append(QuoteArgument(argument));
+
+                if (overrides != null && overrides.Count > 0)
+                {
+                    var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                        variables[(string)entry.Key] = (string)entry.Value;
+                    foreach (DictionaryEntry entry in overrides)
+                        variables[(string)entry.Key] = (string)entry.Value;
+                    var block = new StringBuilder();
+                    foreach (var entry in variables)
+                        block.Append(entry.Key).Append('=').Append(entry.Value).Append('\0');
+                    block.Append('\0');
+                    environment = Marshal.StringToHGlobalUni(block.ToString());
+                }
+                ProcessInformation child;
+                var timer = Stopwatch.StartNew();
+                Check(CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, ExtendedStartupInfo | NoWindow | (probe ? 0x400u : 0u), environment, workingDirectory, ref startup, out child));
+                using (var process = new SafeFileHandle(child.Process, true))
+                using (var thread = new SafeFileHandle(child.Thread, true))
+                {
+                    do
+                    {
+                        if (IsEmpty(job, probe))
+                        {
+                            uint code;
+                            Check(GetExitCodeProcess(process, out code));
+                            return unchecked((int)code);
+                        }
+                        Thread.Sleep(20);
+                    } while (timer.ElapsedMilliseconds < timeoutMilliseconds);
+
+                    CheckJobStatus(TerminateJobObject(job, 1), probe);
+                    timer.Restart();
+                    while (!IsEmpty(job, probe))
+                    {
+                        if (timer.ElapsedMilliseconds >= 5000)
+                        {
+                            string message = "Could not confirm termination of the " + role + " tree: " + executable;
+                            if (probe) throw new UnconfirmedProbeCleanup(message);
+                            throw new InvalidOperationException(message);
+                        }
+                        Thread.Sleep(20);
+                    }
+                    throw new TimeoutException(role + " exceeded " + timeoutMilliseconds + " ms: " + executable);
+                }
+            }
+            finally
+            {
+                if (initialized) DeleteProcThreadAttributeList(attributes);
+                Marshal.FreeHGlobal(attributes);
+                Marshal.FreeHGlobal(handles);
+                Marshal.FreeHGlobal(jobHandle);
+                Marshal.FreeHGlobal(limitBuffer);
+                Marshal.FreeHGlobal(environment);
+            }
+        }
+    }
+}
+'@
+}
+
 if ($ImportSharedHelpersOnly) { return }
 
 Set-StrictMode -Version Latest
@@ -479,229 +759,6 @@ function Invoke-WithSharedActivationLock {
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
-}
-
-function Add-BoundedProcessSupportType {
-    if (([System.Management.Automation.PSTypeName]'CodexInstaller.BoundedProcess').Type) {
-        return
-    }
-
-    Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using Microsoft.Win32.SafeHandles;
-
-namespace CodexInstaller
-{
-    public static class BoundedProcess
-    {
-        // Assign the job at creation: no child can run (or survive interruption)
-        // outside the job between CreateProcess and a later manual assignment.
-        private const int JobList = 0x0002000D;
-        private const int HandleList = 0x00020002;
-        private const uint ExtendedStartupInfo = 0x00080000;
-        private const uint NoWindow = 0x08000000;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecurityAttributes
-        {
-            public int Length;
-            public IntPtr SecurityDescriptor;
-            public int InheritHandle;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StartupInfo
-        {
-            public int Size;
-            public IntPtr Reserved, Desktop, Title;
-            public uint X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute, Flags;
-            public ushort ShowWindow, ReservedSize;
-            public IntPtr ReservedData, Stdin, Stdout, Stderr;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StartupInfoEx
-        {
-            public StartupInfo Info;
-            public IntPtr Attributes;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ProcessInformation
-        {
-            public IntPtr Process, Thread;
-            public uint ProcessId, ThreadId;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BasicAccounting
-        {
-            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
-            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, IntPtr info, uint length);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool QueryInformationJobObject(SafeFileHandle job, int infoClass, out BasicAccounting info, uint length, IntPtr returnLength);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
-        [DllImport("kernel32.dll")]
-        private static extern void DeleteProcThreadAttributeList(IntPtr list);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes sa, uint creation, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern bool CreateProcessW(string executable, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string workingDirectory, ref StartupInfoEx startup, out ProcessInformation process);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
-
-        private static void Check(bool ok)
-        {
-            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-
-        private static void CheckJobStatus(bool ok)
-        {
-            if (!ok)
-                throw new InvalidOperationException("Could not confirm the Codex installer subprocess job state.", new Win32Exception(Marshal.GetLastWin32Error()));
-        }
-
-        private static bool IsEmpty(SafeFileHandle job)
-        {
-            BasicAccounting info;
-            CheckJobStatus(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(BasicAccounting)), IntPtr.Zero));
-            return info.ActiveProcesses == 0;
-        }
-
-        private static void SetAttribute(IntPtr list, int attribute, IntPtr value, int size)
-        {
-            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(attribute), value, new IntPtr(size), IntPtr.Zero, IntPtr.Zero));
-        }
-
-        private static string QuoteArgument(string argument)
-        {
-            // Windows argv rules include backslashes before quotes and before
-            // the closing quote, e.g. for paths that end in a separator.
-            var quoted = new StringBuilder("\"");
-            int slashes = 0;
-            foreach (char c in argument)
-            {
-                if (c == '\\') { ++slashes; continue; }
-                quoted.Append('\\', c == '"' ? 2 * slashes + 1 : slashes);
-                quoted.Append(c);
-                slashes = 0;
-            }
-            return quoted.Append('\\', 2 * slashes).Append('"').ToString();
-        }
-
-        public static int Run(string executable, string[] arguments, string workingDirectory, string output, bool includeStderr, int timeoutMilliseconds)
-        {
-            var sa = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = 1 };
-            using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
-            {
-                Check(!job.IsInvalid);
-                using (var stdout = CreateFileW(output, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero))
-                {
-                    Check(!stdout.IsInvalid);
-                    using (var nul = CreateFileW("NUL", 0xC0000000, 3, ref sa, 3, 0x80, IntPtr.Zero))
-                    {
-                        Check(!nul.IsInvalid);
-                        return RunInJob(job, stdout, nul, executable, arguments, workingDirectory, includeStderr, timeoutMilliseconds);
-                    }
-                }
-            }
-        }
-
-        private static int RunInJob(SafeFileHandle job, SafeFileHandle stdout, SafeFileHandle nul, string executable, string[] arguments, string workingDirectory, bool includeStderr, int timeoutMilliseconds)
-        {
-            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Keep all other limits unset.
-            // A 64-bit OS can also run the 32-bit PowerShell host.
-            int limitsSize = IntPtr.Size == 8 ? 144 : 112;
-            var limits = new byte[limitsSize];
-            limits[17] = 0x20; // BasicLimitInformation.LimitFlags = KILL_ON_JOB_CLOSE (0x2000).
-            IntPtr bytes = IntPtr.Zero;
-            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
-            Check(bytes != IntPtr.Zero);
-            IntPtr attributes = Marshal.AllocHGlobal(bytes);
-            IntPtr handles = IntPtr.Zero;
-            IntPtr jobHandle = IntPtr.Zero;
-            IntPtr limitBuffer = IntPtr.Zero;
-            bool initialized = false;
-            try
-            {
-                limitBuffer = Marshal.AllocHGlobal(limitsSize);
-                Marshal.Copy(limits, 0, limitBuffer, limitsSize);
-                Check(SetInformationJobObject(job, 9, limitBuffer, (uint)limitsSize));
-                Check(InitializeProcThreadAttributeList(attributes, 2, 0, ref bytes));
-                initialized = true;
-                handles = Marshal.AllocHGlobal(2 * IntPtr.Size);
-                jobHandle = Marshal.AllocHGlobal(IntPtr.Size);
-                Marshal.WriteIntPtr(handles, stdout.DangerousGetHandle());
-                Marshal.WriteIntPtr(handles, IntPtr.Size, nul.DangerousGetHandle());
-                Marshal.WriteIntPtr(jobHandle, job.DangerousGetHandle());
-                SetAttribute(attributes, HandleList, handles, 2 * IntPtr.Size);
-                SetAttribute(attributes, JobList, jobHandle, IntPtr.Size);
-
-                var startup = new StartupInfoEx { Attributes = attributes };
-                startup.Info.Size = Marshal.SizeOf(typeof(StartupInfoEx));
-                startup.Info.Flags = 0x100; // STARTF_USESTDHANDLES.
-                startup.Info.Stdin = nul.DangerousGetHandle();
-                startup.Info.Stdout = stdout.DangerousGetHandle();
-                startup.Info.Stderr = includeStderr ? startup.Info.Stdout : startup.Info.Stdin;
-                var command = new StringBuilder(QuoteArgument(executable));
-                foreach (string argument in arguments) command.Append(' ').Append(QuoteArgument(argument));
-
-                ProcessInformation child;
-                var timer = Stopwatch.StartNew();
-                Check(CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, ExtendedStartupInfo | NoWindow, IntPtr.Zero, workingDirectory, ref startup, out child));
-                using (var process = new SafeFileHandle(child.Process, true))
-                using (var thread = new SafeFileHandle(child.Thread, true))
-                {
-                    do
-                    {
-                        if (IsEmpty(job))
-                        {
-                            uint code;
-                            Check(GetExitCodeProcess(process, out code));
-                            return unchecked((int)code);
-                        }
-                        Thread.Sleep(20);
-                    } while (timer.ElapsedMilliseconds < timeoutMilliseconds);
-
-                    CheckJobStatus(TerminateJobObject(job, 1));
-                    timer.Restart();
-                    while (!IsEmpty(job))
-                    {
-                        if (timer.ElapsedMilliseconds >= 5000)
-                            throw new InvalidOperationException("Could not confirm termination of the Codex installer subprocess tree: " + executable);
-                        Thread.Sleep(20);
-                    }
-                    throw new TimeoutException("Codex installer subprocess exceeded " + timeoutMilliseconds + " ms: " + executable);
-                }
-            }
-            finally
-            {
-                if (initialized) DeleteProcThreadAttributeList(attributes);
-                Marshal.FreeHGlobal(attributes);
-                Marshal.FreeHGlobal(handles);
-                Marshal.FreeHGlobal(jobHandle);
-                Marshal.FreeHGlobal(limitBuffer);
-            }
-        }
-    }
-}
-'@
 }
 
 function Invoke-BoundedInstallerProcess {

@@ -90,7 +90,8 @@ fn is_transient(error: &std::io::Error) -> bool {
         Some(code) => {
             !matches!(code, ERROR_ACCESS_DENIED | ERROR_CRC | ERROR_IO_DEVICE | ERROR_FILE_CORRUPT)
         }
-        None => error.kind() == std::io::ErrorKind::Interrupted,
+        None => error.kind() == std::io::ErrorKind::Interrupted
+            || matches!(crate::history_gap::Failure::from_io(error).cause, crate::history_gap::Cause::TransientIo),
     }
 }
 
@@ -101,7 +102,20 @@ pub async fn unreadable_rollout_of_thread(
 ) -> Option<UnreadableRollout> {
     let inventory = crate::ThreadRolloutInventory::scan(codex_home, &[thread_id]).await;
     for path in inventory.named_paths(thread_id) {
-        if let Some(rollout) = unreadable_rollout(path).await {
+        if let Some(mut rollout) = unreadable_rollout(path).await {
+            // No indexed row exists. Only a canonical read can identify the
+            // source revision; the metadata scan deliberately skips bodies.
+            match crate::RolloutRecorder::inspect_records(path, true, |_| {}).await {
+                Ok((_, integrity)) => {
+                    if let Some(gap) = integrity.first_gap {
+                        rollout.cause = format!("{}; {gap}", rollout.cause);
+                    }
+                }
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported) => {
+                    rollout.cause = format!("{}; {error}", rollout.cause);
+                }
+                Err(_) => {}
+            }
             return Some(rollout);
         }
     }
@@ -250,12 +264,19 @@ fn scan_rollout_metadata(
                 Err(error) => {
                     // The caller reports the repairable gap once per rollout; one
                     // missing artifact must not warn per record across a whole corpus.
+                    let error = crate::history_gap::Failure::from_io(&error);
                     tracing::debug!(target: super::LOG_TARGET, path = %rollout_path.display(), %error, "unreadable session metadata payload");
                     // Later session metadata only amends the first, which names the thread.
                     if !accumulator.saw_first_session_meta {
                         payload_error.get_or_insert_with(|| {
                             let named = crate::payload_artifact::named_payload_version(&physical, &reference);
-                            match named.first() {
+                            let object = match error.chunk_hash() {
+                                Some(hash) => named.iter().find(|object| {
+                                    object.path.file_stem().and_then(|s| s.to_str()) == Some(hash.as_str())
+                                }),
+                                None => named.first(),
+                            };
+                            match object {
                                 Some(payload) => format!("{}: {error}", payload.path.display()),
                                 None => error.to_string(),
                             }
@@ -302,9 +323,5 @@ fn is_unknown_record_type(error: &std::io::Error, line: &str) -> bool {
     record
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|record_type| {
-            error
-                .to_string()
-                .contains(&format!("unknown variant `{record_type}`"))
-        })
+        .is_some_and(|record_type| crate::recorder::RolloutRecordDecoder::is_unknown_record_type(error, record_type))
 }

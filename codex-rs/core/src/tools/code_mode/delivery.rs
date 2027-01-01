@@ -68,19 +68,17 @@ pub(super) struct CodeModeDeliveryIntent {
     checked_candidate: bool,
 }
 
-impl super::CodeModePacketAdmission {
-    fn verification_gap_refusal(&mut self, turn_id: &str, gap: String, prior: Option<JsonValue>) -> JsonValue {
-        // Evidence recovery alone does not establish delivery eligibility.
-        // Preserve other diagnostics and exact selectors, not an empty retry.
-        self.retained_answers.remove(turn_id);
-        if let Some(mut refusal) = prior {
-            refusal["verification_gap"] = gap.into();
-            refusal
-        } else {
-            serde_json::json!({"category":DeliveryRefusal::VerificationGap, "reason":gap})
-        }
-    }
+pub(super) enum DeliveryHold {
+    Unsettled,
+    Verification(crate::session::candidate::RuntimeGap),
 }
+
+pub(super) enum DeliveryFailure {
+    Refusal(JsonValue),
+    Held(DeliveryHold, Option<JsonValue>),
+}
+
+pub(super) type DeliveryDecision = Result<Option<ValidatedDelivery>, DeliveryFailure>;
 
 impl CodeModeService {
     pub(in crate::tools) fn record_cell_turn(&self, cell_id: &CellId, turn_id: &str) {
@@ -148,25 +146,35 @@ impl CodeModeService {
     // or followed by edits. Recheck at terminal delivery, including empty retries.
     pub(super) async fn delivery_scope(
         &self,
-        cell_id: &str,
+        response: &RuntimeResponse,
         exec: &super::ExecContext,
-    ) -> Option<Result<crate::session::candidate::DeliveryScope, String>> {
-        if exec.turn.session_source.is_non_root_agent() {
-            return None;
-        }
+    ) -> Option<Result<crate::session::candidate::DeliveryScope, DeliveryHold>> {
         let tracker = {
             let mut admission = self.lock_packets();
-            let cell = admission.metrics_mut(cell_id)?;
+            let cell = admission.metrics_mut(response.cell_id().as_str())?;
             let intent = cell.delivery_intent.as_ref()?;
-            if intent.turn_id != exec.turn.sub_id {
+            // Source text only reserves the intent. An ordinary terminal cell
+            // must not assess the answer or consume its one verification request.
+            if intent.checked_candidate {
+                use codex_code_mode::FunctionCallOutputContentItem::AttributedText;
+                let mut items = response.script_items();
+                if !matches!(items.next(), Some(AttributedText { attribution, .. }) if attribution.checked_answer)
+                    || items.next().is_some()
+                {
+                    cell.delivery_intent = None;
+                    return None;
+                }
+            }
+            if exec.turn.session_source.is_non_root_agent() || intent.turn_id != exec.turn.sub_id {
                 return None;
             }
             if !cell.pending_calls.is_empty() {
-                return Some(Err(NESTED_WORK_UNSETTLED.into()));
+                return Some(Err(DeliveryHold::Unsettled));
             }
             Arc::clone(&intent.tracker)
         };
-        Some(crate::session::candidate::delivery_scope(&exec.session, &exec.turn, &tracker).await)
+        Some(crate::session::candidate::delivery_scope(&exec.session, &exec.turn, &tracker).await
+            .map_err(DeliveryHold::Verification))
     }
 
     pub(super) fn delivery_for_response(
@@ -175,8 +183,8 @@ impl CodeModeService {
         turn: &TurnContext,
         response: &RuntimeResponse,
         command_states: &[JsonValue],
-        scope: Option<Result<crate::session::candidate::DeliveryScope, String>>,
-    ) -> Result<Option<ValidatedDelivery>, JsonValue> {
+        scope: Option<Result<crate::session::candidate::DeliveryScope, DeliveryHold>>,
+    ) -> DeliveryDecision {
         let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id.as_str());
         let Some(metrics) = admission.cells.get_mut(cell_id.as_str()) else {
@@ -217,22 +225,12 @@ impl CodeModeService {
             if !content_items.is_empty() {
                 metrics.delivery_intent = None;
             }
-            return Err(serde_json::json!({"category":category, "cell_id":cell_id.as_str()}));
+            return Err(DeliveryFailure::Refusal(serde_json::json!({"category":category, "cell_id":cell_id.as_str()})));
         }
         // Consume the intent only at the final admission check after rendering.
         let Some(intent) = metrics.delivery_intent.as_ref() else {
             return Ok(None);
         };
-        if intent.checked_candidate {
-            use codex_code_mode::FunctionCallOutputContentItem::AttributedText;
-            let mut items = response.script_items();
-            if !matches!(items.next(), Some(AttributedText { attribution, .. }) if attribution.checked_answer)
-                || items.next().is_some()
-            {
-                metrics.delivery_intent = None;
-                return Ok(None);
-            }
-        }
         let limit = intent.limit.min(metrics.output_budget.unwrap_or(intent.limit));
         let schema = intent.schema.clone();
         drop(admission);
@@ -251,7 +249,7 @@ impl CodeModeService {
         };
         let Some(intent) = metrics.delivery_intent.take() else {
             return if metrics.delivery_retired {
-                Err(serde_json::json!({"category":DeliveryRefusal::TurnChanged}))
+                Err(DeliveryFailure::Refusal(serde_json::json!({"category":DeliveryRefusal::TurnChanged})))
             } else {
                 Ok(None)
             };
@@ -291,17 +289,22 @@ impl CodeModeService {
                     super::receipt_status(&error["category"]) != Some(DeliveryRefusal::EmptyOutput)
                 })
             });
-            return Err(admission.verification_gap_refusal(&turn.sub_id, gap, prior));
+            // A verification hold invalidates empty retries, but the request
+            // itself belongs to the visible refusal, not speculative admission.
+            admission.retained_answers.remove(&turn.sub_id);
+            return Err(DeliveryFailure::Held(gap, prior));
         }
         if let Some(refusal) = primary {
-            return Err(refusal);
+            return Err(DeliveryFailure::Refusal(refusal));
         }
         let Some(mut delivery) = delivery else {
             return Ok(None);
         };
+        let scope = scope.ok().flatten();
         if let Ok(answer) = &mut delivery {
-            answer.scope = scope.as_ref().ok().cloned().flatten();
+            answer.scope = scope.clone();
         }
         resolve_retained_answer(turn, limit, admission, intent, recovery, scope, delivery)
+            .map_err(DeliveryFailure::Refusal)
     }
 }

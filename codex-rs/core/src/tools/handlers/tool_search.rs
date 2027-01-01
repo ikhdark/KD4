@@ -20,7 +20,6 @@ use codex_tools::ToolSpec;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio_util::task::AbortOnDropHandle;
 
 mod activation;
 mod compact_definition;
@@ -28,6 +27,7 @@ mod explicit_names;
 mod handler_cache;
 mod index;
 mod query;
+mod reasons;
 mod result_budget;
 mod result_cache;
 pub(crate) mod spec;
@@ -45,6 +45,7 @@ use index::tool_search_info_diversity_count;
 use query::MAX_TOOL_SEARCH_LIMIT;
 use query::ToolSearchQueryKey;
 use query::normalize_tool_search_query;
+use reasons::SearchReason;
 use result_cache::MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES;
 use result_cache::MAX_TOOL_SEARCH_RESULT_CACHE;
 use result_cache::ToolSearchReuseKey;
@@ -232,7 +233,7 @@ impl ToolSearchHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
-            session: _,
+            session,
             payload,
             step_context,
             cancellation_token,
@@ -255,19 +256,10 @@ impl ToolSearchHandler {
         }
         // Reject invalid requests before scheduling CPU work. The shared index
         // and cache stay off the async worker even when a search is contended.
-        let handler = self.clone();
-        let span = tracing::Span::current();
-        let mut search = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            span.in_scope(|| handler.search_resolved(key))
-        }));
-        let result = tokio::select! {
+        let (handler, result) = tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
-                return Err(cancelled());
-            }
-            result = &mut search => result.map_err(|error| {
-                FunctionCallError::Fatal(format!("tool search task failed: {error}"))
-            })??,
+            _ = cancellation_token.cancelled() => return Err(cancelled()),
+            result = self.search_current(&step_context, &session.services.tool_search_handler_cache, key) => result?,
         };
         if cancellation_token.is_cancelled() {
             return Err(cancelled());
@@ -284,7 +276,8 @@ impl ToolSearchHandler {
             .flat_map(LoadableToolSpec::callable_tool_names)
             .collect::<HashSet<_>>();
         Ok(boxed_tool_output(ToolSearchOutput {
-            search_complete: self.search_complete(&result),
+            search_complete: handler.search_complete(&result),
+            reason_codes: handler.reason_codes(&result),
             tools: result.serialized_tools.clone(),
             omitted_result_count: result.omitted_result_count,
             activated_omitted_tools: result
@@ -337,7 +330,14 @@ impl ToolSearchHandler {
                     (bytes <= 1024).then(|| format!("source:{scope}"))
                 })
                 .collect::<Vec<_>>();
-            return Err(FunctionCallError::RespondToModel(source_scope_unknown(key.source.as_deref().unwrap_or_default(), alternatives.join(", "), scopes.len() - alternatives.len())));
+            return Err(self.discovery_failure(
+                SearchReason::UnknownSource,
+                source_scope_unknown(
+                    key.source.as_deref().unwrap_or_default(),
+                    alternatives.join(", "),
+                    scopes.len() - alternatives.len(),
+                ),
+            ));
         }
         let query = self.search_index.query_terms(&key.query, &self.exact_name_index);
         let query_terms = &query.tokens;
@@ -388,7 +388,10 @@ impl ToolSearchHandler {
                     .unwrap_or(SEARCH_BY_CAPABILITY_TERMS),
                 (Some(_), _) => SEARCH_BY_CAPABILITY_TERMS,
             };
-            return Err(FunctionCallError::RespondToModel(exact_tool_names_unknown(missing_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "), guidance)));
+            return Err(self.discovery_failure(
+                SearchReason::UnmatchedIdentifier,
+                exact_tool_names_unknown(missing_names.join(", "), guidance),
+            ));
         }
         if self.search_infos.is_empty() {
             return Ok(self.finish_search(key, ToolSearchResult {

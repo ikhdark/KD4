@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::BoundSearch;
+use crate::unified_exec::process_manager::checkout_build;
 
 pub(crate) use end_publication::EndAppendObservation;
 pub(crate) use end_publication::EndPublication;
@@ -96,6 +97,8 @@ struct CommandCompletionReceipt {
 #[derive(Default)]
 struct CommandProcessState {
     running: HashMap<u32, RunningCommand>,
+    builds: HashMap<CommandExecutionId, checkout_build::Registration>,
+    latest_builds: Option<Arc<checkout_build::Activity>>,
     pending_by_execution_id: HashMap<CommandExecutionId, PendingCommandCompletion>,
     completion_receipts: HashMap<CommandExecutionId, CommandCompletionReceipt>,
     completion_receipt_order: VecDeque<CommandExecutionId>,
@@ -315,6 +318,7 @@ impl CommandExecutionLedger {
         incarnation: uuid::Uuid,
         search_scope: Option<Arc<BoundSearch>>,
         end_publication: EndPublicationReceipt,
+        build: Option<checkout_build::Registration>,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
         debug_assert_command_execution_invariants(&state);
@@ -339,6 +343,12 @@ impl CommandExecutionLedger {
             .process
             .completion_receipt_order
             .retain(|id| retained.contains(id));
+        if let Some(build) = build {
+            // Keep the last observation available while this ledger lives, not
+            // the command, its log, a session reference or a control handle.
+            state.process.latest_builds = Some(Arc::clone(&build.activity));
+            state.process.builds.insert(execution_id, build);
+        }
         state.process.running.insert(
             process_id,
             RunningCommand {
@@ -638,6 +648,9 @@ fn insert_completion_receipt(
     process_id: u32,
     command: RunningCommand,
 ) {
+    // Not at the exit of the root: the stop of its tree is confirmed only afterwards, and
+    // other sessions would be told for good that nobody knows whether the build goes on.
+    state.process.builds.remove(&execution_id);
     if state
         .process
         .completion_receipts

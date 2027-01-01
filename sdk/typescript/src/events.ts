@@ -152,15 +152,13 @@ export type ThreadError = {
   message: string;
   code?: string;
   phase?: string;
+  codex_error_info?: string | Record<string, unknown>;
+  /** Applies to the interrupted generation; absence does not authorize replay. */
+  replay_disposition?: "doNotReplayOutcomeUnknown";
 };
 
 /** Stream error; older exec also sent the nonfatal item_tracking_limit warning here. */
-export type ThreadErrorEvent = {
-  type: "error";
-  message: string;
-  code?: string;
-  phase?: string;
-};
+export type ThreadErrorEvent = ThreadError & { type: "error" };
 
 /** Additive event from a producer newer than the SDK. Its wire payload is preserved. */
 export type UnknownThreadEvent = {

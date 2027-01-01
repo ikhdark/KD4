@@ -152,6 +152,7 @@ pub(in crate::session::turn) async fn relieve_refused_request(
             if matches!(err, CodexErr::TurnAborted) {
                 return Err(err);
             }
+            state.defer_input_after(&err);
             sess.report_turn_codex_error(turn_context, &err).await;
             return Ok(RefusedRequestRelief::EndTurn);
         }
@@ -229,7 +230,10 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
         Err(err @ CodexErr::TurnAborted) => return Err(err),
         Err(err) => {
             info!(target: LOG_TARGET, "Compaction after a refused early checkpoint failed: {err:#}");
-            sess.report_turn_codex_error(turn_context, &refusal).await;
+            state.defer_input_after(&err);
+            // The refusal explains the turn, but must not hide that nothing may be sent again.
+            let reported = if err.is_outcome_unknown() { &err } else { &refusal };
+            sess.report_turn_codex_error(turn_context, reported).await;
             return Ok(RefusedRequestRelief::EndTurn);
         }
     }

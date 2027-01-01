@@ -107,14 +107,14 @@ _sign-codex-release-preflight:
 _publish-codex-release-preflight:
     if ([string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_CERTIFICATE_IDENTITY) -or [string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_OIDC_ISSUER)) { throw "Set CODEX_RELEASE_CERTIFICATE_IDENTITY and CODEX_RELEASE_OIDC_ISSUER to the authorized Sigstore identity" }; if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh is required" }
 
-# Dot-prefixed files in a release dir are packager state (publication locks), not assets.
+# Sign only the verified package pair, provenance and checksums.
 [no-cd]
 sign-codex-release version: _sign-codex-release-preflight (prepare-codex-release version)
-    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])"); $unsignedAssets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' }); if (!$unsignedAssets.Count) { throw 'No prepared release assets to sign' }; foreach ($asset in $unsignedAssets) { cosign sign-blob --yes --bundle "$($asset.FullName).sigstore.json" $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "cosign failed for $($asset.Name)" } }
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\release_inventory.py") sign $args[1]; exit $LASTEXITCODE
 
 [no-cd]
 publish-codex-release version: _publish-codex-release-preflight (sign-codex-release version)
-    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])"); $tag = "rust-v$($args[1])"; $unsignedAssets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' }); if (!$unsignedAssets.Count) { throw 'No prepared release assets to publish' }; $assets = @(foreach ($asset in $unsignedAssets) { $bundle = "$($asset.FullName).sigstore.json"; cosign verify-blob --bundle $bundle --certificate-identity $env:CODEX_RELEASE_CERTIFICATE_IDENTITY --certificate-oidc-issuer $env:CODEX_RELEASE_OIDC_ISSUER $asset.FullName | Out-Host; if ($LASTEXITCODE -ne 0) { throw "Sigstore verification failed for $($asset.Name)" }; $asset.FullName; $bundle }); gh release create $tag @assets --repo ikhdark/KD4 --verify-tag --title $tag; if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }; $expected = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object); $actual = @(gh release view $tag --repo ikhdark/KD4 --json assets --jq '.assets[].name'); if ($LASTEXITCODE -ne 0) { throw "gh release view failed; published release inventory is unverified" }; if (Compare-Object $expected $actual -CaseSensitive) { throw "Published release inventory does not match the prepared assets" }
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\release_inventory.py") publish $args[1]; exit $LASTEXITCODE
 
 # Use "--" instead of a lane name to select it from the Cargo command.
 cargo-lane lane *args:
@@ -147,9 +147,9 @@ clippy-lane package *args:
 sdk-ts-check:
     pnpm --dir $env:KD4_JUST_ROOT --filter @openai/codex-sdk run typecheck
 
-# Lint the Python SDK.
+# Lint the Python SDK. --frozen: the locked runtime wheels are local builds that only some checkouts have.
 sdk-python-check:
-    $env:UV_PROJECT_ENVIRONMENT = (Join-Path $env:KD4_JUST_ROOT ".cache/sdk-python-check"); uv sync --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --group dev --no-install-package openai-codex-cli-bin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --no-sync ruff check .; exit $LASTEXITCODE
+    $env:UV_PROJECT_ENVIRONMENT = (Join-Path $env:KD4_JUST_ROOT ".cache/sdk-python-check"); uv sync --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --group dev --frozen --no-install-package openai-codex-cli-bin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --no-sync ruff check .; exit $LASTEXITCODE
 
 # Check the codex-cli npm wrapper entrypoint for syntax errors.
 [no-cd]

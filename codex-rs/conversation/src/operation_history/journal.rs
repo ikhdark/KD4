@@ -171,7 +171,7 @@ impl OperationAttempts {
         };
         for position in matching {
             let origin = archive.attempts.get(position);
-            let Some(revision) = origin.input_revision.as_deref() else {
+            let Some(revision) = origin.recovery_revision() else {
                 unreachable!("indexed effective input");
             };
             index.remove_unresolved_effect(origin, revision, position);
@@ -195,7 +195,7 @@ impl OperationAttempts {
         let index = previous.0.index(&attempt.operation);
         let input = index.by_input.get(revision).and_then(|shard| shard.get(revision));
         let state = index.matching_state(revision, attempt);
-        let pending = index.unresolved_effect(revision, attempt);
+        let pending = index.unresolved_effect(revision, attempt, &previous.0.attempts);
         attempt.advisory(Some(&previous.0.attempts), input, state, pending)
     }
 }
@@ -275,16 +275,32 @@ impl AttemptIndex {
             .get(&attempt.observed_state_revision)
     }
 
-    fn unresolved_effect(&self, revision: &str, attempt: &OperationAttempt) -> Option<usize> {
+    fn unresolved_effect(
+        &self,
+        exact: &str,
+        attempt: &OperationAttempt,
+        attempts: &AttemptPages,
+    ) -> Option<usize> {
         if !attempt.effective_input_known || attempt.observation_only {
             return None;
         }
-        self.unresolved_effects
-            .get(&(&attempt.thread_id, revision))?
-            .get(&attempt.thread_id)?
-            .get(revision)?
-            .last()
+        let positions = |revision: &str| {
+            self.unresolved_effects
+                .get(&(&attempt.thread_id, revision))?
+                .get(&attempt.thread_id)?
+                .get(revision)
+        };
+        let Some(native) = attempt.native_recovery_revision.as_deref() else {
+            return positions(exact)?.last().copied();
+        };
+        // Older records have only their exact revision. A newer retry-safe
+        // failure must not hide any still-live or unknown-effect owner.
+        std::iter::once(native)
+            .chain((native != exact).then_some(exact))
+            .filter_map(positions)
+            .flatten()
             .copied()
+            .max_by_key(|&position| (!attempts.get(position).permits_declared_repeat(attempt), position))
     }
 
     fn unresolved_effect_positions(&self) -> impl Iterator<Item = usize> + '_ {
@@ -331,7 +347,9 @@ impl AttemptIndex {
                 state.unsuccessful += 1;
                 state.latest_unsuccessful = Some(position);
             }
-            if attempt.requires_owner_recovery() {
+            if attempt.requires_owner_recovery()
+                && let Some(revision) = attempt.recovery_revision()
+            {
                 self.unresolved_effects
                     .get_mut(&(&attempt.thread_id, revision))
                     .entry(attempt.thread_id.clone())
@@ -358,6 +376,10 @@ struct AttemptStateHistory {
 }
 
 impl OperationAttempt {
+    fn recovery_revision(&self) -> Option<&str> {
+        self.native_recovery_revision.as_deref().or(self.input_revision.as_deref())
+    }
+
     fn advisory(
         &self,
         attempts: Option<&AttemptPages>,
@@ -366,9 +388,8 @@ impl OperationAttempt {
         pending_recovery: Option<usize>,
     ) -> OperationAttemptAdvisory {
         let recovery_required = pending_recovery.is_some();
-        // All these records have the same exact strategy and parameters. Surface
-        // its latest relevant failure and occurrence count, not an ever-growing
-        // transcript. Every instance remains in the ledger.
+        // Counts remain exact-input diagnostics. The unresolved owner may have
+        // used different collection options and keeps its original revision.
         let same_state_failure = state.and_then(|state| state.latest_unsuccessful);
         let last_failure = pending_recovery.or(same_state_failure)
             .or_else(|| input.and_then(|input| input.latest_unsuccessful))

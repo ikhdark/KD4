@@ -30,7 +30,6 @@ use std::path::PathBuf;
 
 use super::build::Build;
 use super::copies::copies;
-use super::edit::WEB;
 use super::launch::Code;
 use super::launch::Ends;
 use super::launch::Files;
@@ -116,7 +115,7 @@ impl Reader<'_> {
             return;
         }
         if is_browser(tool) {
-            return self.launch.visits.extend(Visit::by_browser(args));
+            return self.launch.visits.extend(Visit::by_browser(args, self.folder));
         }
         match command.class {
             CommandClass::Utility if is_network_client(tool) => {
@@ -244,8 +243,9 @@ impl Reader<'_> {
         }
         self.files(command, &loaded, loaded.serves);
         // What a linter, compiler or bundler is given, it only reads. A browser runs what it is given.
-        if (loaded.loads_unnamed || runs_pages) && loaded.tool.is_none() && !loaded.is_only_loaded {
-            let endings = if runs_pages { WEB } else { language_endings(language) };
+        // A browser's pages are attributed after the response, never by a filename in the client source.
+        if loaded.loads_unnamed && !runs_pages && loaded.tool.is_none() && !loaded.is_only_loaded {
+            let endings = language_endings(language);
             let own = loaded.entry.as_deref().and_then(Path::parent).unwrap_or(self.folder);
             let given = command.argv[1..].iter().map(|arg| self.folder.join(arg)).filter(|path| path.is_dir());
             let folders = [self.folder.to_path_buf(), own.to_path_buf()].into_iter().chain(given).collect::<Vec<_>>();
@@ -269,7 +269,8 @@ impl Reader<'_> {
             folders.insert(file_key(self.folder));
         }
         let built = if only_entry { Vec::new() } else { built_parts(&loaded.files) };
-        self.push(command, Code::Files(Files { entry, files, folders, built, serves }));
+        let missing = if only_entry { BTreeSet::new() } else { keys(&loaded.missing) };
+        self.push(command, Code::Files(Files { entry, files, folders, missing, built, serves, browser_page: false }));
     }
 }
 

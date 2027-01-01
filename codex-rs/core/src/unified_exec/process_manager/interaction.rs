@@ -236,7 +236,9 @@ impl UnifiedExecProcessManager {
 
         // The write still used the full bounded delivery deadline. Do not
         // wait for a response after delivery when the caller will send EOF.
-        let (deadline, collection_bound) = if request.acknowledge_only {
+        let (deadline, collection_bound) = if request.acknowledge_only
+            || process.shutdown_status() == Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain)
+        {
             let now = Instant::now();
             (now, Some(now))
         } else {

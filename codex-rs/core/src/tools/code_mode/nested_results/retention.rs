@@ -20,6 +20,7 @@ use super::preview::bounded_failed_nested_text;
 use super::super::ExecContext;
 use super::super::operation_evidence;
 use super::super::packet_admission::InlineResult;
+use super::super::runtime_response::operation_status::Operation;
 use crate::tool_history::SourceDependencyV1;
 use crate::tools::command_output_artifact::byte_recovery_recipe;
 
@@ -79,6 +80,11 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         return;
     };
     let summary_keys: &[&str] = match (entry["failed"].as_bool(), entry["tool_name"].as_str()) {
+        (Some(false), Some(UPDATE_PLAN_TOOL_NAME))
+            if entry["operation"]["revision"].is_string() =>
+        {
+            &["effect", "revision"]
+        }
         (Some(false), Some("apply_patch"))
             if result["success"] == true && result["changes_exact"] == true
                 && result["outcome"] == codex_code_mode::PatchOutcome::Committed.as_str() && result["operation_id"].is_string()
@@ -141,6 +147,13 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         .iter()
         .filter_map(|key| result.get(*key).map(|value| ((*key).to_string(), value.clone())))
         .collect();
+    if entry["tool_name"] == UPDATE_PLAN_TOOL_NAME
+        && let Some(JsonValue::Object(printed)) = codex_code_mode::model_visible_tool_result(
+            &ToolName::plain(UPDATE_PLAN_TOOL_NAME), result,
+        )
+    {
+        summary = printed;
+    }
     if entry["tool_name"] == "apply_patch" {
         summary.insert("do_not_replay".into(), true.into());
         summary.insert("review".into(), "unverified".into());
@@ -293,16 +306,17 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
     // Oversized failures need the original structured envelope, not a
     // producer artifact that may contain only stdout or a different view.
     let mut recovery_artifact = retained_artifact.filter(|_| !(nested_failed && oversized));
+    let operation = Operation::capture(native_name, dispatch_state, &result_value, nested_failed);
     let inline_recovery = recovery_artifact.is_none() && !needs_source_pin
         && exec.session.services.code_mode_service.try_record_inline_packet_recovery(
             cell_id,
             packet_ordinal,
             InlineResult::Script { value: &mut result_value, bytes: result_bytes },
-            || serde_json::json!({
+            || operation.attach(serde_json::json!({
                 "call_id":nested_call_id, "tool_name":tool_name.to_string(),
                 "native_artifact_read":native_read_without_hooks,
                 "failed":nested_failed, "outcome":{"result":null},
-            }),
+            })),
         );
     let defer_retention = recovery_artifact.is_none() && !inline_recovery;
     // Publish the capability before handing storage to an independent owner.
@@ -341,10 +355,10 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
     });
     if let Some(id) = pending_id {
         exec.session.services.code_mode_service.record_packet_recovery(cell_id, packet_ordinal,
-            serde_json::json!({"call_id":nested_call_id,"tool_name":tool_name.to_string(),
+            operation.attach(serde_json::json!({"call_id":nested_call_id,"tool_name":tool_name.to_string(),
                 "outcome":pending_reference(
                     Some(&id), result_bytes as u64, RecoveryView::Packet,
-                )}));
+                )})));
     }
     let result_value = Arc::new(result_value);
     let retention = (!inline_recovery || source_parent.is_some()).then(|| {
@@ -381,7 +395,7 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
                         "failed":nested_failed,
                         "outcome":recovery});
                 settle_packet_recovery(
-                    &exec, &cell_id, packet_ordinal, settlement, dispatch_aborted,
+                    &exec, &cell_id, packet_ordinal, operation.attach(settlement), dispatch_aborted,
                 );
             }
             if let Some(parent_call_id) = source_parent {
@@ -426,9 +440,10 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
     message: &str,
 ) -> Option<FailedDispatchRetention> {
     let super::super::operation_evidence::CallIdentity {
-        exec, cell_id, call_id: nested_call_id, tool_name, ..
+        exec, cell_id, call_id: nested_call_id, tool_name, native_name, ..
     } = identity;
     let dispatch_aborted = dispatch.is_aborted();
+    let operation = Operation::capture(native_name, dispatch, &result, true);
     let canonical = codex_tools::CanonicalToolResult::json_bytes(&result);
     let service = &exec.session.services.code_mode_service;
     let result_bytes = usize::try_from(canonical.exact_bytes).unwrap_or(usize::MAX);
@@ -442,10 +457,10 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
         && refusal == Some((ToolFailureCode::Failed, ToolExecutionState::Completed))
         && failure["live_operations"].as_array().is_some_and(Vec::is_empty);
     let exact_recovery_for_compact_display = syntax_refusal || settled_plan_refusal;
-    let inline = || serde_json::json!({
+    let inline = || operation.attach(serde_json::json!({
         "call_id":nested_call_id, "tool_name":tool_name.to_string(),
         "failed":true, "outcome":{"result":result.as_ref()},
-    });
+    }));
     // A compact script error does not carry the exact structured receipt.
     // Use the existing full-result owner rather than substituting the summary
     // for this failure in the recovery directory.
@@ -470,10 +485,10 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
         serde_json::json!({"result_retained":true, "failed":true, "call_id":nested_call_id,
             "outcome": pending_reference(Some(&artifact_id), bytes, RecoveryView::Transport)})
     });
-    service.record_packet_recovery(cell_id, packet_ordinal, serde_json::json!({
+    service.record_packet_recovery(cell_id, packet_ordinal, operation.attach(serde_json::json!({
         "call_id":nested_call_id, "tool_name":tool_name.to_string(), "failed":true,
         "outcome":pending_reference(Some(&artifact_id), bytes, RecoveryView::Packet),
-    }));
+    })));
     let nested_call_id = nested_call_id.to_owned();
     let tool_name = tool_name.to_string();
     let (retained_output, output_truncated, _) = bounded_failed_nested_text(message);
@@ -492,10 +507,10 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
         } else if exact_recovery_for_compact_display
             && retention_exec.session.services.code_mode_service.try_record_inline_packet_recovery(
                 &retention_cell, packet_ordinal, InlineResult::Canonical { bytes: result_bytes },
-                || retained_settlement(serde_json::json!({
+                || operation.attach(retained_settlement(serde_json::json!({
                     "call_id":nested_call_id, "tool_name":tool_name,
                     "failed":true, "outcome":{"result":result.as_ref()},
-                }), dispatch_aborted),
+                }), dispatch_aborted)),
             )
         {
             return;
@@ -505,7 +520,7 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
         let settlement = serde_json::json!({"call_id":nested_call_id, "tool_name":tool_name,
             "failed":true, "outcome":outcome});
         settle_packet_recovery(
-            &retention_exec, &retention_cell, packet_ordinal, settlement, dispatch_aborted,
+            &retention_exec, &retention_cell, packet_ordinal, operation.attach(settlement), dispatch_aborted,
         );
     };
     Some(FailedDispatchRetention {

@@ -1,5 +1,6 @@
 //! Seal the bound attempt's receipt with its owned evidence and any unexercised changes.
 mod correction;
+mod handoff;
 mod sources;
 
 use std::collections::BTreeSet;
@@ -36,8 +37,6 @@ use super::projection::receipt_projection_json_pointers;
 use super::super::*;
 
 const SEALED_AS_SUBMITTED: &str = "Sealed as submitted; read it back with result_recovery.";
-const UNLISTED_CHANGES_RISK: &str =
-    "Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.";
 const RECONCILE_CRITERION: &str = concat!(
     "Use agent_task/get with both IDs omitted to read your active task. ",
     "Submit one criterion_results entry per effective criterion in the assignment and current attempt amendment. ",
@@ -61,6 +60,7 @@ pub(super) async fn handle_submit_agent_receipt(
         session,
         step_context,
         tracker,
+        call_id,
         payload,
         cancellation_token,
         ..
@@ -113,62 +113,20 @@ pub(super) async fn handle_submit_agent_receipt(
         None
     };
     // Same order as patch publication: workspace lease, then SQLite writer.
-    // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
-    let _handoff_lease = if !task.assignment.write_scope.is_empty() {
-        let primary = crate::tools::handlers::wait_for_observed_tool_environment(
-            &step_context.environments, &cancellation_token,
-        ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
-        Some(tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("receipt cancelled before handoff capture".into())),
-            // Nothing was written, and a busy workspace does not establish that this
-            // turn cannot proceed. The worker decides whether and when to submit again.
-            result = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(primary.native_cwd()) =>
-                result.map_err(|busy| FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
-                    codex_protocol::tool_failure::ToolFailureCode::RetryableFailure,
-                    super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!("no receipt was sealed. {busy}")),
-                )))?,
-        })
-    } else { None };
-    // A patch can finish while we wait for the workspace. Read its ledger
-    // under the same lease that protects the dispatch-to-handoff comparison.
-    draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
-    if draft.host_written_paths.is_none()
-        && draft.status != AgentStatusClaim::Completed
-        && draft.declared_changes.is_empty()
-        && !task.assignment.write_scope.is_empty()
-    {
-        draft.risks.push(UNLISTED_CHANGES_RISK.into());
-    }
-    // The store validates declarations at the seal. Don't open worker-supplied paths
-    // before then: prefer the host ledger, and confine any fallback to this assignment.
-    let fallback = if draft.host_written_paths.is_none()
-        && !draft.declared_changes.is_empty()
-        && !task.assignment.write_scope.is_empty()
-    {
-        let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
-            .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
-        let names = draft.declared_changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
-        tokio::task::spawn_blocking(move || {
-            let root = std::path::Path::new(&owner.repo_root);
-            names.into_iter()
-                .filter_map(|name| codex_agent_task_store::normalize_repo_path(root, &name).ok())
-                .filter(|name| owner.assignment.write_scope.iter().any(|scope| scope.covers_path(name)))
-                .collect::<Vec<_>>()
-        }).await.unwrap_or_default()
+    let handoff_lease = if task.assignment.write_scope.is_empty() {
+        None
     } else {
-        Vec::new()
-    };
-    let changed = draft.host_written_paths.as_ref().unwrap_or(&fallback);
-    if !changed.is_empty() {
-        let (uncovered, layouts) = crate::session::candidate::worker_handoff(
-            &session, &turn, &tracker, &task, changed,
-        ).await;
+        let handoff = handoff::Handoff {
+            session: &session, step: &step_context, tracker: &tracker, store: &store, task: &task,
+            draft: &draft, call_id: &call_id, cancellation: &cancellation_token,
+        };
+        let (lease, (uncovered, layouts)) = handoff.admit().await?;
         draft.host_layouts = layouts;
         if let Some(files) = uncovered {
             draft.risks.push(files.record());
         }
-    }
+        Some(lease)
+    };
     if draft.needs_report_reads(&task.assignment, task.current_attempt.amendment.as_ref()) {
         let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
             .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
@@ -176,12 +134,14 @@ pub(super) async fn handle_submit_agent_receipt(
             &session, &step_context, &task, &owner.repo_root, &draft, &arguments,
         )).await.ok_or_else(admission_cancelled)??);
     }
+    if let Some(lease) = &handoff_lease {
+        lease.set_phase(crate::scoped_workspace_gate::OperationPhase::HandoffSeal);
+    }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
         .map_err(|error| receipt_store_error(error, binding.assignment_id, binding.attempt_id))?;
     turn.extension_data.remove::<correction::Pending>();
-    coordinator.forget_attempt_writes(binding.attempt_id);
     turn.extension_data
         .insert(crate::agent::task_coordinator::AuthoredReceiptSealed {
             handoff: receipt_handoff(&receipt),
@@ -323,7 +283,6 @@ impl SubmitAgentReceiptArgs {
             blockers: self.blockers,
             risks: self.risks,
             next_action: self.next_action,
-            host_written_paths: None,
             host_layouts: Default::default(),
         })
     }

@@ -139,7 +139,7 @@ pub(super) async fn insert_attempt(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt: &Attempt,
 ) -> StoreResult<()> {
-    sqlx::query("INSERT INTO attempts (attempt_id, assignment_id, ordinal, amendment_json, state, created_at, sealed_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO attempts (attempt_id, assignment_id, ordinal, amendment_json, state, created_at, sealed_at, patch_ledger_json) VALUES (?, ?, ?, ?, ?, ?, ?, '{}')")
         .bind(attempt.attempt_id.to_string())
         .bind(attempt.assignment_id.to_string())
         .bind(i64::from(attempt.ordinal))

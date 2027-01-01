@@ -1,10 +1,12 @@
 //! Owns where a launch finds copies of the edited files, such as those of a project that was staged in
 //! a temporary folder before it is served or built there.
 
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::edit::Edit;
 use super::edit::WEB;
 use super::names::file_key;
 use super::names::has_ending;
@@ -15,7 +17,30 @@ const MAX_DEPTH: usize = 8;
 const SKIPPED: &[&str] = &["node_modules", ".git", "target", ".next", ".venv", "__pycache__"];
 
 /// By the key of the edited file. Its staged copy was current when read.
-pub(super) type Copies = BTreeMap<String, Vec<PathBuf>>;
+pub(super) type Copies = BTreeMap<String, Vec<Staged>>;
+
+/// A match is for these exact source and artifact bytes, not all future versions at either path.
+#[derive(Clone)]
+pub(super) struct Staged {
+    path: PathBuf,
+    source: String,
+    artifact: String,
+}
+
+impl Staged {
+    pub(super) fn of(&self, edit: &Edit) -> Option<Edit> {
+        edit.matches(&self.source).then(|| edit.copied_to(&self.path).left_as(Some(self.artifact.clone())))
+    }
+
+    pub(super) fn whole(&self, edit: &Edit) -> Option<Edit> {
+        let whole = Edit::of_file(self.path.clone(), None);
+        (edit.matches(&self.source) && whole.matches(&self.artifact)).then_some(whole)
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
 
 fn name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()
@@ -53,8 +78,11 @@ pub(super) fn copies<'a>(edited: &[PathBuf], places: impl IntoIterator<Item = &'
                 let Ok(content) = std::fs::read(&path) else { continue };
                 for original in candidates {
                     let Ok(source) = std::fs::read(original) else { continue };
-                    if is_copy(original, &source, &path, &content) {
-                        found.entry(file_key(original)).or_default().push(path.clone());
+                    if source == content {
+                        let source = hash(&source);
+                        found.entry(file_key(original)).or_default().push(Staged {
+                            path: path.clone(), artifact: source.clone(), source,
+                        });
                     }
                 }
             }
@@ -63,24 +91,9 @@ pub(super) fn copies<'a>(edited: &[PathBuf], places: impl IntoIterator<Item = &'
     found
 }
 
-/// An old copy can differ in just the edited line. Only accept a near match written since the edit.
-fn is_copy(original: &Path, source: &[u8], copy: &Path, content: &[u8]) -> bool {
-    if source == content {
-        return true;
-    }
-    let modified = |file: &Path| file.metadata().ok()?.modified().ok();
-    if !matches!((modified(original), modified(copy)), (Some(edit), Some(staged)) if edit <= staged) {
-        return false;
-    }
-    let (Ok(source), Ok(content)) = (std::str::from_utf8(source), std::str::from_utf8(content)) else { return false };
-    let lines = source.lines().count().max(content.lines().count());
-    let same = source.lines().zip(content.lines()).filter(|(a, b)| a == b).count();
-    lines > 0 && same * 10 >= lines * 9
-}
-
 /// Web files written by the command that actually contain the edited code, for example a script
 /// embedded into a generated page. Merely reading one file and writing another is not enough.
-pub(super) fn wholes(edited: &[PathBuf], changed: &[PathBuf]) -> Vec<(String, PathBuf)> {
+pub(super) fn wholes(edited: &[PathBuf], changed: &[PathBuf]) -> Vec<(String, Staged)> {
     let mut found = Vec::new();
     let web = |file: &&PathBuf| has_ending(file, WEB);
     let outputs = changed.iter().filter(web).collect::<Vec<_>>();
@@ -98,35 +111,20 @@ pub(super) fn wholes(edited: &[PathBuf], changed: &[PathBuf]) -> Vec<(String, Pa
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(output) else { continue };
-            // A staging command can also report the copy as a changed file. Do not weaken
-            // the copy threshold just because the command named its destination.
-            let included = if name(original) == name(output) {
-                is_copy(original, source.as_bytes(), output, content.as_bytes())
-            } else {
-                content.contains(source.trim()) || contains_most(&source, &content)
-            };
+            // An inline script is executable; comments, data blocks and unordered matching
+            // lines elsewhere in a generated page do not stand for the original code.
+            let included = content == source || name(original) != name(output)
+                && has_ending(output, &["htm", "html"])
+                && !has_ending(original, &["htm", "html"])
+                && super::page::scripts(&content).into_iter().any(|script| {
+                    matches!(script, super::page::Script::Inline(body) if body.trim() == source.trim() && body.contains(source.as_str()))
+                });
             if included {
-                found.push((key.clone(), (*output).clone()));
+                found.push((key.clone(), Staged {
+                    path: (*output).clone(), source: hash(source.as_bytes()), artifact: hash(content.as_bytes()),
+                }));
             }
         }
     }
     found
-}
-
-fn contains_most(source: &str, content: &str) -> bool {
-    // Repeated lines count at most as often as they occur in the output.
-    let mut counts = BTreeMap::<&str, usize>::new();
-    for line in content.lines().map(str::trim) {
-        *counts.entry(line).or_default() += 1;
-    }
-    let mut total = 0;
-    let mut matches = 0;
-    for line in source.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        total += 1;
-        if let Some(left) = counts.get_mut(line).filter(|left| **left > 0) {
-            *left -= 1;
-            matches += 1;
-        }
-    }
-    matches * 2 > total
 }

@@ -17,7 +17,6 @@ type DependencyReceipt = (Attempt, Option<(AgentReceipt, String)>);
 #[derive(Default)]
 pub(super) struct DependencyObservation {
     assignments: HashMap<AssignmentId, Arc<Assignment>>,
-    bound_repositories: HashMap<AssignmentId, Option<String>>,
     receipts: HashMap<AssignmentId, Arc<DependencyReceipt>>,
     pub(super) sources: source_inspection::SourceObservation,
 }
@@ -25,7 +24,7 @@ pub(super) struct DependencyObservation {
 async fn dependency_reaches_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     start: AssignmentId,
-    target: AssignmentId,
+    target: &Assignment,
     cache: &mut DependencyGraphCache,
 ) -> StoreResult<bool> {
     // For top-level checks the target is fixed. For all subsequent checks the
@@ -52,9 +51,10 @@ async fn dependency_reaches_tx(
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 let json = sqlx::query_scalar::<_, String>(
-                    "SELECT body_json FROM assignments WHERE assignment_id = ?",
+                    "SELECT body_json FROM assignments WHERE assignment_id = ? AND root_session_id = ?",
                 )
                 .bind(next.to_string())
+                .bind(&target.root_session_id)
                 .fetch_optional(&mut **transaction)
                 .await?;
                 let dependencies = match json {
@@ -64,7 +64,7 @@ async fn dependency_reaches_tx(
                 entry.insert(dependencies)
             }
         };
-        if dependencies.contains(&target) {
+        if dependencies.contains(&target.assignment_id) {
             return Ok(true);
         }
         pending.push((next, true));
@@ -87,14 +87,12 @@ pub(super) struct DependencyRechecks {
 
 pub(super) async fn validate_dependencies_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    candidate_id: AssignmentId,
-    repository_id: Option<&str>,
-    dependencies: &[AssignmentId],
+    candidate: &Assignment,
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut rechecks = DependencyRechecks::default();
     let result = validate_dependencies_observed_tx(
-        transaction, candidate_id, repository_id, dependencies,
+        transaction, candidate,
         &mut rechecks, &mut DependencyObservation::default(),
     ).await;
     *observes_live_source |= rechecks.observes_live_source;
@@ -112,21 +110,21 @@ pub(super) async fn validate_dependencies_tx(
 /// `observation` belongs to the caller's one read-only operation in `transaction`.
 async fn validate_dependencies_observed_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    candidate_id: AssignmentId,
-    repository_id: Option<&str>,
-    dependencies: &[AssignmentId],
+    candidate: &Assignment,
     rechecks: &mut DependencyRechecks,
     observation: &mut DependencyObservation,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut graph = DependencyGraphCache::default();
+    // Historical retrieval is authorized by the consuming root, including
+    // for any transitive pins inherited from a previously admitted task.
+    let reader = TaskActor::RootSession(candidate.root_session_id.clone());
     let admitted = validate_direct_dependencies_tx(
-        transaction, candidate_id, repository_id, dependencies, &mut graph,
-        observation, rechecks,
+        transaction, candidate, &reader, &mut graph, observation, rechecks,
     ).await?;
     // Follow prerequisite provenance iteratively: a sealed intermediate result
     // cannot hide a superseded input. One database snapshot, no recursive tasks
     // or cross-transaction freshness cache; shared DAG nodes are visited once.
-    let mut pending = dependencies.to_vec();
+    let mut pending = candidate.dependencies.clone();
     let mut visited = HashSet::new();
     while let Some(dependency_id) = pending.pop() {
         if !visited.insert(dependency_id) {
@@ -137,8 +135,7 @@ async fn validate_dependencies_observed_tx(
             None => Arc::new(load_assignment_tx(transaction, dependency_id).await?),
         };
         let current = validate_direct_dependencies_tx(
-            transaction, dependency_id, Some(&dependency.repository_id), &dependency.dependencies,
-            &mut graph, observation, rechecks,
+            transaction, &dependency, &reader, &mut graph, observation, rechecks,
         ).await?;
         let captured = load_dependency_admissions_tx(transaction, dependency_id).await?;
         let blockers = compare_dependency_admissions(&dependency.dependencies, &captured, &current);
@@ -222,8 +219,7 @@ pub(super) async fn pinned_dependency_failures_tx(
     observation: &mut DependencyObservation,
 ) -> StoreResult<Vec<DependencyBlocker>> {
     match validate_dependencies_observed_tx(
-        transaction, assignment.assignment_id, Some(&assignment.repository_id),
-        &assignment.dependencies, rechecks, observation,
+        transaction, assignment, rechecks, observation,
     ).await {
         Ok(current) => Ok(compare_dependency_admissions(&assignment.dependencies, captured, &current)),
         Err(StoreError::DependencyBlocked { blockers }) => Ok(blockers),
@@ -231,21 +227,23 @@ pub(super) async fn pinned_dependency_failures_tx(
     }
 }
 
+const DEPENDENCY_NOT_RETRIEVABLE: &str =
+    "dependency cannot be retrieved by this team; use an authorized same-team prerequisite";
+const DIFFERENT_REPOSITORY: &str = "dependency belongs to a different repository";
 const SELF_DEPENDENCY_REFUSED: &str = "an assignment cannot depend on itself";
 
 async fn validate_direct_dependencies_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    candidate_id: AssignmentId,
-    repository_id: Option<&str>,
-    dependencies: &[AssignmentId],
+    candidate: &Assignment,
+    reader: &TaskActor,
     graph: &mut DependencyGraphCache,
     observation: &mut DependencyObservation,
     rechecks: &mut DependencyRechecks,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut blockers = Vec::new();
     let mut admitted = Vec::new();
-    for dependency in dependencies {
-        if *dependency == candidate_id {
+    for dependency in &candidate.dependencies {
+        if *dependency == candidate.assignment_id {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::SelfReference,
@@ -277,34 +275,27 @@ async fn validate_direct_dependencies_tx(
                 assignment
             }
         };
+        // load_assignment_tx reconciles both identifiers against the durable
+        // binding. Like get_agent_attempt_in_root, don't require a shared worktree.
+        if reader.require_root_for(&dependency_assignment.root_session_id).is_err() {
+            blockers.push(DependencyBlocker {
+                assignment_id: *dependency,
+                state: DependencyState::Unknown,
+                detail: DEPENDENCY_NOT_RETRIEVABLE.into(),
+            });
+            continue;
+        }
+        if dependency_assignment.repository_id != candidate.repository_id {
+            blockers.push(DependencyBlocker {
+                assignment_id: *dependency,
+                state: DependencyState::Unknown,
+                detail: DIFFERENT_REPOSITORY.into(),
+            });
+            continue;
+        }
         graph.adjacency.entry(*dependency)
             .or_insert_with(|| dependency_assignment.dependencies.clone());
-        if let Some(repository_id) = repository_id {
-            let bound_repository_id = match observation.bound_repositories.get(dependency) {
-                Some(bound) => bound.clone(),
-                None => {
-                    let bound = sqlx::query_scalar::<_, String>(
-                        "SELECT repository_id FROM assignment_repositories WHERE assignment_id = ?",
-                    )
-                    .bind(dependency.to_string())
-                    .fetch_optional(&mut **transaction)
-                    .await?;
-                    observation.bound_repositories.insert(*dependency, bound.clone());
-                    bound
-                }
-            };
-            if bound_repository_id.as_deref() != Some(repository_id)
-                || dependency_assignment.repository_id != repository_id
-            {
-                blockers.push(DependencyBlocker {
-                    assignment_id: *dependency,
-                    state: DependencyState::Unknown,
-                    detail: "dependency belongs to a different repository".to_string(),
-                });
-                continue;
-            }
-        }
-        if dependency_reaches_tx(transaction, *dependency, candidate_id, graph).await? {
+        if dependency_reaches_tx(transaction, *dependency, candidate, graph).await? {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Cyclic,

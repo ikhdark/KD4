@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::json;
 
@@ -11,7 +11,7 @@ use super::Result;
 
 const MAX_SCALAR_BYTES: usize = 8192;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Expression {
     Pointer(String),
@@ -22,7 +22,7 @@ pub(super) enum Expression {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Scalar {
     ByteLen,

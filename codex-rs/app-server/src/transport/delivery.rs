@@ -493,6 +493,17 @@ fn coalesce_stdio_text(
             ServerNotification::CommandExecutionOutputDelta(b),
         ) if a.stream == b.stream
             && a.decoding_lossy == b.decoding_lossy
+            && match (&a.display, &b.display) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    left.incarnation == right.incarnation
+                        && left.replayed == right.replayed
+                        && !right.gap
+                        && !right.truncated
+                        && (left.sequence as usize + a.delta.len()) == right.sequence as usize
+                }
+                _ => false,
+            }
             && (!remote_preview
                 || b.delta.len()
                     <= codex_app_server_transport::REMOTE_PREVIEW_FIELD_BYTES

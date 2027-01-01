@@ -10,7 +10,6 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::Duration;
 
-use codex_code_mode_protocol::ExecuteRequest;
 use tokio::sync::mpsc;
 
 use super::EnabledToolCatalog;
@@ -30,6 +29,7 @@ use super::module_loader;
 use super::output_projection;
 use super::run_runtime;
 use crate::TaskFailureHandler;
+use crate::session_runtime::CreateCellRequest;
 use crate::v8_init::ensure_v8_initialized;
 pub(crate) use spare_pool::prewarm_runtime;
 use spare_pool::lock_spare_runtime;
@@ -86,9 +86,8 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
 pub(crate) async fn spawn_runtime_with_catalog(
     stored_values: HashMap<String, StoredValue>,
     preimages: Preimages,
-    request: ExecuteRequest,
+    request: CreateCellRequest,
     enabled_tools: Arc<EnabledToolCatalog>,
-    default_tool_timeout_ms: u64,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     output_admission: Arc<OutputAdmission>,
     task_failure_handler: TaskFailureHandler,
@@ -104,19 +103,14 @@ pub(crate) async fn spawn_runtime_with_catalog(
     let runtime_command_tx = command_tx.clone();
     let (isolate_handle_tx, isolate_handle_rx) = tokio::sync::oneshot::channel();
     let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
-    let ExecuteRequest {
-        tool_call_id,
-        source,
-        ..
-    } = request;
     let config = RuntimeConfig {
         worker_scratch: request.worker_scratch,
-        tool_call_id,
+        tool_call_id: request.tool_call_id,
         enabled_tools,
-        source,
+        source: request.source,
         stored_values,
         preimages,
-        default_tool_timeout_ms,
+        default_tool_timeout_ms: request.default_tool_timeout_ms,
         output_admission,
     };
 

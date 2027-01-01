@@ -31,6 +31,7 @@ pub(crate) use rebased_sites::update_roots;
 pub(super) use conflict_report::MAX_CONFLICT_BYTES;
 pub(super) use conflict_report::finish_preflight;
 pub(super) use rebased_sites::ensure_rebased_updates_keep_their_sites;
+pub use revision_guards::RevisionGuardConflicts;
 pub(super) use revision_guards::validate_prepared_guards;
 pub(super) use revision_guards::validate_revision_guards_interruptible;
 

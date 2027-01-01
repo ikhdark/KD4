@@ -61,9 +61,8 @@ pub(super) async fn acquire_patch_workspace(
     let _phase = crate::tools::tool_dispatch_trace::begin_tool_phase("patch_gate_wait");
     // The admitted lease names this call, so a patch that times out behind it
     // in any session of this process can attribute its wait.
-    let acquisition = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(
-        holder,
-        crate::workspace_operation_gate::acquire_patch_additions_with_timeout(cwd, additions),
+    let acquisition = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
+        cwd, additions, holder,
     );
     tokio::select! {
         biased;

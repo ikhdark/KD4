@@ -1,3 +1,4 @@
+//! Owns thread subscriber membership and its atomic resume admission fence.
 use super::ThreadState;
 use super::ThreadStateManager;
 use super::ThreadStateManagerInner;
@@ -39,6 +40,7 @@ impl ThreadEntry {
 /// Retains the subscription index fence until the resume response is enqueued.
 pub(crate) struct ResumeSubscriptionFence {
     _state: tokio::sync::OwnedMutexGuard<ThreadStateManagerInner>,
+    pub(crate) newly_subscribed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -355,9 +357,9 @@ impl ThreadStateManager {
                 .or_default()
                 .insert(thread_id);
             let thread_entry = state.threads.entry(thread_id).or_default();
-            thread_entry.connection_ids.insert(connection_id);
+            let newly_subscribed = thread_entry.connection_ids.insert(connection_id);
             thread_entry.update_has_connections();
-            ResumeSubscriptionFence { _state: state }
+            ResumeSubscriptionFence { _state: state, newly_subscribed }
         }))
     }
 

@@ -20,6 +20,8 @@ pub(super) struct ModelTokenReceipts {
     pub(super) basis: TokenReceiptBasis,
     pub(super) token_count: u64,
     pub(super) first_token_us: Option<u64>,
+    /// Exclude the whole initial batch from rates over the first-to-last receipt span.
+    pub(super) first_batch_tokens: Option<u64>,
     pub(super) last_token_us: Option<u64>,
     pub(super) max_inter_token_gap_us: Option<u64>,
     pub(super) inter_token_stall_count: u64,
@@ -50,13 +52,14 @@ impl ModelTokenReceipts {
             self.invalid |= now_us < previous;
             let gap = now_us.saturating_sub(previous);
             self.max_inter_token_gap_us = Some(self.max_inter_token_gap_us.unwrap_or(0).max(gap));
-            if gap >= 1_000_000 {
+            if gap >= codex_api::STREAM_STALL_US {
                 self.inter_token_stall_count = self.inter_token_stall_count.saturating_add(1);
                 self.inter_token_stall_us = self.inter_token_stall_us.saturating_add(gap);
             }
         }
         self.token_count = self.token_count.saturating_add(count);
         self.first_token_us.get_or_insert(now_us);
+        self.first_batch_tokens.get_or_insert(count);
         self.last_token_us = Some(now_us);
         if self.token_count > 1 {
             self.max_inter_token_gap_us.get_or_insert(0);

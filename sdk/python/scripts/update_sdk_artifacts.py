@@ -234,7 +234,13 @@ def _rewrite_runtime_dependency(pyproject_text: str, runtime_version: str) -> st
         raise RuntimeError(
             f"Could not rewrite {RUNTIME_DISTRIBUTION_NAME} dependency in pyproject.toml"
         )
-    return updated
+    # Release stages use their own native archives, not checkout-relative wheel paths.
+    return re.sub(
+        rf"^{re.escape(RUNTIME_DISTRIBUTION_NAME)} = \[\n(?:  \{{ path = [^\n]+\n)+\]\n",
+        "",
+        updated,
+        flags=re.MULTILINE,
+    )
 
 
 def _rewrite_runtime_platform_tag(pyproject_text: str, platform_tag: str) -> str:

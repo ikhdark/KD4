@@ -39,7 +39,6 @@ pub(super) async fn open_thread(
                 request_id: request_ids.next(),
                 params: thread_resume_params_from_config(config, thread_id),
             },
-            "thread/resume",
         )
         .await
         .map_err(anyhow::Error::msg)?;
@@ -52,7 +51,6 @@ pub(super) async fn open_thread(
                 request_id: request_ids.next(),
                 params: thread_start_params_from_config(config),
             },
-            "thread/start",
         )
         .await
         .map_err(anyhow::Error::msg)?;

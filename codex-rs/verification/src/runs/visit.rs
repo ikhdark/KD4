@@ -14,6 +14,8 @@ const BROWSERS: &[&str] = &[
     "browser", "chrome", "chromium", "firefox", "webkit", "edge", "playwright", "puppeteer", "selenium", "navigate",
     "click", "screenshot", "electron",
 ];
+/// A tool of a browser with one of these words shows or uses the page that is open.
+const LOOKS: &[&str] = &["click", "console", "evaluate", "fill", "hover", "press", "screenshot", "snapshot", "type"];
 /// With one of these a browser shows its caller what it has loaded.
 const REPORTS: &[&str] = &["--dump-dom", "--headless", "--print-to-pdf", "--remote-debugging", "--repl", "--screenshot"];
 
@@ -28,43 +30,65 @@ pub enum Visitor {
 #[derive(Clone, Debug)]
 pub struct Visit {
     pub(super) by: Visitor,
-    /// Of this machine. Empty when the text does not say it.
-    pub(super) ports: BTreeSet<u16>,
-    /// Pages of the disk need no server.
-    pub(super) pages: BTreeSet<PathBuf>,
-    /// Other machines. One of them can serve what was deployed.
-    pub(super) hosts: BTreeSet<String>,
+    pub(super) targets: BTreeSet<Target>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Target {
+    Local { port: u16, path: String },
+    Remote { host: String, port: u16, path: String },
+    Page(PathBuf),
 }
 
 impl Visit {
-    /// The relative names of pages start from the folder.
+    /// The relative names of pages start from the folder. Keep the path with the endpoint;
+    /// the browser opening /help.html says nothing about /index.html on the same listener.
     pub(super) fn read(by: Visitor, text: &str, folder: &Path) -> Self {
-        let lower = text.to_lowercase();
+        let lower = text.to_ascii_lowercase();
         let own = std::env::var("COMPUTERNAME").unwrap_or_default().to_lowercase();
         let names = THIS_MACHINE.iter().copied().chain((!own.is_empty()).then_some(own.as_str())).collect::<Vec<_>>();
-        let mut visit = Self { by, ports: BTreeSet::new(), pages: BTreeSet::new(), hosts: hosts(text) };
-        // Without a scheme, as in `curl localhost:3000`.
-        for (at, name) in THIS_MACHINE.iter().flat_map(|name| lower.match_indices(name)) {
-            visit.ports.extend(port(&lower[at + name.len()..]));
-        }
-        for (scheme, address) in addresses(&lower).filter(|(scheme, _)| WEB_SCHEMES.contains(scheme)) {
-            let rest = names.iter().find_map(|name| address.strip_prefix(name));
-            if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])) {
-                visit.ports.insert(if scheme.ends_with('s') { 443 } else { 80 });
+        let mut targets = BTreeSet::new();
+        let words = lower.split(|c: char| c.is_whitespace() || "\"'`<>(),;\\|".contains(c));
+        for word in words {
+            let (scheme, address) = match word.split_once("://") {
+                Some((scheme, address)) => {
+                    let scheme = scheme.rsplit('=').next().unwrap_or_default();
+                    if !WEB_SCHEMES.contains(&scheme) {
+                        continue;
+                    }
+                    (Some(scheme), address)
+                }
+                None => (None, word.strip_prefix("--url=").unwrap_or(word)),
+            };
+            let end = address.find(['/', '?', '#']).unwrap_or(address.len());
+            let authority = &address[..end];
+            let path = address[end..].split(['?', '#']).next().unwrap_or_default().to_owned();
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((host, number)) if !authority.ends_with(']') => {
+                    let Ok(port) = number.parse::<u16>() else { continue };
+                    (host, port)
+                }
+                _ if scheme.is_some() => (authority, if scheme == Some("https") || scheme == Some("wss") { 443 } else { 80 }),
+                _ => continue,
+            };
+            if names.contains(&host) {
+                targets.insert(Target::Local { port, path });
+            } else if scheme.is_some() && host.contains('.') {
+                targets.insert(Target::Remote { host: host.to_owned(), port, path });
             }
         }
         if by == Visitor::Browser {
-            visit.pages = pages(text, folder);
+            targets.extend(pages(text, folder).into_iter().map(Target::Page));
         }
-        visit
+        Self { by, targets }
     }
 
     /// For a browser that a command starts. One that only opens a window for the user shows the
     /// model nothing.
-    pub(super) fn by_browser(args: &[String]) -> Option<Self> {
+    pub(super) fn by_browser(args: &[String], folder: &Path) -> Option<Self> {
         let reports = args.iter().any(|arg| REPORTS.iter().any(|option| arg.starts_with(option)));
         // Other processes of a browser name no page.
-        reports.then(|| Self::read(Visitor::Browser, &args.join(" "), Path::new(""))).filter(Self::says_where)
+        reports.then(|| Self::read(Visitor::Browser, &args.join(" "), folder)).filter(Self::says_where)
     }
 
     /// For a tool outside this session, by its name and its arguments. `None` when nothing says that
@@ -74,11 +98,14 @@ impl Visit {
         let is_browser = BROWSERS.iter().any(|word| name.contains(word));
         let arguments = arguments.replace(r"\\", r"\");
         let visit = Self::read(if is_browser { Visitor::Browser } else { Visitor::Client }, &arguments, Path::new(""));
-        Some(visit).filter(|visit| is_browser || visit.says_where())
+        // Many names contain such a word by chance, as in knowledge or clickup.
+        let words = || name.split(|c: char| !c.is_ascii_alphanumeric());
+        let looks = words().any(|word| BROWSERS.contains(&word)) && words().any(|word| LOOKS.contains(&word));
+        Some(visit).filter(|visit| looks || visit.says_where())
     }
 
     fn says_where(&self) -> bool {
-        !(self.ports.is_empty() && self.pages.is_empty() && self.hosts.is_empty())
+        !self.targets.is_empty()
     }
 }
 
@@ -92,12 +119,6 @@ fn pages(text: &str, folder: &Path) -> BTreeSet<PathBuf> {
         folder.join(if word.starts_with("file:") { name.as_str() } else { word })
     });
     files.filter(|file| file.is_absolute() && file.is_file()).collect()
-}
-
-/// `:3000/path`
-fn port(rest: &str) -> Option<u16> {
-    let rest = rest.strip_prefix(':')?;
-    rest[..rest.find(|char: char| !char.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
 }
 
 /// The names of other machines in the addresses of a text.

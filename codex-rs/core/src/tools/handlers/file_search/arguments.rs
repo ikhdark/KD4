@@ -1,3 +1,4 @@
+//! Validate the read-only search request and construct fixed ripgrep arguments.
 use serde::Deserialize;
 
 use crate::FunctionCallError;
@@ -25,6 +26,10 @@ pub(super) struct Arguments {
     #[serde(default)]
     json: bool,
     #[serde(default)]
+    pub(super) project_matches: bool,
+    #[serde(default)]
+    pub(super) preview_matches: bool,
+    #[serde(default)]
     count_stats: bool,
     max_count: Option<usize>,
 }
@@ -46,6 +51,8 @@ impl Arguments {
             || (self.inventory
                 && (!self.patterns.is_empty() || self.json || self.max_count.is_some()))
             || (self.count_stats && (self.inventory || self.json))
+            || (self.project_matches && (!self.json || self.max_count.is_some()))
+            || (self.preview_matches && (!self.project_matches || self.patterns.len() != 1))
             || (self.ascii_case && !self.fixed)
             || self
                 .max_count

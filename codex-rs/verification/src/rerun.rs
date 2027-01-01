@@ -1,16 +1,16 @@
-//! Repeats the session's own commands after the program they ran was rebuilt. The host
-//! starts, selects and judges these runs. A result labels the work. It never holds an
-//! answer, closes a requirement or depends on the model asking for it.
+//! Compares actual, independently admitted executions. A stale file, output
+//! match or prior success is never launch authority. This advisory never holds
+//! an answer or closes a requirement.
+use crate::ledger::ExpectedCase;
+use codex_utils_pty::pipe::StreamDigest;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -19,8 +19,6 @@ const MAX_PRIOR_DURATION: Duration = Duration::from_secs(5);
 const MAX_REPEATS: usize = 6;
 const MAX_TRACKED: usize = 48;
 const MAX_LAUNCHES: usize = 64;
-/// A larger result stays usable by the session but is not kept for comparison.
-pub const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_EXCERPT_CHARS: usize = 400;
 const MAX_COMMAND_CHARS: usize = 240;
 
@@ -30,123 +28,157 @@ pub struct Version {
     pub modified: SystemTime,
 }
 
-/// Exactly what the session launched, for an identical launch.
-#[derive(Clone)]
+/// Bound to a direct launch. There is deliberately no replayable environment.
+#[derive(Eq, PartialEq)]
 pub struct Invocation {
-    pub command: Vec<String>,
-    pub cwd: PathBuf,
-    pub environment: Arc<HashMap<String, String>>,
+    command: Vec<String>,
+    cwd: PathBuf,
+    environment_hash: String,
 }
 
 impl Invocation {
-    /// An address in the arguments means the program may send something, and
-    /// sending is not measured. Such a command is never repeated.
     pub fn local(
         command: &[String],
         cwd: &Path,
-        environment: &HashMap<String, String>,
+        environment_hash: impl FnOnce() -> String,
     ) -> Option<Self> {
         (!command.iter().any(|arg| arg.contains("://"))).then(|| Self {
             command: command.to_vec(),
             cwd: cwd.to_path_buf(),
-            environment: Arc::new(environment.clone()),
+            environment_hash: environment_hash(),
         })
     }
 
-    fn same_command(&self, other: &Self) -> bool {
-        self.command == other.command && self.cwd == other.cwd
-    }
-
-    pub fn text(&self) -> String {
+    fn text(&self) -> String {
         clip(&self.command.join(" "), MAX_COMMAND_CHARS)
     }
 }
 
-/// A direct launch of one program of a repository that the host can reproduce exactly.
-#[derive(Clone)]
 pub struct Launch {
     pub program: PathBuf,
     pub version: Version,
     pub invocation: Invocation,
+    pub epoch: u64,
 }
 
-#[derive(Clone, Debug)]
 pub struct Outcome {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub elapsed: Duration,
-    /// Measured: the program wrote nothing except this output and ran no other
-    /// program. KD4 has no sandbox, so only such a command is safe to repeat.
-    pub only_printed: bool,
+    exit_code: i32,
+    elapsed: Duration,
+    streams: [StreamDigest; 2],
+    /// A filter for noisy ordinary commands, never a claim of isolation.
+    print_counters_match: bool,
+    excerpts: [String; 2],
 }
 
 impl Outcome {
+    pub fn new(
+        exit_code: i32,
+        elapsed: Duration,
+        streams: [StreamDigest; 2],
+        retained: [&[u8]; 2],
+        print_counters_match: bool,
+    ) -> Self {
+        let excerpts = retained.map(|bytes| {
+            let prefix = &bytes[..bytes.len().min(4 * MAX_EXCERPT_CHARS)];
+            clip(&String::from_utf8_lossy(prefix), MAX_EXCERPT_CHARS)
+        });
+        Self { exit_code, elapsed, streams, excerpts, print_counters_match }
+    }
+
     fn same_result(&self, other: &Self) -> bool {
-        self.exit_code == other.exit_code
-            && self.stdout == other.stdout
-            && self.stderr == other.stderr
+        self.exit_code == other.exit_code && self.streams == other.streams
     }
 }
 
+struct Observation {
+    call: String,
+    outcome: Option<Outcome>,
+}
+
+impl Observation {
+    fn evidence(&self, expected: Option<i32>) -> Value {
+        let Some(result) = &self.outcome else {
+            return json!({"call_id":self.call,"complete":false});
+        };
+        let stream = |s: StreamDigest| json!({"bytes":s.bytes,"sha256":hex::encode(s.sha256)});
+        json!({
+            "call_id":self.call, "complete":true, "exit_code":result.exit_code,
+            "print_counters_match":result.print_counters_match,
+            "exit_matched":expected.map(|exit| result.exit_code == exit),
+            "stdout":stream(result.streams[0]), "stderr":stream(result.streams[1]),
+        })
+    }
+}
+
+/// Compare the first fresh execution to the preceding observation. A second
+/// execution is evidence only if the regular command owner actually ran it.
 struct Tracked {
-    invocation: Invocation,
-    path: PathBuf,
-    version: Version,
-    /// What the session itself last saw. Every repeat is compared with this.
-    outcome: Outcome,
-    last_repeat: Option<Outcome>,
-    /// The newest program already repeated, with or without a result.
-    handled: Option<Version>,
-    varies: bool,
-    /// Present when the newest repeat differed.
-    differs: Option<Reported>,
+    turn: String,
+    launch: Launch,
+    case: Option<ExpectedCase>,
+    before: Option<Observation>,
+    first: Observation,
+    second: Option<Observation>,
+    pending: bool,
+    stale: bool,
 }
 
-/// One command to run again on the changed program.
-#[derive(Clone)]
-pub struct Repeat {
-    pub invocation: Invocation,
-    pub program: PathBuf,
-    pub timeout: Duration,
-    version: Version,
-    before: Outcome,
-    last: Option<Outcome>,
-}
-
-impl Repeat {
-    fn as_last(&self, outcome: &Outcome) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|last| last.same_result(outcome))
+impl Tracked {
+    fn current(&self, turn: &str, epoch: u64) -> bool {
+        self.turn == turn && self.launch.epoch == epoch
     }
 
-    /// A second run separates a changed result from one that always varies.
-    pub fn needs_second_run(&self, first: &Outcome) -> bool {
-        first.only_printed && !self.before.same_result(first) && !self.as_last(first)
+    fn verdict(&self) -> Verdict {
+        let Some(first) = &self.first.outcome else { return Verdict::Unknown };
+        if let Some(second) = &self.second {
+            let Some(after) = &second.outcome else { return Verdict::Unknown };
+            if !first.same_result(after) {
+                return Verdict::Varies;
+            }
+        }
+        match &self.before {
+            Some(previous) => match &previous.outcome {
+                None => Verdict::Unknown,
+                Some(before) if !before.same_result(first) => Verdict::Changed,
+                Some(_) => Verdict::Same,
+            },
+            None => Verdict::Same,
+        }
     }
-}
 
-/// Why a repeat has no result.
-pub enum Unfinished {
-    /// It passed a limit well above its earlier duration and was stopped.
-    TimedOut(Duration),
-    /// The host could not run it. That says nothing about the work.
-    NotRun(String),
-}
-
-pub struct Attempt {
-    pub repeat: Repeat,
-    pub first: Result<Outcome, Unfinished>,
-    pub second: Option<Result<Outcome, Unfinished>>,
-}
-
-/// One repeat that really ran the rebuilt program.
-pub struct Repeated {
-    pub program: PathBuf,
-    pub text: String,
-    /// Absent when it was stopped.
-    pub exit_code: Option<i32>,
+    fn row(&self, verdict: Verdict) -> Value {
+        let expected = self.case.map(|case| case.exit);
+        let mut row = json!({
+            "command":self.launch.invocation.text(), "result":verdict,
+            "expected_exit":expected,
+        });
+        if verdict == Verdict::NotRun {
+            row["last_call_id"] = json!(self.second.as_ref().unwrap_or(&self.first).call);
+            return row;
+        }
+        row["first"] = self.first.evidence(expected);
+        if let Some(before) = &self.before {
+            row["before"] = before.evidence(expected);
+        }
+        if let Some(second) = &self.second {
+            row["second"] = second.evidence(expected);
+        }
+        let pair = match verdict {
+            Verdict::Changed => self.before.as_ref().map(|before| (before, &self.first)),
+            Verdict::Varies => self.second.as_ref().map(|second| (&self.first, second)),
+            _ => None,
+        };
+        if let Some((a, b)) = pair
+            && let (Some(old), Some(new)) = (&a.outcome, &b.outcome)
+        {
+            for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
+                if old.streams[i] != new.streams[i] {
+                    row[name] = json!({"before":old.excerpts[i],"after":new.excerpts[i]});
+                }
+            }
+        }
+        row
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -154,7 +186,7 @@ pub struct Repeated {
 pub enum Verdict {
     Same,
     Changed,
-    TimedOut,
+    Unknown,
     Varies,
     NotRun,
 }
@@ -170,8 +202,7 @@ impl Reported {
     }
 }
 
-/// One session's programs. Bounded, in memory and never authority to run anything
-/// the session did not already run.
+/// Session-local, bounded and never used to dispatch a command.
 #[derive(Default)]
 pub struct Programs(Mutex<State>);
 
@@ -204,159 +235,106 @@ impl Programs {
         self.state().launches.retain(|(id, _)| id != call);
     }
 
-    /// `outcome` is absent when the result was incomplete or too large to compare.
-    pub fn settled(&self, call: &str, outcome: Option<Outcome>) {
+    pub fn take_launch(&self, call: &str) -> Option<Launch> {
         let mut state = self.state();
-        let Some((_, launch)) = state
-            .launches
-            .iter()
-            .position(|(id, _)| id == call)
-            .and_then(|at| state.launches.remove(at))
-        else {
-            return;
+        let at = state.launches.iter().position(|(id, _)| id == call)?;
+        Some(state.launches.remove(at)?.1)
+    }
+
+    pub fn settled(
+        &self,
+        turn: &str,
+        call: &str,
+        launch: Launch,
+        case: Option<ExpectedCase>,
+        outcome: Option<Outcome>,
+    ) {
+        let mut state = self.state();
+        let earlier = state.tracked.iter().position(|run| {
+            run.current(turn, launch.epoch) && run.launch.program == launch.program
+                && run.launch.invocation == launch.invocation && run.case == case
+        }).and_then(|at| state.tracked.remove(at));
+        let observed = Observation { call: call.to_owned(), outcome };
+        let run = match earlier {
+            Some(mut run) if run.launch.version == launch.version
+                && (run.before.is_some() || case.is_some()) =>
+            {
+                // A later matching round cannot erase a differing or incomplete one.
+                if run.second.is_some() && matches!(run.verdict(), Verdict::Varies | Verdict::Unknown) {
+                    state.tracked.push_front(run);
+                    return;
+                }
+                run.second = Some(observed);
+                run.pending = true;
+                run.stale = false;
+                run
+            }
+            previous => {
+                let before = previous.filter(|run| run.launch.version != launch.version)
+                    .map(|run| run.second.unwrap_or(run.first));
+                if before.is_none() && case.is_none()
+                    && observed.outcome.as_ref().is_some_and(|o| {
+                        !o.print_counters_match || o.elapsed > MAX_PRIOR_DURATION
+                    })
+                {
+                    return;
+                }
+                Tracked {
+                    turn: turn.to_owned(), launch, case, pending: before.is_some(), before,
+                    first: observed, second: None, stale: false,
+                }
+            }
         };
-        let Launch { program: path, version, invocation } = launch;
-        let earlier = state
-            .tracked
-            .iter()
-            .position(|run| run.invocation.same_command(&invocation))
-            .and_then(|at| state.tracked.remove(at));
-        let Some(outcome) = outcome.filter(|outcome| outcome.only_printed) else {
-            return;
-        };
-        state.tracked.push_front(Tracked {
-            invocation,
-            path,
-            version,
-            outcome,
-            last_repeat: None,
-            handled: None,
-            varies: earlier.is_some_and(|run| run.varies),
-            differs: None,
-        });
+        state.tracked.push_front(run);
         state.tracked.truncate(MAX_TRACKED);
     }
 
-    /// What to run again for each rebuilt program: the newest command of every
-    /// subcommand first, then the next newest. The rest wait for the next build.
-    pub fn due(&self, version: impl Fn(&Path) -> Option<Version>) -> Vec<Repeat> {
-        let mut versions = BTreeMap::<PathBuf, Option<Version>>::new();
-        let mut subcommands = BTreeMap::<(PathBuf, String), usize>::new();
+    /// Never inspect paths left by another task or a superseded user intent.
+    pub fn paths(&self, turn: &str, epoch: u64) -> BTreeSet<PathBuf> {
+        self.state().tracked.iter().filter(|run| run.current(turn, epoch) && !run.stale)
+            .map(|run| run.launch.program.clone()).collect()
+    }
+
+    pub fn rows(
+        &self,
+        turn: &str,
+        epoch: u64,
+        versions: &BTreeMap<PathBuf, Option<Version>>,
+    ) -> Vec<Value> {
         let mut state = self.state();
+        let State { launches, tracked, .. } = &mut *state;
+        let mut subcommands = BTreeMap::new();
         let mut due = Vec::new();
-        for run in &mut state.tracked {
-            if run.varies || run.outcome.elapsed > MAX_PRIOR_DURATION {
+        for run in tracked {
+            if !run.current(turn, epoch) || run.stale {
                 continue;
             }
-            let current = *versions
-                .entry(run.path.clone())
-                .or_insert_with(|| version(&run.path));
-            let Some(version) = current
-                .filter(|current| *current != run.version && run.handled.as_ref() != Some(current))
-            else {
+            let Some(current) = versions.get(&run.launch.program) else { continue };
+            let stale = *current != Some(run.launch.version) && !launches.iter().any(|(_, active)| {
+                active.epoch == epoch && active.invocation == run.launch.invocation
+            });
+            if !run.pending && !stale {
                 continue;
-            };
-            let first = run.invocation.command.get(1).cloned().unwrap_or_default();
-            let newer = subcommands.entry((run.path.clone(), first)).or_default();
-            due.push((*newer, version, run));
+            }
+            let first = run.launch.invocation.command.get(1).cloned().unwrap_or_default();
+            let newer = subcommands.entry((run.launch.program.clone(), first)).or_insert(0usize);
+            due.push((*newer, run, stale));
             *newer += 1;
         }
         due.sort_by_key(|(newer, ..)| *newer);
-        for (_, version, run) in due.iter_mut().skip(MAX_REPEATS) {
-            run.handled = Some(*version);
-        }
-        due.truncate(MAX_REPEATS);
-        due.into_iter()
-            .map(|(_, version, run)| Repeat {
-                invocation: run.invocation.clone(),
-                program: run.path.clone(),
-                timeout: (run.outcome.elapsed * 4)
-                    .clamp(Duration::from_secs(2), Duration::from_secs(8)),
-                version,
-                before: run.outcome.clone(),
-                last: run.last_repeat.clone(),
-            })
-            .collect()
-    }
-
-    /// The rows for the model, and what ran of the rebuilt programs.
-    pub fn judge(&self, attempts: Vec<Attempt>) -> (Vec<Value>, Vec<Repeated>) {
-        let mut state = self.state();
         let mut rows = Vec::new();
-        let mut repeated = Vec::new();
-        for Attempt {
-            repeat,
-            first,
-            second,
-        } in attempts
-        {
-            let mut row = json!({"command":repeat.invocation.text()});
-            let verdict = match (&first, &second) {
-                (Err(Unfinished::TimedOut(limit)), _) => {
-                    row["stopped_after_ms"] = json!(limit.as_millis());
-                    row["earlier_ms"] = json!(repeat.before.elapsed.as_millis());
-                    Verdict::TimedOut
-                }
-                (Err(Unfinished::NotRun(reason)), _) => {
-                    row["reason"] = clip(reason, MAX_EXCERPT_CHARS).into();
-                    Verdict::NotRun
-                }
-                (Ok(first), _) if repeat.before.same_result(first) => Verdict::Same,
-                (Ok(first), _) if repeat.as_last(first) => {
-                    row["as_last_repeat"] = true.into();
-                    Verdict::Changed
-                }
-                (Ok(first), Some(Ok(second))) if !first.same_result(second) => Verdict::Varies,
-                (Ok(first), second) => {
-                    describe(&mut row, &repeat.before, first);
-                    if !matches!(second, Some(Ok(_))) {
-                        row["seen_once"] = true.into();
-                    }
-                    Verdict::Changed
-                }
-            };
-            row["result"] = json!(verdict);
-            // Both actual exits matter, including a failed second run after a success.
-            let mut did_more = false;
-            for execution in std::iter::once(&first).chain(second.as_ref()) {
-                let exit_code = match execution {
-                    Ok(outcome) => {
-                        did_more |= !outcome.only_printed;
-                        Some(outcome.exit_code)
-                    }
-                    Err(Unfinished::TimedOut(_)) => None,
-                    Err(Unfinished::NotRun(_)) => continue,
-                };
-                repeated.push(Repeated {
-                    program: repeat.program.clone(),
-                    text: repeat.invocation.text(),
-                    exit_code,
-                });
+        for (_, run, stale) in due.into_iter().take(MAX_REPEATS) {
+            if run.pending {
+                rows.push(run.row(run.verdict()));
+                run.pending = false;
             }
-            if did_more {
-                row["did_more_than_print"] = true.into();
-            }
-            rows.push(row);
-            let Some(at) = state
-                .tracked
-                .iter()
-                .position(|run| run.invocation.same_command(&repeat.invocation))
-            else {
-                continue;
-            };
-            let run = &mut state.tracked[at];
-            run.handled = Some(repeat.version);
-            // It was safe to repeat before this change, and no longer is.
-            run.varies |= verdict == Verdict::Varies || did_more;
-            run.differs =
-                matches!(verdict, Verdict::Changed | Verdict::TimedOut).then(Reported::default);
-            if let Ok(outcome) = first {
-                run.last_repeat = Some(outcome);
+            if stale {
+                rows.push(run.row(Verdict::NotRun));
+                run.stale = true;
             }
         }
-        (rows, repeated)
+        rows
     }
-
     pub fn hand_over(&self, turn: &str, differing: BTreeSet<String>) {
         self.state()
             .handed_over
@@ -364,7 +342,7 @@ impl Programs {
     }
 
     /// The commands whose newest repeat differed, as far as this turn's finish reports them.
-    pub fn differing(&self, turn: &str) -> BTreeSet<String> {
+    pub fn differing(&self, turn: &str, epoch: u64) -> BTreeSet<String> {
         let mut state = self.state();
         let mut differing = BTreeSet::new();
         state.handed_over.retain(|_, (worker, reported)| {
@@ -374,40 +352,12 @@ impl Programs {
             }
             mine
         });
-        for run in &mut state.tracked {
-            if run
-                .differs
-                .as_mut()
-                .is_some_and(|reported| reported.belongs_to(turn))
-            {
-                differing.insert(run.invocation.text());
+        for run in &state.tracked {
+            if run.current(turn, epoch) && !run.stale && run.verdict() == Verdict::Changed {
+                differing.insert(run.launch.invocation.text());
             }
         }
         differing
-    }
-}
-
-fn describe(row: &mut Value, before: &Outcome, after: &Outcome) {
-    if before.exit_code != after.exit_code {
-        row["exit_code"] = json!({"before":before.exit_code,"after":after.exit_code});
-    }
-    for (name, old, new) in [
-        ("stdout", &before.stdout, &after.stdout),
-        ("stderr", &before.stderr, &after.stderr),
-    ] {
-        if old != new {
-            let line = old
-                .lines()
-                .zip(new.lines())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let from = |text: &str| {
-                let rest = text.lines().skip(line).collect::<Vec<_>>().join("\n");
-                clip(&rest, MAX_EXCERPT_CHARS)
-            };
-            row[name] =
-                json!({"first_different_line":line + 1,"before":from(old),"after":from(new)});
-        }
     }
 }
 

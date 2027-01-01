@@ -109,11 +109,11 @@ const SELECTOR_NEEDS_SNAPSHOT: &str =
     "This selector needs a snapshot (at most 8 MiB). Live bytes, lines and tail deliver exact source ranges; ordinary literal search delivers matches without enclosing items. For a large record set, query_structured can supply results for an equivalent query over the same population. These reads do not prove unsupported structure.";
 
 pub(super) async fn select(
-    reader: &mut Reader<'_>, selectors: &[FileSelector], args: &RangeReadOptions<'_>,
+    reader: &mut Reader<'_>, selectors: &[FileSelector], mut args: RangeReadOptions<'_>,
 ) -> Result<Value, String> {
     let first = reader.read(0, FILE_RANGE_MAX_BYTES).await?;
     let size = reader.size.ok_or("missing live file size")?;
-    let index = Index::scan(reader, selectors, size, first).await?;
+    let index = Index::scan(reader, selectors, size, first, args.line_scan.take()).await?;
     let revision = reader.revision.as_deref().ok_or("missing live file revision")?;
     let mut output = super::live_output(reader.path, revision, size);
     if index.refusal.is_some() && size != 0 {

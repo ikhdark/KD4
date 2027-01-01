@@ -16,9 +16,12 @@ impl LocalAgentTaskStore {
             && attempt.state == AttemptState::Active
             && attempt.sealed_at.is_none();
         if let Some(row) = sqlx::query(
-            "SELECT attempt_id, body_json FROM validation_calls WHERE call_id = ?",
+            "SELECT attempt_id, call_id, body_json FROM validation_calls
+             WHERE call_id = ?1 OR (attempt_id = ?2 AND inspection_sequence > 0
+                AND call_id = inspection_sequence || '/' || ?1)",
         )
         .bind(&call.call_id)
+        .bind(call.attempt_id.to_string())
         .fetch_optional(&mut *transaction)
         .await?
         {
@@ -28,6 +31,8 @@ impl LocalAgentTaskStore {
                 });
             }
             let existing: ValidationCall = decode(row.get::<String, _>("body_json").as_str())?;
+            call.call_id = row.get("call_id");
+            call.evidence.validation_result.call_id.clone_from(&call.call_id);
             call.recorded_at = existing.recorded_at;
             if existing != call {
                 return Err(StoreError::ValidationCallImmutable(call.call_id));
@@ -51,28 +56,38 @@ impl LocalAgentTaskStore {
         if let Some(id) = reusable_inspection_tx(&mut transaction, &call).await? {
             call.call_id = id;
         } else {
-            // Reserve capacity only for a new call; a replay of existing
-            // immutable history must still work at the bound.
-            let full = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM validation_calls WHERE attempt_id = ? LIMIT 1 OFFSET ?)",
+            // The latest observation always survives pruning. Its successor
+            // cannot recycle a retired evidence ID, even after a runtime restart.
+            let sequence = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(inspection_sequence), 0) + 1 FROM validation_calls WHERE attempt_id = ?",
             )
             .bind(call.attempt_id.to_string())
-            .bind((crate::MAX_VALIDATION_CALLS_PER_TASK - 1) as i64)
-            .fetch_one(&mut *transaction).await?;
-            if full {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "source inspection history limit reached ({} calls for this attempt)",
-                    crate::MAX_VALIDATION_CALLS_PER_TASK,
-                )));
-            }
-            sqlx::query("INSERT INTO validation_calls (call_id, attempt_id, body_json, status, recorded_at) VALUES (?, ?, ?, ?, ?)")
-                .bind(&call.call_id)
-                .bind(call.attempt_id.to_string())
-                .bind(encode(&call)?)
-                .bind(RECORDED_STATUS)
-                .bind(encode(&call.recorded_at)?)
-                .execute(&mut *transaction)
-                .await?;
+            .fetch_one(&mut *transaction)
+            .await?;
+            call.call_id = format!("{sequence}/{}", call.call_id);
+            call.evidence.validation_result.call_id.clone_from(&call.call_id);
+            sqlx::query(
+                "INSERT INTO validation_calls (call_id, attempt_id, body_json, status, recorded_at, inspection_sequence)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&call.call_id)
+            .bind(call.attempt_id.to_string())
+            .bind(encode(&call)?)
+            .bind(RECORDED_STATUS)
+            .bind(encode(&call.recorded_at)?)
+            .bind(sequence)
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "DELETE FROM validation_calls WHERE call_id IN (
+                     SELECT call_id FROM superseded_inspections WHERE attempt_id = ?
+                     ORDER BY observation DESC LIMIT -1 OFFSET ?
+                 )",
+            )
+            .bind(call.attempt_id.to_string())
+            .bind(crate::MAX_VALIDATION_CALLS_PER_TASK as i64)
+            .execute(&mut *transaction)
+            .await?;
         }
         let workspace_id =
             assignment_workspace_id_tx(&mut transaction, attempt.assignment_id).await?;
@@ -191,9 +206,9 @@ async fn reusable_inspection_tx(
     call: &ValidationCall,
 ) -> StoreResult<Option<String>> {
     let previous = sqlx::query_scalar::<_, String>(
-        "SELECT body_json FROM validation_calls WHERE attempt_id = ?
+        "SELECT body_json FROM validation_call_timeline WHERE attempt_id = ?
          AND json_extract(body_json, '$.command_summary') = ?
-         ORDER BY julianday(json_extract(recorded_at, '$')) DESC, call_id DESC LIMIT 1",
+         ORDER BY observation DESC LIMIT 1",
     )
     .bind(call.attempt_id.to_string())
     .bind(&call.command_summary)

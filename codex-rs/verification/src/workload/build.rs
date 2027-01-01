@@ -196,6 +196,12 @@ impl Build {
 }
 
 impl Prerequisite {
+    pub(crate) fn launch_identity(&self) -> Identity {
+        identity(json!([
+            self.compiler, self.command.args, self.command.workdir, self.target, self.inputs
+        ]))
+    }
+
     pub(crate) fn link(
         self,
         session: &mut Session,

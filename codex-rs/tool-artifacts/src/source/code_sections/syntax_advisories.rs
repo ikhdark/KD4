@@ -93,6 +93,47 @@ fn possible_syntax_regression(
     format!("Possible {language} syntax regression: parser recovery errors increased from {before_errors} to {after_errors}. Parsing is not compilation or correctness evidence.")
 }
 
+/// One bounded parser pass per preview or committed receipt.
+pub struct SyntaxAdvisories {
+    deadline: Instant,
+    budget_reported: bool,
+}
+
+impl Default for SyntaxAdvisories {
+    fn default() -> Self {
+        Self {
+            deadline: Instant::now() + std::time::Duration::from_millis(100),
+            budget_reported: false,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SyntaxCoverage {
+    Unsupported,
+    Unchanged,
+    Skipped,
+    Compared,
+}
+
+#[derive(serde::Serialize)]
+pub struct SyntaxComparison {
+    status: SyntaxCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<serde_json::Value>,
+}
+
+impl SyntaxAdvisories {
+    pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+
+    /// A preview may omit an oversized source rather than copying it from V8.
+    pub fn compare(
+        &mut self, before_path: &str, path: &str, before: Option<&str>, after: Option<&str>,
+    ) -> SyntaxComparison {
+        compare(before_path, path, before, after, self.deadline, &mut self.budget_reported)
+    }
+}
 /// Deliberately conservative: only an increased recovery count is advisory
 /// evidence of a possible regression. Equal/decreased counts may hide new errors,
 /// but must not blame moved or differently recovered pre-existing errors.
@@ -108,30 +149,49 @@ pub fn syntax_regression(
     deadline: Instant,
     budget_reported: &mut bool,
 ) -> Option<serde_json::Value> {
+    compare(before_path, path, Some(before), Some(after), deadline, budget_reported).diagnostic
+}
+
+fn compare(
+    before_path: &str,
+    path: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    deadline: Instant,
+    budget_reported: &mut bool,
+) -> SyntaxComparison {
+    let uncovered = |status| SyntaxComparison { status, diagnostic: None };
     // JS-family files (including TypeScript and TSX) can use dialect syntax
     // outside the selected grammar. Keep isolated JS checks separate.
     // PowerShell support is retrieval-only, independent of the command safety AST.
     if is_javascript(path) || super::is_powershell(path) {
-        return None;
+        return uncovered(SyntaxCoverage::Unsupported);
     }
-    let (language, grammar) = source_language(path)?;
-    let skipped = |reason| json!({
-        "kind": "syntax_check_skipped", "path": path, "language": language,
-        "advisory": true, "reason": reason,
-        "message": SYNTAX_COMPARISON_UNAVAILABLE,
-    });
+    let Some((language, grammar)) = source_language(path) else {
+        return uncovered(SyntaxCoverage::Unsupported);
+    };
+    let skipped = |reason, message| SyntaxComparison {
+        status: SyntaxCoverage::Skipped,
+        diagnostic: Some(json!({
+            "kind": "syntax_check_skipped", "path": path, "language": language,
+            "advisory": true, "reason": reason, "message": message,
+        })),
+    };
     // A move can change grammars even with identical bytes. Check the actual
     // grammar, not just its display name, before treating a move as a no-op.
     if source_language(before_path) != Some((language, grammar)) {
-        return Some(skipped("language_changed"));
+        return skipped("language_changed", SYNTAX_COMPARISON_UNAVAILABLE);
     }
+    let (Some(before), Some(after)) = (before, after) else {
+        return skipped("source_size_limit", SYNTAX_COMPARISON_UNAVAILABLE);
+    };
     if before == after {
-        return None;
+        return uncovered(SyntaxCoverage::Unchanged);
     }
     // Bound synchronous advisory work across the entire receipt, using the
     // caller's shared deadline. Never make patch success depend on parsing.
-    if before.len().max(after.len()) > 1024 * 1024 {
-        return Some(skipped("source_size_limit"));
+    if before.len().max(after.len()) > SyntaxAdvisories::MAX_SOURCE_BYTES {
+        return skipped("source_size_limit", SYNTAX_COMPARISON_UNAVAILABLE);
     }
     let compare = || {
         let old = parse_source(path, before, deadline)?;
@@ -145,21 +205,23 @@ pub fn syntax_regression(
         Some((old_count, new_count, first_line))
     };
     let Some((before_errors, after_errors, first_line)) = compare() else {
-        let mut skip = skipped("parser_unavailable_or_budget_exhausted");
-        if Instant::now() >= deadline {
+        let message = if Instant::now() >= deadline {
             if std::mem::replace(budget_reported, true) {
-                return None;
+                return uncovered(SyntaxCoverage::Skipped);
             }
-            skip["message"] = json!(SYNTAX_CHECK_BUDGET_EXHAUSTED);
-        }
-        return Some(skip);
+            SYNTAX_CHECK_BUDGET_EXHAUSTED
+        } else {
+            SYNTAX_COMPARISON_UNAVAILABLE
+        };
+        return skipped("parser_unavailable_or_budget_exhausted", message);
     };
-    (after_errors > before_errors).then(|| json!({
+    let diagnostic = (after_errors > before_errors).then(|| json!({
         "kind": "syntax_regression", "path": path, "language": language,
         "parser": "tree-sitter", "advisory": true,
         "before_errors": before_errors, "after_errors": after_errors,
         // Recovery can be downstream of the actual mistake, or pre-existing.
         "first_recovery_line": first_line,
         "message": possible_syntax_regression(language, before_errors, after_errors),
-    }))
+    }));
+    SyntaxComparison { status: SyntaxCoverage::Compared, diagnostic }
 }

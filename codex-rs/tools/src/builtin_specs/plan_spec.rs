@@ -32,6 +32,16 @@ const PLAN_INVENTORY_DESCRIPTION: &str = concat!(
     "For work with a fixed set of items: register the IDs that must be covered, then record evidence for each. Not together with resolve. ",
     "Neither completed steps nor blocked, unverified or not_applicable close an ID.",
 );
+pub const PROPOSAL_HANDOFF: &str = concat!(
+    "\nWhen the user adopts your previous proposal, register its items before work or delegation via inventory.proposal. ",
+    "For other formats use inventory.required. Keep every user restriction; a citation grants no authority.",
+);
+const PROPOSAL_GROUP: &str =
+    "Unique exact fragment of one top-level Markdown list item or table body row in your previous final answer. Imports that entire group.";
+const PROPOSAL_SELECTION: &str =
+    "For partial adoption, include only these distinct one-based item positions (exclude the header). Omit for the whole group.";
+const PROPOSAL_QUOTE: &str =
+    "Quote whole sentences of the latest user message this turn that adopt the proposal, including any limits. Send separately from withdrawn.";
 const PLAN_REQUIRED_OUTCOME_DESCRIPTION: &str =
     "Required outcome for this ID (nonblank, up to 2048 bytes).";
 const PLAN_REQUIRED_DESCRIPTION: &str =
@@ -142,7 +152,7 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
         pattern: Some(r"^[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\[\]]+$".into()),
         ..JsonSchema::string(Some(PLAN_INVENTORY_ID_DESCRIPTION.into()))
     };
-    let inventory = JsonSchema {
+    let mut inventory = JsonSchema {
         description: Some(PLAN_INVENTORY_DESCRIPTION.into()),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
@@ -164,6 +174,34 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
             ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into())), Some(DISPOSITIONS.into()))),
         ]), None, Some(false.into()))
     };
+    if !is_worker {
+        const FINDINGS: &str = "Bind a required inventory ID to a unique exact quote (up to 2048 UTF-8 bytes) from one sealed worker criterion, using its assignment and attempt UUIDv7 IDs. A finding is not a disposition.";
+        let finding = JsonSchema::object(BTreeMap::from([
+            ("id".into(), JsonSchema { max_length: Some(128 + INVENTORY_ID_PREFIX.len() as u64), ..inventory_id() }),
+            ("assignment_id".into(), JsonSchema::string(None)),
+            ("attempt_id".into(), JsonSchema::string(None)),
+            ("criterion_id".into(), JsonSchema::string(None)),
+            ("quote".into(), bounded_text(FINDINGS, 2048)),
+        ]), Some(vec!["id".into(), "assignment_id".into(), "attempt_id".into(), "criterion_id".into(), "quote".into()]), Some(false.into()));
+        inventory.properties.get_or_insert_default().insert("findings".into(), JsonSchema {
+            min_items: Some(1), ..JsonSchema::array(finding, None)
+        });
+        inventory.any_of.get_or_insert_default().push(required_value("findings", nonempty_array()));
+        let proposal = JsonSchema::object(BTreeMap::from([
+            ("user_words".into(), nonblank_text(PROPOSAL_QUOTE)),
+            ("item".into(), nonblank_text(PROPOSAL_GROUP)),
+            ("only".into(), JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::array(JsonSchema {
+                    minimum: Some(1.into()), ..JsonSchema::integer(None)
+                }, Some(PROPOSAL_SELECTION.into()))
+            }),
+        ]), Some(vec!["user_words".into(), "item".into()]), Some(false.into()));
+        inventory.properties.get_or_insert_default().insert("proposal".into(), proposal);
+        inventory.any_of.get_or_insert_default().push(required_value(
+            "proposal", JsonSchema::object(BTreeMap::new(), None, Some(true.into())),
+        ));
+    }
     let plan_description = if is_worker {
         PLAN_PLAN_DESCRIPTION.to_owned()
     } else {
@@ -225,7 +263,11 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
     ));
     ToolSpec::Function(ResponsesApiTool {
         name: UPDATE_PLAN_TOOL_NAME.into(),
-        description: UPDATE_PLAN_DESCRIPTION.into(),
+        description: if is_worker {
+            UPDATE_PLAN_DESCRIPTION.into()
+        } else {
+            format!("{UPDATE_PLAN_DESCRIPTION}{PROPOSAL_HANDOFF}")
+        },
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

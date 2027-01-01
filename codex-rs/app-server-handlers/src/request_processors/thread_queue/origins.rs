@@ -1,3 +1,5 @@
+//! Owns local queue capabilities, retirement and wake coordination.
+
 use super::ThreadQueueRequestProcessor;
 use crate::request_processors::Arc;
 use crate::request_processors::ConnectionId;
@@ -244,7 +246,8 @@ impl ThreadQueueRequestProcessor {
         let origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let submissions = origins.submissions.get(&id);
         queue.submissions.iter()
-            .filter(|item| submissions.and_then(|entries| entries.get(&item.id))
+            .filter(|item| queue.manual_only.contains(&item.id)
+                || submissions.and_then(|entries| entries.get(&item.id))
                 .is_none_or(|origin| !connections.contains(&origin.request_id.connection_id)))
             .map(|item| item.id.clone())
             .collect()

@@ -24,12 +24,13 @@ from scripts.codex_package.targets import PACKAGE_VARIANTS  # noqa: E402
 from scripts.codex_package.targets import TARGET_SPECS  # noqa: E402
 from scripts.codex_package.version import SEMANTIC_VERSION  # noqa: E402
 from scripts.common.generated_output_lock import repository_lock  # noqa: E402
-from scripts.common.process_owner import check_operation, run_owned  # noqa: E402
+from scripts.common.process_owner import check_operation, check_output_owned, run_owned  # noqa: E402
 
 CODEX_SDK_ROOT = REPO_ROOT / "sdk" / "typescript"
 CODEX_NPM_NAME = "@openai/codex"
 CODEX_SDK_NPM_NAME = "@openai/codex-sdk"
 CODEX_PACKAGE_COMPONENT = "codex-package"
+NODE_SMOKE_TIMEOUT = 30
 
 # Derived adapter for the staging API. Canonical target metadata lives in
 # scripts/codex_package/targets.py.
@@ -584,7 +585,7 @@ def run_npm_pack(
         env = os.environ.copy()
         env["NPM_CONFIG_CACHE"] = str(npm_cache_dir)
         env["NPM_CONFIG_LOGS_DIR"] = str(npm_logs_dir)
-        stdout = subprocess.check_output(
+        stdout = check_output_owned(
             [
                 resolve_tool("npm"),
                 "pack",
@@ -595,6 +596,7 @@ def run_npm_pack(
             cwd=staging_dir,
             env=env,
             text=True,
+            timeout=3600,
         )
         try:
             pack_output = json.loads(stdout)
@@ -676,10 +678,10 @@ def smoke_test_npm_tarball(
         local_args.append(str(cli_tarball.resolve()))
 
     if native_tarball is not None:
-        platform_key = subprocess.check_output(
+        platform_key = check_output_owned(
             [resolve_tool("node"), "-p", "process.platform + '-' + process.arch"],
             text=True,
-            timeout=30,
+            timeout=NODE_SMOKE_TIMEOUT,
         ).strip()
         target = cli.get("codexNativeTargets", {}).get(platform_key)
         if target is None:
@@ -703,7 +705,7 @@ def smoke_test_npm_tarball(
         env["CODEX_HOME"] = str(smoke_dir / "codex-home")
         Path(env["CODEX_HOME"]).mkdir()
         try:
-            subprocess.run(
+            run_owned(
                 [
                     resolve_tool("npm"),
                     "install",
@@ -746,22 +748,26 @@ def smoke_test_npm_tarball(
         if isinstance(launchers, str):
             launchers = {package_name: launchers}
         for launcher in launchers.values():
-            subprocess.run(["node", "--check", str(installed / launcher)], check=True)
+            run_owned(
+                [resolve_tool("node"), "--check", str(installed / launcher)],
+                check=True, timeout=NODE_SMOKE_TIMEOUT, stdout=sys.stdout, stderr=sys.stderr,
+            )
         if cli_tarball is not None:
             # Constructing the published SDK follows its own CLI and native resolution.
-            subprocess.run(
+            run_owned(
                 [
                     resolve_tool("node"), "--input-type=module", "-e",
                     "import { Codex } from '@openai/codex-sdk'; new Codex();",
                 ],
-                cwd=smoke_dir, env=env, check=True, timeout=30,
+                cwd=smoke_dir, env=env, check=True, timeout=NODE_SMOKE_TIMEOUT,
+                stdout=sys.stdout, stderr=sys.stderr,
             )
         if native_tarball is not None:
             launcher = smoke_dir / "node_modules" / ".bin" / "codex.cmd"
             for argument in ("--version", "--help"):
-                output = subprocess.check_output(
+                output = check_output_owned(
                     [str(launcher), argument], cwd=smoke_dir, env=env,
-                    text=True, timeout=30,
+                    text=True, timeout=NODE_SMOKE_TIMEOUT,
                 )
                 if argument == "--version" and output.strip() != f"codex-cli {cli['version']}":
                     raise RuntimeError(f"Unexpected installed CLI version: {output!r}")

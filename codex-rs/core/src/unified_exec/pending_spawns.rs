@@ -11,6 +11,7 @@ use super::process::UnifiedExecProcess;
 pub(crate) struct PendingSpawnRegistration {
     processes: Arc<StdMutex<Vec<Arc<UnifiedExecProcess>>>>,
     owner_runtime: Option<tokio::runtime::Handle>,
+    pub(super) runtime_timeout_ms: Option<std::num::NonZeroU32>,
     /// Set by the launch owner before its first native spawn. Unset means
     /// this request created no process;
     /// set says nothing about how the launch ended.
@@ -22,6 +23,7 @@ impl PendingSpawnRegistration {
         Self {
             processes: Arc::default(),
             owner_runtime: Some(owner),
+            runtime_timeout_ms: None,
             launch_attempted: Arc::default(),
         }
     }

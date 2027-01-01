@@ -246,6 +246,17 @@ impl ResponseLifecycle {
         {
             return false;
         }
+        // Logical-turn reports can carry the ID only inside timing_metrics.
+        // All supplied IDs must agree with the response already established by
+        // Created. An invalid or stale metric ID is not an unscoped report.
+        if let Some(metric_id) = event.timing_metrics.as_ref().and_then(|m| m.get("response_id")) {
+            return metric_id.as_str().is_some_and(|id| {
+                super::valid_receipt_identity(id)
+                    && self.response_id.as_deref() == Some(id)
+                    && supplied_id.is_none_or(|outer| outer == id)
+                    && !self.connection.responses.contains(id)
+            });
+        }
         match supplied_id {
             Some(id) => self.response_id.as_deref() == Some(id),
             // An unscoped report can only be attributed on a fresh connection.

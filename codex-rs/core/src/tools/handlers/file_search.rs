@@ -18,6 +18,7 @@ use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
 
 mod arguments;
 mod capture;
+mod projection;
 
 use arguments::Arguments;
 use capture::CaptureFailure;
@@ -27,8 +28,23 @@ const FILE_SEARCH_COUNT_STATS_DESCRIPTION: &str =
     "Count mode only: append ripgrep's final traversal statistics.";
 const FILE_SEARCH_MAX_COUNT_DESCRIPTION: &str =
     "JSON mode only: 1..1001 matching lines per file, including any caller lookahead.";
-const FILE_SEARCH_DESCRIPTION: &str =
-    "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8 and cancellation fail explicitly, never as complete search coverage. Does not grant worker command execution.";
+const FILE_SEARCH_PROJECTION_DESCRIPTION: &str = concat!(
+    "Uncapped JSON only: replace stdout with match_records, a bounded JSONL projection. ",
+    "Within each begin/end group, text matches are [line, byte offset, exact text, submatch count, first submatch or null for short previews]. ",
+    "Other records remain verbatim. Check match_records_complete; streams_complete is false because raw stdout is not returned.",
+);
+const FILE_SEARCH_PREVIEW_DESCRIPTION: &str = concat!(
+    "With project_matches and one pattern: of a long line return only the text around its first submatch, ",
+    "with [byte offset of that text in the line, byte length of the line without its terminator] as a sixth field.",
+);
+const FILE_SEARCH_DESCRIPTION: &str = concat!(
+    "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. ",
+    "Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. ",
+    "No shell, caller-selected executable, preprocessing, config file, or write options. ",
+    "Returns exact stdout (or project_matches records), stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. ",
+    "Capture is bounded to 8 MiB per stream or projected output and per input record, and 60 seconds; overflow, invalid UTF-8 and cancellation fail explicitly, never as complete search coverage. ",
+    "Does not grant worker command execution.",
+);
 const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture";
 const FILE_SEARCH_INVALID_UTF8: &str =
     "file search captured both streams, but did not produce valid UTF-8 text; search coverage is unverified";
@@ -36,6 +52,7 @@ const INSPECT_RETAINED_SEARCH_BYTES: &str = concat!(
     "For needed retained bytes, pass details.captures[].recovery.arguments to read_tool_output when present. ",
     "For further bytes, use the same capture's artifact_id and bytes selectors within captured_bytes. Retained bytes alone do not establish complete search coverage. ",
     "For further authorized acquisition, partition the original scope into bounded path/glob searches preserving matching and path eligibility. ",
+    "One file that is too dense by itself: page result:'lines' for one pattern at a time, which captures only previews, or use query_structured for JSON Lines. ",
     "Keep the original output requirements and track uncovered scope. ",
     "If only file names are required, use files; if only totals are required, count one pattern in one path per call: that needs no capture of lines.",
 );
@@ -104,6 +121,12 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             ("count_stats".into(), JsonSchema::boolean(Some(
                 FILE_SEARCH_COUNT_STATS_DESCRIPTION.into(),
             ))),
+            ("project_matches".into(), JsonSchema::boolean(Some(
+                FILE_SEARCH_PROJECTION_DESCRIPTION.into(),
+            ))),
+            ("preview_matches".into(), JsonSchema::boolean(Some(
+                FILE_SEARCH_PREVIEW_DESCRIPTION.into(),
+            ))),
             ("max_count".into(), JsonSchema {
                 minimum: Some(1.into()),
                 maximum: Some(1001.into()),
@@ -131,16 +154,22 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 "properties":{
                     "exit_code":{"type":"integer"},
                     "stdout":{"type":"string"},
+                    "match_records":{"type":"string"},
+                    "match_records_complete":{"const":true},
                     "stderr":{"type":"string"},
                     "regex_rejected":{"const":true},
                     "repair":{"type":"string"},
                     "search_backend":{"const":SEARCH_BACKEND},
-                    "streams_complete":{"const":true},
+                    "streams_complete":{"type":"boolean"},
                     "execution_state":{"const":ExecutionState::Exited},
                     "process_exited":{"const":true},
                     "environment_receipt":{"type":"object"}
                 },
-                "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
+                "required":["exit_code","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
+                "oneOf":[
+                    {"required":["stdout"],"properties":{"streams_complete":{"const":true}}},
+                    {"required":["match_records","match_records_complete"],"properties":{"streams_complete":{"const":false}}}
+                ],
                 "additionalProperties":false
             }).into()),
         })
@@ -229,26 +258,36 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     FunctionCallError::RespondToModel(message)
                 }
             })?;
+            let mut projection = args.project_matches.then(|| projection::Projection::new(args.preview_matches));
+            let output_key = if args.project_matches { "match_records" } else { "stdout" };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut capture_overflowed = false;
             let collect = async {
                 let (mut out_open, mut err_open) = (true, true);
                 while out_open || err_open {
-                    let (packet, target, open) = tokio::select! {
-                        packet = process.stdout_rx.recv(), if out_open => (packet, &mut stdout, &mut out_open),
-                        packet = process.stderr_rx.recv(), if err_open => (packet, &mut stderr, &mut err_open),
+                    let accepted = tokio::select! {
+                        packet = process.stdout_rx.recv(), if out_open => match packet {
+                            Some(packet) => match projection.as_mut() {
+                                Some(project) => project.push(&packet, &mut stdout),
+                                None => projection::append(&mut stdout, &packet),
+                            },
+                            None => {
+                                out_open = false;
+                                projection.as_ref().is_none_or(|project| project.finish(&mut stdout))
+                            }
+                        },
+                        packet = process.stderr_rx.recv(), if err_open => match packet {
+                            Some(packet) => projection::append(&mut stderr, &packet),
+                            None => {
+                                err_open = false;
+                                true
+                            }
+                        },
                     };
-                    if let Some(packet) = packet {
-                        if target.len() + packet.len() > MAX_STREAM_BYTES {
-                            let remaining = MAX_STREAM_BYTES - target.len();
-                            target.extend_from_slice(&packet[..remaining]);
-                            capture_overflowed = true;
-                            return Err(FILE_SEARCH_OVER_CAPTURE.to_owned());
-                        }
-                        target.extend(packet);
-                    } else {
-                        *open = false;
+                    if !accepted {
+                        capture_overflowed = true;
+                        return Err(FILE_SEARCH_OVER_CAPTURE.to_owned());
                     }
                 }
                 let code = (&mut process.exit_rx).await.map_err(|e| e.to_string())?;
@@ -313,7 +352,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     _ => None,
                 };
                 let exact_capture = native_exit.is_some() && !capture_overflowed;
-                let captures = retain_search_streams(&invocation, stdout, stderr, exact_capture).await;
+                let captures = retain_search_streams(&invocation, (output_key, stdout), stderr, exact_capture).await;
                 let message = file_search_prefix_recovery(&reason);
                 let mut failure = if cleanup_error.is_none() {
                     settled_search_failure(code, message)
@@ -327,7 +366,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 failure.details = Some(json!({
                     "search_backend":SEARCH_BACKEND,
                     "capture_failure":capture_failure,
-                    "streams_complete":exact_capture,
+                    "streams_complete":exact_capture && !args.project_matches,
+                    "capture_kind":output_key,
                     "exit_code":native_exit,
                     "execution_state":ExecutionState::observed(observed_exit, false),
                     "process_exited":observed_exit.then_some(true),
@@ -336,7 +376,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "coverage":{"complete":false,"lower_bound":true,"scope_exhausted":null,
                         "result_limit_hit":null,"read_errors":{"present":null},
                         "reasons":[if exact_capture {"cleanup_unconfirmed"} else {"exact_capture_incomplete"}]},
-                    "delivery":{"complete":false,"truncated":!exact_capture,"exact_capture_complete":exact_capture},
+                    "delivery":{"complete":false,"truncated":!exact_capture,
+                        "exact_capture_complete":exact_capture && !args.project_matches},
                     "captures":captures,
                 }));
                 return Err(FunctionCallError::structured(failure));
@@ -356,20 +397,20 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                         text.map_or_else(std::string::FromUtf8Error::into_bytes, String::into_bytes)
                     };
                     let captures = retain_search_streams(
-                        &invocation, into_bytes(stdout), into_bytes(stderr), true,
+                        &invocation, (output_key, into_bytes(stdout)), into_bytes(stderr), true,
                     ).await;
                     let mut failure = settled_search_failure(ToolFailureCode::Failed, FILE_SEARCH_INVALID_UTF8);
                     capture_recovery(&mut failure);
                     failure.details = Some(json!({
                         "search_backend":SEARCH_BACKEND,
                         "capture_failure":CaptureFailure::InvalidTextEncoding,
-                        "streams_complete":true,"exit_code":exit_code,
+                        "streams_complete":!args.project_matches,"capture_kind":output_key,"exit_code":exit_code,
                         "execution_state":ExecutionState::Exited,"process_exited":true,
                         "environment_receipt":environment_receipt,
                         "coverage":{"complete":false,"lower_bound":true,"scope_exhausted":null,
                             "result_limit_hit":null,"read_errors":{"present":null},
                             "reasons":["invalid_text_encoding"]},
-                        "delivery":{"complete":false,"truncated":false,"exact_capture_complete":true},
+                        "delivery":{"complete":false,"truncated":false,"exact_capture_complete":!args.project_matches},
                         "captures":captures,
                     }));
                     return Err(FunctionCallError::structured(failure));
@@ -377,10 +418,13 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             };
             let regex_rejected = exit_code == 2 && stdout.is_empty()
                 && stderr.trim_start().trim_start_matches("rg: ").starts_with("regex parse error:");
-            let mut result = json!({"exit_code":exit_code,"stdout":stdout,"stderr":stderr,
+            let mut result = json!({"exit_code":exit_code,(output_key):stdout,"stderr":stderr,
                 "search_backend":SEARCH_BACKEND,
-                "streams_complete":true,"execution_state":ExecutionState::Exited,"process_exited":true,
+                "streams_complete":!args.project_matches,"execution_state":ExecutionState::Exited,"process_exited":true,
                 "environment_receipt":environment_receipt});
+            if args.project_matches {
+                result["match_records_complete"] = true.into();
+            }
             if regex_rejected {
                 result["regex_rejected"] = true.into();
                 result["repair"] = FILE_SEARCH_PATTERN_REPAIR.into();

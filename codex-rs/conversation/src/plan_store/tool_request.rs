@@ -14,6 +14,8 @@ use super::withdrawal::WithdrawnWork;
 use crate::plan_store::PlanState;
 use crate::plan_store::same_steps;
 
+const PROPOSAL_SEPARATE_FROM_WITHDRAWAL: &str =
+    "register proposal inventory separately from a withdrawal; no changes were made";
 const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
     "inventory reconciliation is separate from checklist resolve; no changes were made";
 const RESOLVE_ONLY_FIELDS: &str =
@@ -102,6 +104,9 @@ impl PlanToolArgs {
             1 if self.inventory.is_some() && !self.resolve.is_empty() => {
                 Err(INVENTORY_SEPARATE_FROM_RESOLVE.into())
             }
+            1 if self.withdrawn.is_some() && self.inventory.as_ref().is_some_and(|i| i.proposal.is_some()) => {
+                Err(PROPOSAL_SEPARATE_FROM_WITHDRAWAL.into())
+            }
             1 => Ok(()),
             0 if self.withdrawn.is_some() => Ok(()),
             0 if !self.resolve.is_empty() => {
@@ -121,6 +126,7 @@ impl PlanToolArgs {
     /// The words that this call attributes to the user.
     pub fn quoted_words(&self) -> Option<&str> {
         self.withdrawn.as_ref().map(|work| work.user_words.as_str())
+            .or_else(|| Some(self.inventory.as_ref()?.proposal.as_ref()?.user_words.as_str()))
     }
 
     /// Only exact, identity-addressed completion is eligible. Explanation is
@@ -142,7 +148,7 @@ impl PlanToolArgs {
                         && requested.continues[0] == current.lineage.step_id(&prior.step)
                 }) => {}
             (None, None) if self.primary_action_count() == 0 && !self.resolve.is_empty() => {}
-            (None, Some(inventory)) if inventory.required.is_empty()
+            (None, Some(inventory)) if !inventory.adds_requirements()
                 && !inventory.dispositions.is_empty()
                 && inventory.dispositions.iter().all(|row| {
                     row.status.closes()
@@ -165,7 +171,7 @@ impl PlanToolArgs {
 
     pub(in crate::plan_store) fn anchors_new_work(&self, current: &PlanState) -> bool {
         self.anchor_work_input
-            && (self.inventory.as_ref().is_some_and(|update| !update.required.is_empty())
+            && (self.inventory.as_ref().is_some_and(InventoryUpdate::adds_requirements)
                 || self.plan.as_ref().zip(current.plan.as_ref()).is_some_and(|(plan, old)| {
                     !same_steps(&old.plan, plan.iter().map(|item| &item.step))
                         || old.plan.iter().zip(plan).any(|(old, new)| {

@@ -56,6 +56,7 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
             };
             let error = TurnError {
                 message: message.clone(),
+                replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
                     turn_kind: turn_kind.into(),
                 }),

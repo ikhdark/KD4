@@ -1,3 +1,5 @@
+//! Build separate retrieval and activation text for registered tool contracts.
+
 use crate::LoadableToolSpec;
 use crate::ResponsesApiNamespaceTool;
 use crate::ResponsesApiTool;
@@ -19,6 +21,11 @@ pub struct ToolSearchEntry {
     pub search_text: String,
     /// Operation-specific provider title, not connector or namespace prose.
     pub callable_title: Option<String>,
+    /// For annotated contracts, use the original operation text (even when
+    /// empty) instead of generated provenance and schema reconstruction advice.
+    pub operation_description: Option<String>,
+    /// Additional source identities, never evidence of a callable by themselves.
+    pub source_labels: Vec<String>,
     pub tool_names: Vec<String>,
     pub output: Arc<LoadableToolSpec>,
     /// Shared MCP definitions are normalized only after selection; owned entries already are.
@@ -29,7 +36,7 @@ impl ToolSearchEntry {
     /// Positive evidence for one namespace member, without copying its schema.
     pub fn callable_function_search_text(tool: &ResponsesApiTool) -> String {
         let mut parts = String::new();
-        append_function_search_text(tool, &mut parts, true);
+        append_function_search_text(tool, &mut parts, Some(&tool.description));
         parts
     }
 
@@ -47,12 +54,15 @@ impl ToolSearchEntry {
             };
             append_activation_description(title, &mut parts, tool_name);
         }
+        let mut append_operation = |tool: &ResponsesApiTool| {
+            let description = self.operation_description.as_deref().unwrap_or(&tool.description);
+            append_function_search_text(tool, &mut parts, Some(description));
+        };
         match self.output.as_ref() {
-            LoadableToolSpec::Function(tool) => append_function_search_text(tool, &mut parts, true),
+            LoadableToolSpec::Function(tool) => append_operation(tool),
             LoadableToolSpec::Namespace(namespace) => {
-                for tool in &namespace.tools {
-                    let ResponsesApiNamespaceTool::Function(tool) = tool;
-                    append_function_search_text(tool, &mut parts, true);
+                for ResponsesApiNamespaceTool::Function(tool) in &namespace.tools {
+                    append_operation(tool);
                 }
             }
         }
@@ -109,6 +119,8 @@ impl ToolSearchInfo {
             entry: ToolSearchEntry {
                 search_text,
                 callable_title: None,
+                operation_description: None,
+                source_labels: Vec::new(),
                 tool_names,
                 output,
                 normalize_on_selection: true,
@@ -165,6 +177,8 @@ impl ToolSearchInfo {
             entry: ToolSearchEntry {
                 search_text,
                 callable_title: None,
+                operation_description: None,
+                source_labels: Vec::new(),
                 tool_names: tool_names(&output),
                 output: Arc::new(output),
                 normalize_on_selection: false,
@@ -197,7 +211,7 @@ fn tool_names(spec: &LoadableToolSpec) -> Vec<String> {
 fn default_tool_search_text(spec: &ToolSpec) -> Option<String> {
     let mut parts = String::new();
     match spec {
-        ToolSpec::Function(tool) => append_function_search_text(tool, &mut parts, false),
+        ToolSpec::Function(tool) => append_function_search_text(tool, &mut parts, None),
         ToolSpec::Namespace(namespace) => {
             if !namespace.tools.is_empty() {
                 push_search_part(&mut parts, &namespace.name);
@@ -235,22 +249,26 @@ fn append_namespace_member_search_text(
         parts,
         &code_mode_name_for_tool_name(&crate::ToolName::namespaced(namespace, tool.name.clone())),
     );
-    append_function_search_text(tool, parts, false);
+    append_function_search_text(tool, parts, None);
 }
 
-fn append_function_search_text(tool: &ResponsesApiTool, parts: &mut String, activation: bool) {
+fn append_function_search_text(
+    tool: &ResponsesApiTool,
+    parts: &mut String,
+    activation_description: Option<&str>,
+) {
     push_search_part(parts, &tool.name);
     let words = identifier_search_words(&tool.name);
     // Only de-duplicate retrieval text; keep the existing callable-length input to BM25.
-    if activation || words != tool.name {
+    if activation_description.is_some() || words != tool.name {
         push_search_part(parts, &words);
     }
-    if activation {
-        append_activation_description(&tool.description, parts, Some(&tool.name));
+    if let Some(description) = activation_description {
+        append_activation_description(description, parts, Some(&tool.name));
     } else {
         push_search_part(parts, &tool.description);
     }
-    append_schema_search_text(&tool.parameters, parts, activation.then_some(tool.name.as_str()));
+    append_schema_search_text(&tool.parameters, parts, activation_description.map(|_| tool.name.as_str()));
 }
 
 fn append_output_search_text(tool: &ResponsesApiTool, parts: &mut String) {

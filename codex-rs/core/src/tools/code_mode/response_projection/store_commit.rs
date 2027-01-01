@@ -4,6 +4,28 @@ use serde_json::Value as JsonValue;
 
 use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Status {
+    Rejected,
+    Unknown,
+}
+
+pub(super) fn status(receipt: &JsonValue) -> Status {
+    super::super::receipt_status::receipt_status(&receipt["store_commit"]).unwrap_or(Status::Unknown)
+}
+
+pub(super) fn is_store_commit_failure(receipt: &JsonValue) -> bool {
+    receipt["kind"] == "code_mode_store_commit_failure" && receipt["version"].as_u64() == Some(1)
+}
+
+/// The error that ended the script itself, which the receipt of its stored values can wrap.
+pub(in crate::tools::code_mode) fn script_failure(error: &str) -> std::borrow::Cow<'_, str> {
+    serde_json::from_str::<JsonValue>(error).ok().filter(is_store_commit_failure)
+        .and_then(|receipt| receipt["script_error"].as_str().map(str::to_owned))
+        .map_or(error.into(), Into::into)
+}
+
 pub(super) fn store_commit_receipt(
     script_error: Option<&str>,
     nested_results: &[CodeModeNestedResultEvidence],
@@ -13,11 +35,7 @@ pub(super) fn store_commit_receipt(
     // effect journal. A returned result proves observation, not rollback.
     script_error
         .and_then(|error| serde_json::from_str::<JsonValue>(error).ok())
-        .filter(|receipt| {
-            receipt.get("kind").and_then(JsonValue::as_str)
-                == Some("code_mode_store_commit_failure")
-                && receipt.get("version").and_then(JsonValue::as_u64) == Some(1)
-        })
+        .filter(is_store_commit_failure)
         .map(|mut receipt| {
             receipt["automatic_replay_allowed"] = JsonValue::Bool(false);
             receipt["observed_nested_call_ids"] = serde_json::json!(

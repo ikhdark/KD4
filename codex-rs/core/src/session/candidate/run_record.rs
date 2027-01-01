@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-const RECORD_KIND: &str = "runs_of_changes";
+use super::RUNS_OF_CHANGES as RECORD_KIND;
 
 pub(in crate::session) async fn record_runs(session: &Session, turn: &TurnContext, ran: &[Ran], gap: Option<&RuntimeGap>) {
     if ran.is_empty() && gap.is_none() {
@@ -21,19 +21,34 @@ pub(in crate::session) async fn record_runs(session: &Session, turn: &TurnContex
     session.record_diagnostic(RECORD_KIND, json!({"turn_id": turn.sub_id, "runs": runs(ran), "gap": gap})).await;
 }
 
-/// One row for each run. Its evidence says how it is linked to the files, not which lines it reached.
+/// Separate launches, subprocesses and visits even if the command and timestamp coincide.
+/// A launch can link some files by compilation and others by loading them.
 fn runs(ran: &[Ran]) -> Vec<Value> {
     let mut rows = BTreeMap::<_, Vec<_>>::new();
-    for Ran { path, command, started, evidence } in ran {
-        let started = started.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        rows.entry((started, command, json!(evidence).to_string())).or_default().push((path, evidence));
+    for run in ran {
+        rows.entry((run.order(), run.evidence, run.failure)).or_default().push(run);
     }
-    let rows = rows.into_iter().map(|((started, command, _), files)| json!({
-        "command": command,
-        "started_at_ms": started,
-        "evidence": files[0].1,
-        // The names from a worker's scope have other separators.
-        "files": files.iter().map(|(path, _)| path.components().collect::<PathBuf>()).collect::<Vec<_>>(),
-    }));
-    rows.collect()
+    let millis = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    rows.into_values().map(|files| {
+        let run = files[0];
+        let (thread, call) = run.owner().unzip();
+        json!({
+            "command": run.command,
+            "started_at_ms": millis(run.started),
+            "observed_at_ms": millis(run.observed),
+            "occurrence": run.occurrence,
+            "thread_id": thread,
+            "call_id": call,
+            "case_sha256": run.case_sha256,
+            "evidence": run.evidence,
+            "covered": run.covers(),
+            "failure": run.failure,
+            // Keep legacy path lists, with revision bindings at the same indices.
+            "files": files.iter().map(|run| run.path.components().collect::<PathBuf>()).collect::<Vec<_>>(),
+            "revisions": files.iter().map(|run| json!({
+                "source_sha256":run.source_sha256, "layout_origin":run.layout_origin,
+                "linked_path":run.linked_path,
+            })).collect::<Vec<_>>(),
+        })
+    }).collect()
 }

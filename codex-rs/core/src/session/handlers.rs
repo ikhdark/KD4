@@ -124,6 +124,7 @@ async fn default_turn_or_report(
                 id: sub_id,
                 msg: EventMsg::Error(ErrorEvent {
                     message: error.to_string(),
+                    replay_disposition: None,
                     codex_error_info: Some(error_info),
                 }),
             })

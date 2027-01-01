@@ -155,12 +155,9 @@ async fn select_and_deliver(
     let source_thread_id = args.source_thread_id.unwrap_or(invocation.session.thread_id);
     attempt.source_thread_id = source_thread_id;
     // Do not put arbitrary malformed argument text into diagnostic logs.
-    attempt.artifact_id = args.artifact_id
-        .parse::<crate::tools::command_output_artifact::ToolOutputArtifactId>()
-        .ok()
-        .map(|id| id.to_string())
-        .filter(|id| id == &args.artifact_id)
-        .unwrap_or_default();
+    if codex_tool_artifacts::command_log::parse_handle(&args.artifact_id).is_some() {
+        attempt.artifact_id = args.artifact_id.clone();
+    }
     attempt.phase = RecoveryPhase::Authorization;
     let foreign_source = authorize_owner(invocation, source_thread_id).await?;
     if args.audit_only {
@@ -208,11 +205,19 @@ async fn select_and_deliver(
     let mut halved_after_stall = false;
     attempt.phase = RecoveryPhase::CommandSelection;
     loop {
-        let Some((mut output, origin)) = crate::tools::command_output_artifact::capture::read_command_log_with_origin(
+        let selected = crate::tools::command_output_artifact::capture::read_command_log_with_origin(
             invocation.step_context.turn.config.codex_home.as_path(),
             &source_thread_id.to_string(), &args.artifact_id,
             &selectors, command_limit, search_wire_limit, Some(&invocation.cancellation_token),
-        ).await.map_err(|error| FunctionCallError::RespondToModel(error.for_model()))? else {
+        ).await;
+        let Some((mut output, origin)) = (match selected {
+            Ok(result) => result,
+            Err(ReadToolOutputError::Expired) => {
+                let message = missing_artifact_error(invocation, &args.artifact_id, source_thread_id).await;
+                return Err(FunctionCallError::RespondToModel(message));
+            }
+            Err(error) => return Err(FunctionCallError::RespondToModel(error.for_model())),
+        }) else {
             if command_identity.is_some() {
                 return Err(FunctionCallError::RespondToModel(COMMAND_LOG_DISAPPEARED.into()));
             }

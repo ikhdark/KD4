@@ -22,7 +22,7 @@ mod typescript;
 
 pub(super) use projections::{code_outline_sections, item_sections, outline_sections};
 use rust_attributes::{ModulePath, RustPrefix};
-pub use syntax_advisories::{javascript_extra_closer, syntax_regression};
+pub use syntax_advisories::{javascript_extra_closer, syntax_regression, SyntaxAdvisories};
 
 pub use existing_test_changes::existing_tests_changed;
 pub use layout::executable_syntax;

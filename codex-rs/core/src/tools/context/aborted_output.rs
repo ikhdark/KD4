@@ -59,8 +59,9 @@ impl AbortedToolOutput {
             execution_state: recovery.execution_state,
             dispatch_state: None,
             effects: recovery.effects,
-            // Whether the call is still wanted is not the harness's decision; repeating it is harmless.
-            retry_safe: recovery.repeatable || recovery.effects == ToolEffectsState::None,
+            // A completed handler can decline a transition without permitting a replay.
+            retry_safe: recovery.repeatable || (recovery.effects == ToolEffectsState::None
+                && recovery.execution_state != ToolExecutionState::Completed),
             safe_next_actions: vec![recovery.next_action.to_string()],
             live_operations: recovery.live_operations.clone(),
             field_errors: Vec::new(),

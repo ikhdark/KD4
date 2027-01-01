@@ -13,7 +13,6 @@ use std::time::SystemTime;
 
 use super::McpConnectionManager;
 use super::ShutdownCompletion;
-use super::deferred_catalog::DeferredCatalogRegistration;
 use super::deferred_catalog::deferred_catalog_key;
 use super::deferred_catalog::find_deferred_catalog;
 use crate::elicitation::ElicitationRequestManager;
@@ -269,12 +268,6 @@ impl McpConnectionManager {
                 Some(key) => find_deferred_catalog(key).await,
                 None => None,
             };
-            let deferred_registration = deferred_key.map(|key| {
-                Arc::new(DeferredCatalogRegistration {
-                    key,
-                    invalidation: AtomicU64::new(0),
-                })
-            });
             emit_update(
                 startup_submit_id.as_str(),
                 &tx_event,
@@ -307,7 +300,7 @@ impl McpConnectionManager {
                 supports_openai_form_elicitation,
                 Arc::clone(&tool_catalog_revision),
                 discover_tools,
-                deferred_registration,
+                deferred_key,
             );
             let server_name = server_name.clone();
             if let Some(catalog) = deferred_catalog {
@@ -435,7 +428,7 @@ impl McpConnectionManager {
                         .unwrap_or(crate::rmcp_client::DEFAULT_TOOL_TIMEOUT);
                     // Bound setup preceding the client's own timers too. Do not cancel
                     // shared startup: a late server can enter the next turn's snapshot.
-                    tokio::time::timeout(startup.saturating_add(discovery), client.client())
+                    tokio::time::timeout(startup.saturating_add(discovery), client.ready(discovery))
                 }),
         )
         .await;

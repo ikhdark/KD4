@@ -26,6 +26,8 @@ pub struct ProviderObservation {
     /// Bounded server-reported timing (`server_timing` phase only); never client-measured.
     pub server_timing: Option<serde_json::Value>,
     pub server_timing_invalid: bool,
+    /// Client socket timestamps, finalized only on an admitted terminal frame.
+    pub ingress_process_us: Option<Box<crate::ResponseIngress>>,
     pub created_at: Option<f64>,
     pub completed_at: Option<f64>,
     pub safety_buffering: bool,
@@ -46,6 +48,9 @@ pub struct ProviderObservation {
 
 /// Telemetry for Responses WebSocket transport.
 pub trait WebsocketTelemetry: Send + Sync {
+    /// Published before reading the first frame, even if no terminal frame follows.
+    fn on_response_ingress(&self, _ingress: crate::ResponseIngressTracker) {}
+
     fn on_provider_observation(&self, _observation: ProviderObservation) {}
 
     /// Fresh parsed response evidence; never called for replayed handshake metadata.
