@@ -13,6 +13,7 @@ use codex_agent_task_store::MAX_OBSERVATION_LIMIT;
 use serde_json::json;
 
 use crate::agent::attempt_result::AgentAttemptResult;
+use crate::agent::attempt_result::omit_host_evidence;
 use crate::agent::attempt_result::stored_attempt_locator;
 use super::GET_AGENT_TASK_TOOL;
 use super::assignment_refusal;
@@ -29,6 +30,8 @@ const ASSIGNMENT_REQUIRED: &str = concat!(
     "Pass the assignment_id returned for this task by agent_control/spawn or agent_team/list typed_tasks. ",
     "Only a bound worker reading its own active task may omit both assignment_id and attempt_id.",
 );
+/// The field of `GetAgentTaskResult` that says what a copy leaves out.
+const LEFT_OUT: &str = "left_out";
 const STALE_SELF_LOOKUP: &str =
     "agent_task/get: this turn's bound attempt is no longer current and active.";
 
@@ -78,7 +81,7 @@ pub(super) async fn handle_get_agent_task(
             source_freshness,
         }));
     }
-    let task = coordinator.get_agent_task(assignment_id, Some(observation_limit)).await
+    let mut task = coordinator.get_agent_task(assignment_id, Some(observation_limit)).await
         .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
     // Authorization precedes this snapshot. An intervening amendment must not
     // silently substitute another attempt for a bound self lookup.
@@ -104,9 +107,12 @@ pub(super) async fn handle_get_agent_task(
             .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?,
         None => None,
     };
+    let source_freshness = SourceFreshness::observe(&invocation, task.receipt.as_ref()).await;
+    let left_out = omit_host_evidence(&mut task.current_attempt, task.receipt.as_mut());
     let mut result = GetAgentTaskResult {
+        left_out,
         independent_reviews,
-        source_freshness: SourceFreshness::observe(&invocation, task.receipt.as_ref()).await,
+        source_freshness,
         task,
         bootstrap_recovery: None,
     };
@@ -176,6 +182,8 @@ struct GetAgentTaskArgs {
 
 #[derive(Debug, Serialize)]
 pub(super) struct GetAgentTaskResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out: Option<&'static str>,
     pub(super) task: AgentTask,
     /// What reviewers say about the current attempt. Evidence for the root, not acceptance.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,7 +216,13 @@ impl ToolOutput for GetAgentTaskResult {
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        let view = display::task(tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL));
+        // The display order applies to a view of the task alone, so the notice joins it afterwards.
+        let mut view = tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL);
+        let left_out = view.as_object_mut().and_then(|fields| fields.shift_remove(LEFT_OUT));
+        let mut view = display::task(view);
+        if let (Some(fields), Some(left_out)) = (view.as_object_mut(), left_out) {
+            fields.shift_insert(0, LEFT_OUT.to_owned(), left_out);
+        }
         tool_output_response_item(call_id, payload, &view, Some(true), GET_AGENT_TASK_TOOL)
     }
 

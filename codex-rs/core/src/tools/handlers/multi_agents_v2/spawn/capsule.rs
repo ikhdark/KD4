@@ -61,7 +61,9 @@ pub(super) async fn construct_and_attach_task_capsule(
         relation: assignment.relation,
     };
     let original = serde_json::to_string(&capsule)?;
-    let mut projected = project_payload(original.clone());
+    // Decide once, on the contract itself: optional hints must not change it.
+    let keep_entries = fits_launch(&original);
+    let mut projected = project_payload(&original, keep_entries);
     let rendered = TaskCapsuleFragment::new(projected.clone()).render();
     let mut budget = ModelContextBudget::default();
     if !budget.try_take(&rendered) {
@@ -86,7 +88,7 @@ pub(super) async fn construct_and_attach_task_capsule(
         original.clone()
     } else {
         let enriched = serde_json::to_string(&capsule)?;
-        projected = project_payload(enriched.clone());
+        projected = project_payload(&enriched, keep_entries);
         enriched
     };
     store
@@ -99,23 +101,32 @@ pub(super) fn model_capsule_payload(capsule: PreparedCapsule) -> String {
     capsule.projected
 }
 
-/// Keep the canonical capsule complete and drop only the per-file entries of a
-/// large recursive write scope from the launch payload. Never drop contract
-/// scopes, dependency pins or the manifest digest.
-fn project_payload(payload: String) -> String {
-    if ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(payload.clone()).render()) {
-        return payload;
-    }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&payload) else {
-        return payload;
+/// The launch copy of a canonical capsule, which itself stays complete. Only the
+/// host compares content hashes, so a manifest entry keeps its path and, for a
+/// file that did not exist yet, `existed`. Without `keep_entries` they are
+/// dropped and counted: a manifest too large for the launch says little that its
+/// recursive scope does not. Never drop contract scopes, dependency pins or the
+/// manifest digest.
+fn project_payload(payload: &str, keep_entries: bool) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return payload.to_owned();
     };
     let Some(manifest) = value.get_mut("source_manifest").and_then(serde_json::Value::as_object_mut) else {
-        return payload;
+        return payload.to_owned();
     };
-    let omitted = manifest.get("entries").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
-    if omitted != 0 {
-        manifest.insert("entries".to_string(), serde_json::Value::Array(Vec::new()));
-        manifest.insert("entries_omitted".to_string(), omitted.into());
+    let Some(entries) = manifest.get_mut("entries").and_then(serde_json::Value::as_array_mut) else {
+        return payload.to_owned();
+    };
+    if keep_entries {
+        for entry in entries.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            entry.retain(|key, value| key == "path" || (key == "existed" && value.as_bool() == Some(false)));
+        }
+    } else {
+        let omitted = entries.len();
+        entries.clear();
+        if omitted != 0 {
+            manifest.insert("entries_omitted".to_string(), omitted.into());
+        }
     }
     value.to_string()
 }
@@ -150,12 +161,18 @@ pub(super) fn capsule_with_launch_pins(
     };
     // Retry compaction only on the original, which has no inferred locators.
     launch_if_fits(append(&capsule.projected)?)
-        .or_else(|| launch_if_fits(project_payload(append(&capsule.original)?)))
+        .or_else(|| {
+            let pinned = append(&capsule.original)?;
+            [true, false].into_iter().find_map(|keep_entries| launch_if_fits(project_payload(&pinned, keep_entries)))
+        })
 }
 
 fn launch_if_fits(launch: String) -> Option<String> {
-    let rendered = TaskCapsuleFragment::new(launch.clone()).render();
-    ModelContextBudget::default().try_take(&rendered).then_some(launch)
+    fits_launch(&launch).then_some(launch)
+}
+
+fn fits_launch(launch: &str) -> bool {
+    ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(launch.to_owned()).render())
 }
 
 /// The first version that fits beside the contract. Nothing of the contract gives way to it.

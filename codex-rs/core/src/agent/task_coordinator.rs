@@ -4,6 +4,7 @@ mod attempt_writes;
 mod bindings;
 mod launch_lease;
 mod metrics;
+mod parked;
 mod terminal;
 
 pub(crate) use terminal::TerminalRecovery;
@@ -33,10 +34,14 @@ use tokio::sync::OnceCell;
 pub(crate) use bindings::ActiveTypedFollowup;
 pub(crate) use bindings::TypedFollowupAttempt;
 pub(crate) use launch_lease::TaskLaunchLease;
+pub(crate) use parked::WaitingWorker;
+pub(crate) use parked::partial_result_locator;
+pub(crate) use parked::report_waiting_workers;
 pub(crate) use terminal::TerminalDispatchOwner;
 pub(crate) use terminal::terminal_completion_diagnostics;
 pub(crate) use terminal::turn_interrupted_boundary;
 use metrics::TaskMetricIndex;
+use parked::ParkedWorkers;
 use terminal::TerminalDispatchRetry;
 
 /// Absolute path selected from the admitted repository, even for a nested cwd.
@@ -130,6 +135,7 @@ pub(crate) struct AgentTaskCoordinator {
     /// Settled sequences still visible in the durable pending set.
     reconciled_terminal_outcomes: Arc<Mutex<ReconciledTerminalOutcomes>>,
     heartbeat_receipts: Arc<Mutex<HeartbeatReceipts>>,
+    parked_workers: Arc<Mutex<ParkedWorkers>>,
 }
 
 struct TypedActorHeartbeatReceipt {

@@ -5,8 +5,10 @@ mod source_hashes;
 
 use super::*;
 use crate::agent::control::completion::Acceptance;
+use crate::agent::task_coordinator::partial_result_locator;
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::PartialResultDraft;
+use codex_agent_task_store::PartialResultStatus;
 
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const PARTIAL_VALIDATION: &str = "partial_result_validation";
@@ -15,16 +17,19 @@ const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL e
     Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
     conflicting publications are rejected and an identical immediate retry is idempotent. \
     Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. \
+    For a patch that could not land, a locator is enough: your thread ID, the artifact_id and its byte range, which root can open. \
     Source declarations are not host-verified acquisition or freshness proof. \
     The full result JSON is limited to 64 KiB. \
-    Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. \
-    The parent retrieves it through agent_task/partial_result and independently evaluates it; \
+    Publishing alone notifies the root only while it waits without targets. If you then wait with mailbox_only and the root has not read your latest publication, \
+    its next request names you, the summary and the call that reads it, once per publication. So put what you need from the root in result.summary. \
+    A publication is not an accepted deliverable, a sealed receipt or terminal completion. \
+    The root retrieves it through agent_task/partial_result and independently evaluates it; \
     final receipt/completion workflows are unchanged.";
 const PUBLISH_EXPECTED_VERSION: &str =
     "Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.";
 const PARTIAL_SUMMARY: &str = "Nonempty intermediate-result summary.";
 const PARTIAL_EVIDENCE: &str =
-    "Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient.";
+    "Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient, except the locator of a patch that could not land.";
 const PARTIAL_SOURCE_IDENTITY: &str = "Exact source path/revision or immutable evidence identity.";
 const PARTIAL_SOURCE_HASH: &str = concat!(
     "For a workspace file read in Code Mode this turn, use its displayed source_sha256 prefix (12–63 hex digits) with identity set to its path under cwd. ",
@@ -103,29 +108,18 @@ impl ToolOutput for PartialResultOutput {
     }
 }
 
-fn output(
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-    result: Option<AgentPartialResult>,
-    request: Option<&GetArgs>,
-) -> PartialResultOutput {
-    let mut arguments = json!({"assignment_id": assignment_id, "attempt_id": attempt_id});
-    if let Some(version) = result.as_ref().map(|row| row.version)
-        .or_else(|| request.and_then(|request| request.version))
-    {
-        arguments["version"] = json!(version);
-    }
-    let retrieval = json!({
-        "tool": "agent_task",
-        "arguments": {"operation": "partial_result", "arguments": arguments},
-    });
-    PartialResultOutput {
-        partial_result: result,
-        acceptance: Acceptance::NotEvaluated,
-        completes_assignment: false,
-        retrieval,
-    }
+/// What the publisher does not know yet. It wrote the rest itself, and `retrieval` returns the
+/// stored publication with its full source hashes.
+#[derive(Serialize)]
+struct PublishedOutput {
+    version: u32,
+    status: PartialResultStatus,
+    acceptance: Acceptance,
+    completes_assignment: bool,
+    retrieval: JsonValue,
 }
+
+impl_json_output!(PublishedOutput, PUBLISH_TOOL);
 
 async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let ToolInvocation {
@@ -161,12 +155,14 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
         .await
         // Draft validation and version refusals occur before any write.
         .map_err(|error| assignment_refusal(PUBLISH_TOOL, PARTIAL_VALIDATION, error))?;
-    Ok(boxed_tool_output(output(
-        binding.assignment_id,
-        result.attempt_id,
-        Some(result),
-        None,
-    )))
+    coordinator.record_publication(&result);
+    Ok(boxed_tool_output(PublishedOutput {
+        version: result.version,
+        status: result.status,
+        acceptance: Acceptance::NotEvaluated,
+        completes_assignment: false,
+        retrieval: partial_result_locator(binding.assignment_id, result.attempt_id, Some(result.version)),
+    }))
 }
 
 async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -187,7 +183,21 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .get_agent_partial_result(&root, assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    let response = output(assignment_id, observed_attempt, result, Some(&args));
+    let version = result.as_ref().map(|row| row.version).or(args.version);
+    let response = PartialResultOutput {
+        partial_result: result,
+        acceptance: Acceptance::NotEvaluated,
+        completes_assignment: false,
+        retrieval: partial_result_locator(assignment_id, observed_attempt, version),
+    };
+    // Even a clipped result with its recovery answers the worker's call for attention. Complete
+    // delivery, recorded below, is a stricter fact.
+    if let Some(result) = &response.partial_result
+        && !invocation.step_context.turn.session_source.is_non_root_agent()
+        && !invocation.cancellation_token.is_cancelled()
+    {
+        coordinator.record_root_read(result);
+    }
     if let Some(result) = &response.partial_result
         && reports_fit(&response, &invocation).await
     {

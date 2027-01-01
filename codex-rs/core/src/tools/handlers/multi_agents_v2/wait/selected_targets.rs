@@ -11,6 +11,7 @@ use crate::FunctionCallError;
 use crate::agent::control::completion::ChildCompletionSelection;
 use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;
+use crate::agent::task_coordinator::WaitingWorker;
 
 use super::super::target::resolve_agent_target;
 use super::super::task_store_errors::task_store_context_error;
@@ -31,6 +32,10 @@ const SELECTED_TARGET_RESOLUTIONS: usize = 8;
 const STOPPED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const STOPPED_WAKE: &str =
     "None of the pending agents is working. They were stopped and keep their work: followup_task continues one, agent_control/abandon ends its assignment.";
+const PARKED_WAKE: &str = concat!(
+    "None of the pending agents is working. Those listed here published a result you have not read and wait for a message. ",
+    "Read it with the given call and answer with send_message:",
+);
 const AMENDED_WAKE: &str = concat!(
     "None of the pending agents is working. An amended task has had no followup_task yet: ",
     "send one with its new attempt_id to start the correction. ",
@@ -96,7 +101,7 @@ pub(super) async fn wait_for_selected_targets(
             wake = async {
                 tokio::select! {
                     biased;
-                    _ = open.input.steered() => STEERED_WAKE,
+                    _ = open.input.steered() => STEERED_WAKE.to_string(),
                     wake = none_working(session, || Some(threads.clone())) => wake,
                 }
             } => {
@@ -136,7 +141,7 @@ pub(super) async fn wait_for_selected_targets(
     }
     let mut result = WaitAgentResult::selected(completion, recovery);
     if let Some(wake) = early_end {
-        result.message = wake.into();
+        result.message = wake;
     }
     if !left_out.is_empty() {
         result.message.push_str(&still_queued(&left_out));
@@ -145,36 +150,44 @@ pub(super) async fn wait_for_selected_targets(
 }
 
 /// Ends when nothing can complete the wait any more: no agent works, and one was stopped, lost
-/// its process or has an amended task that was never sent to it. Two looks in a row leave a
-/// follow-up that was just sent the time to start.
+/// its process, has an amended task that was never sent to it or waits on the root itself. Two
+/// looks in a row leave a follow-up or message that was just sent the time to start.
 /// `None` from `awaited` means that something can still start by itself.
 pub(super) async fn none_working(
     session: &crate::session::session::Session,
     awaited: impl Fn() -> Option<Vec<ThreadId>>,
-) -> &'static str {
+) -> String {
+    let coordinator = session.services.agent_control.task_coordinator();
     let mut seen_before = false;
     loop {
         let awaited = awaited();
         let (mut working, mut stopped) = (awaited.is_none(), false);
         let threads = awaited.unwrap_or_default();
+        let waiting = coordinator.waiting_on_root(|worker| threads.contains(&worker.thread_id)).await;
         for thread in &threads {
             match session.services.agent_control.get_status(*thread).await {
-                AgentStatus::PendingInit | AgentStatus::Running => working = true,
+                AgentStatus::PendingInit | AgentStatus::Running => {
+                    working |= !waiting.iter().any(|worker| worker.thread_id == *thread);
+                }
                 AgentStatus::Interrupted => stopped = true,
                 _ => {}
             }
         }
         let wake = if working {
             None
+        } else if !waiting.is_empty() {
+            let workers = waiting.iter().map(WaitingWorker::describe).collect::<Vec<_>>();
+            Some(format!("{PARKED_WAKE} {}", serde_json::Value::from(workers)))
         } else if correction_unsent(session, &threads).await {
-            Some(AMENDED_WAKE)
+            Some(AMENDED_WAKE.to_string())
         } else {
-            stopped.then_some(STOPPED_WAKE)
+            stopped.then(|| STOPPED_WAKE.to_string())
         };
+        let nothing_works = wake.is_some();
         if let Some(wake) = wake && seen_before {
             return wake;
         }
-        seen_before = wake.is_some();
+        seen_before = nothing_works;
         tokio::time::sleep(STOPPED_CHECK_INTERVAL).await;
     }
 }

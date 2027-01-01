@@ -83,7 +83,7 @@ Agent tools are top-level model tools (default namespace `agents`); never call t
 The checkout is shared and edits are visible at once. Scopes are advisory and commands are not sandboxed to them: account for generated files, caches and shared services.
 Give a worker its own checkout only when a substantial implementation would collide with other edits or builds. In a Git-ignored folder of the repository run `git worktree add --detach <folder> <commit>`, with the commit that `git stash create` prints for uncommitted tracked changes, or HEAD if it prints nothing. Copy over the untracked files the work needs, then run `git add -A` and `git write-tree` there and keep the printed tree: it is what the worker starts from. Spawn with cwd set to that folder.
 To integrate, run `git add -A` and `git diff --cached --binary --output=<patch file> <tree>` there, review the patch and run `git apply <patch file>` in the shared checkout. Resolve what does not apply by what each side fixes, and run the combined result. Once nothing in the folder is needed, run `git worktree remove --force <folder>`.
-Artifacts belong to their thread; a handle grants no access. Hand over exact bounded evidence with source identity and ranges, not copies of large sources.
+Open a worker's artifact with read_tool_output and `source_thread_id`; workers cannot open yours or a peer's. Hand over evidence with its source and range, not large copies.
 Reuse a build only when source, settings and workload match. Recover live handles and lost receipts through their owner; never duplicate execution. An artifact path does not prove completion, nor an interruption that a process ended.
 User limits count for the whole team in the user's unit and are a ceiling, not a quota. At the limit stop new work, reconcile effects in flight and counts, and report. Honor pause, stop and no-delegation."#;
 
@@ -92,13 +92,14 @@ pub const WORKER_GUIDE: &str = r#"You are a worker with one assigned outcome and
 Own the assignment through permitted verification, make routine decisions yourself, and stop when the outcome and its evidence are complete.
 Escalate only scope or authority expansion, assignment conflicts, contract decisions that affect others, or concrete blockers.
 Establish the relevant callers and invariants first. Trace the trigger through the owner to the affected consumer, including failure paths and prior fixes, and challenge the assumptions you were given.
-The checkout is shared and edits are visible at once. Artifacts belong to their thread: do not open another thread's, and hand over exact bounded evidence instead of copies.
+The checkout is shared and edits are visible at once. Root can open your artifacts, but you cannot open root's or a peer's. Hand over exact bounded evidence instead of copies.
 If startup or access is blocked, report the exact error, path and unread scope once, leave shared recovery to root and continue independent work.
 Recover live handles and receipts through their owner; never duplicate execution. User limits count for the whole team.
 
 # Handoff
 
 Write a report file only when it is authorized and in your write scope; its format comes with that assignment. Do not send progress to ancestors.
+If a finished patch cannot land, do not retype it: print it with a small max_output_tokens and give your thread ID (`$env:CODEX_THREAD_ID`), the artifact_id and byte range in the receipt.
 Keep the final answer to status, counts, absolute report paths and blockers."#;
 
 // The capsule selects these instructions from the admitted contract. Dynamic
@@ -136,9 +137,8 @@ pub const TYPED_READ_ONLY: &str =
      If required evidence would need such effects, report the exact gap to root.";
 
 pub const TYPED_RECEIPT_LIFECYCLE: &str = r#"`read_scope` names your primary inputs, not a limit on reading. `write_scope` and `prohibited_changes` limit changes; an empty `write_scope` is read-only.
-On initial launch, work from the supplied task capsule. Do not call agent_task/get just to reconfirm it.
-An ordinary message during the current attempt does not by itself require a lookup.
-Before acting on a follow-up or correction, or if the attempt or contract is uncertain, read both with agent_task/get using empty arguments; the first message may describe an earlier attempt.
+Work from the supplied task capsule. A correction adds a capsule with its attempt_id, the reason and anything added; the original still applies.
+Other messages do not change the contract. Call agent_task/get with empty arguments only if a capsule is missing or uncertain, as after compaction.
 Submit agent_task/submit_receipt before your final answer; prose cannot seal the assignment.
 Root may see only its fields, so include the outcome, material gaps, failed runs, what has not run and any failed or unperformed checks.
 List every concrete follow-up in `next_action`, separating ready work from steps that wait.
@@ -165,7 +165,7 @@ pub const TYPED_DEPENDENCY_RECEIPTS: &str =
      These pins are historical, not current authorization.";
 
 pub const TYPED_WRITABLE_VALIDATION: &str = r#"Edit only with guarded apply_patch in the bound repository.
-Keep throwaway files in the repository's .local/scratch/<assignment_id>/; the scratch helpers select it automatically.
+Keep throwaway files in the repository's .local/scratch/<assignment_id>/; `with_scratch_files` and `write_scratch_files` select it.
 Other scratch paths need explicit write scope and count toward handoff.
 Commands are not sandboxed to your write scope; account for generated files, caches and shared services before running them.
 Use source evidence to identify the affected consumers. Where permitted, run the changed code through them on real cases after the last edit and report what you observed.

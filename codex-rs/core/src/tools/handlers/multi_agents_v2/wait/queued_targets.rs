@@ -65,7 +65,7 @@ pub(super) async fn started_targets(
             biased;
             _ = open.cancellation_token.cancelled() => (CompletionReason::Cancelled, None),
             _ = wait_until_deadline(open.deadline) => (CompletionReason::TimedOut, None),
-            _ = open.input.steered() => (CompletionReason::Cancelled, Some(STEERED_WAKE)),
+            _ = open.input.steered() => (CompletionReason::Cancelled, Some(STEERED_WAKE.to_string())),
             wake = none_working(open.session, awaited) => (CompletionReason::Cancelled, Some(wake)),
             Some((path, stage)) = unstarted.next() => {
                 if let SpawnStage::NotStarted(reason) = stage {
@@ -76,7 +76,7 @@ pub(super) async fn started_targets(
         };
         let mut result = WaitAgentResult::selected(ChildCompletionWait::unopened(reason, mode, targets), None);
         if let Some(message) = message {
-            result.message = message.into();
+            result.message = message;
         }
         return Ok(StartedTargets::Ended(Box::new(result)));
     }

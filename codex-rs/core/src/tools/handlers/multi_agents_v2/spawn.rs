@@ -252,7 +252,6 @@ async fn spawn_agent_with_coverage(
     append_worker_instructions(
         config.developer_instructions.get_or_insert_default(),
         &assignment,
-        &attempt,
         rival,
     );
     let options = SpawnAgentOptions {

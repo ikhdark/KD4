@@ -45,23 +45,20 @@ impl SourceManifest {
         manifest.matches_source_scope(repository, workspace, scopes).then_some(manifest)
     }
 
-    /// Net operations on the same scopes, independent of writer attribution.
+    /// Net operations on the same scopes, independent of writer attribution. Only what the two
+    /// manifests establish: nothing for a file that neither hashed, or below an omitted cache folder.
     pub fn changes_to<'a>(&'a self, after: &'a Self) -> Vec<(&'a str, crate::SourceWriteOperation)> {
-        let old = self.entries.iter().map(|entry|
-            (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
-        let new = after.entries.iter().map(|entry|
-            (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
+        let (old, new) = (Contents::of(self), Contents::of(after));
         let mut changed = Vec::new();
         // Diff each path once, in canonical order, including creations and deletions.
-        let mut paths = old.keys().copied().collect::<BTreeSet<_>>();
-        paths.extend(new.keys().copied());
+        let mut paths = old.entries.keys().copied().collect::<BTreeSet<_>>();
+        paths.extend(new.entries.keys().copied());
         for path in paths {
-            let left = old.get(path).copied().flatten();
-            let right = new.get(path).copied().flatten();
+            let (Some(left), Some(right)) = (old.at(path), new.at(path)) else { continue };
             if left == right { continue; }
-            let operation = match (left.is_some(), right.is_some()) {
-                (false, true) => crate::SourceWriteOperation::Create,
-                (true, false) => crate::SourceWriteOperation::Delete,
+            let operation = match (left, right) {
+                (Content::Absent, _) => crate::SourceWriteOperation::Create,
+                (_, Content::Absent) => crate::SourceWriteOperation::Delete,
                 _ => crate::SourceWriteOperation::Update,
             };
             changed.push((path, operation));
@@ -69,9 +66,14 @@ impl SourceManifest {
         changed
     }
 
-    /// `changes_to` without files that only got a new name. Their content is the same.
+    /// `changes_to` without files that only got a new name: their content is the same. Nor does it
+    /// name a file that one side did not hash, whose content nobody can compare or run.
     pub fn content_changes_to<'a>(&'a self, after: &'a Self) -> Vec<(&'a str, crate::SourceWriteOperation)> {
-        let changed = self.changes_to(after);
+        let unhashed = self.entries.iter().chain(&after.entries)
+            .filter(|entry| Content::of(entry) == Content::Unhashed)
+            .map(|entry| entry.path.as_str()).collect::<HashSet<_>>();
+        let mut changed = self.changes_to(after);
+        changed.retain(|(path, _)| !unhashed.contains(path));
         let hashes = |manifest: &'a Self, operation| {
             let paths = changed.iter().filter(|(_, made)| *made == operation)
                 .map(|(path, _)| *path).collect::<HashSet<_>>();
@@ -108,6 +110,66 @@ impl SourceManifest {
     }
 }
 
+/// What one manifest entry establishes about its path.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Content<'a> {
+    Absent,
+    /// A scratch file that exists, recorded without reading it.
+    Unhashed,
+    Hashed(&'a str),
+}
+
+impl<'a> Content<'a> {
+    fn of(entry: &'a WorkspaceManifestEntry) -> Self {
+        match entry.content_hash.as_deref() {
+            Some(hash) => Self::Hashed(hash),
+            None if entry.existed => Self::Unhashed,
+            None => Self::Absent,
+        }
+    }
+}
+
+struct Contents<'a> {
+    entries: BTreeMap<&'a str, Content<'a>>,
+    /// Prefixes, with their final slash, of the cache folders that the capture did not enter.
+    omitted: Vec<&'a str>,
+}
+
+impl<'a> Contents<'a> {
+    fn of(manifest: &'a SourceManifest) -> Self {
+        let entries = manifest.entries.iter()
+            .map(|entry| (entry.path.as_str(), Content::of(entry))).collect::<BTreeMap<_, _>>();
+        let omitted = entries.iter().filter(|(_, content)| **content == Content::Unhashed)
+            .filter_map(|(&path, _)| path.strip_suffix(CACHE_TAG))
+            .filter(|folder| folder.ends_with('/')).collect();
+        Self { entries, omitted }
+    }
+
+    /// `None` where this manifest left the answer open. A hash below an omitted folder still counts:
+    /// a narrower scope named that file.
+    fn at(&self, path: &str) -> Option<Content<'a>> {
+        let content = self.entries.get(path).copied().unwrap_or(Content::Absent);
+        (matches!(content, Content::Hashed(_)) || !self.omitted.iter().any(|folder| path.starts_with(folder)))
+            .then_some(content)
+    }
+}
+
+/// The name that the Cache Directory Tagging Specification gives the tag. Cargo writes one.
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// A folder that its tool declares regenerable. The name alone is not enough, and neither is a link.
+fn is_cache_folder(root: &Path, folder: &Path) -> bool {
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let tag = folder.join(CACHE_TAG);
+    if !std::fs::symlink_metadata(&tag).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        return false;
+    }
+    let mut head = [0_u8; SIGNATURE.len()];
+    let read = codex_file_system::open_confined_file_with_metadata(root, &tag)
+        .and_then(|(mut file, _)| file.read_exact(&mut head));
+    read.is_ok() && head.as_slice() == SIGNATURE
+}
+
 const MAX_MANIFEST_DEPTH: usize = 64;
 const MANIFEST_INCLUDES_GIT_DIRECTORY: &str =
     "source manifest includes a repository administration directory (.git)";
@@ -128,9 +190,13 @@ fn manifest_too_deep() -> StoreError {
     manifest_scope_error(format_args!("source manifest exceeds the maximum depth of {MAX_MANIFEST_DEPTH}"))
 }
 
-/// Complete within the declared scopes or an error; never a partial manifest.
+/// Every file in the declared scopes with its hash, or an error; never a silently partial manifest.
 /// File count, file size, cumulative bytes and cumulative discovered nodes
 /// bound both capture and memory.
+///
+/// Scratch below a declared scope may hold build output, which must not cost the worker its
+/// receipt. There only, an entry with `existed` and no hash records what was not read: a file over
+/// the size limit, or the tag of a cache folder that stands for everything in the folder.
 pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult<SourceManifest> {
     capture(root, scopes, OversizedFiles::List)
 }
@@ -255,6 +321,12 @@ fn capture_entries(
         if metadata.is_dir() {
             if !recursive { return Err(StoreError::InvalidScope(super::folder_without_content(&path))); }
             let scratch = crate::scope::is_scratch(&path);
+            // A folder that root named itself may hold deliverables beside a tag.
+            if scratch && depth > 0 && is_cache_folder(root, &target) {
+                let path = format!("{path}/{CACHE_TAG}");
+                entries.insert(path.clone(), WorkspaceManifestEntry { path, content_hash: None, existed: true });
+                continue;
+            }
             scanned.insert(path);
             for child in std::fs::read_dir(&target)? {
                 let child = child?;
@@ -283,6 +355,10 @@ fn capture_entries(
         let (mut file, before) = codex_file_system::open_confined_file_with_metadata(root, &target)?;
         if !before.is_file() {
             return Err(manifest_scope_error(format_args!("source manifest requires a regular file: {path}")));
+        }
+        if before.len() > FILE_BYTES && crate::scope::is_scratch(&path) {
+            entries.insert(path.clone(), WorkspaceManifestEntry { path, content_hash: None, existed: true });
+            continue;
         }
         if before.len() > FILE_BYTES {
             diagnostic_entries.insert(path, DiagnosticEntry::Oversized);

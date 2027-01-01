@@ -72,6 +72,30 @@ impl SourceLists {
     }
 }
 
+/// For a lookup that keeps the file revisions behind the citations.
+const HOST_EVIDENCE_OMITTED: &str =
+    "Left out below: source_manifest, handoff_source_manifest and host_layouts, source evidence that only the host uses. The pinned agent_task/get has them.";
+
+/// Takes the hashes that a correction started from out of a copy for the model.
+fn take_correction_baseline(attempt: &mut Attempt) -> Option<SourceManifest> {
+    attempt.amendment.as_mut()?.source_manifest.take()
+}
+
+/// Takes all of this host evidence out of a copy for the model. Returns the notice to show with
+/// the copy when something was left out.
+pub(crate) fn omit_host_evidence(
+    attempt: &mut Attempt,
+    receipt: Option<&mut AgentReceipt>,
+) -> Option<&'static str> {
+    let baseline = take_correction_baseline(attempt);
+    // The file list behind the citations stays: this lookup reports freshness in its order.
+    let in_receipt = receipt.is_some_and(|receipt| {
+        let (handoff, layouts) = (receipt.handoff_source_manifest.take(), std::mem::take(&mut receipt.host_layouts));
+        handoff.is_some() || !layouts.is_empty()
+    });
+    (baseline.is_some() || in_receipt).then_some(HOST_EVIDENCE_OMITTED)
+}
+
 /// The one call that reads a stored task or, with `attempt_id`, an exact attempt and its
 /// receipt. Waits, gate receipts, mail and refusals all name this locator.
 pub(crate) fn stored_attempt_locator(assignment_id: AssignmentId, attempt_id: Option<AttemptId>) -> Value {
@@ -110,7 +134,7 @@ impl AgentAttemptResult {
     ) -> Self {
         let mut attempt = task.current_attempt;
         let mut receipt = task.receipt;
-        let baseline = attempt.amendment.as_mut().and_then(|amendment| amendment.source_manifest.take());
+        let baseline = take_correction_baseline(&mut attempt);
         let lists = receipt.as_mut().map(SourceLists::take);
         Self {
             projected_from,
@@ -131,6 +155,17 @@ impl AgentAttemptResult {
             _ => return false,
         };
         self.receipt.as_ref().is_some_and(|receipt| receipt_handoff(receipt) == *message)
+    }
+
+    /// Whether the receipt's summary already ends with all of the status's text, as it does when
+    /// the host seals for a worker that submitted nothing. A typed surface is more than its text.
+    pub(crate) fn receipt_quotes(&self, status: &codex_protocol::protocol::AgentStatus) -> bool {
+        use codex_protocol::protocol::AgentStatus;
+        let (AgentStatus::Completed(Some(text)) | AgentStatus::Errored(text)) = status else {
+            return false;
+        };
+        !text.trim().is_empty()
+            && self.receipt.as_ref().is_some_and(|receipt| receipt.summary.ends_with(text.as_str()))
     }
 
     fn sealed_receipt(&self) -> Option<&AgentReceipt> {

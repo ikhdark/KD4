@@ -4,6 +4,7 @@
 
 mod ancestor_policy;
 mod batch_outcome;
+mod recipient_state;
 
 use super::*;
 use crate::agent::AgentControl;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 pub(crate) use ancestor_policy::ancestor_refusal;
 use ancestor_policy::ancestor_message_refusal;
 use batch_outcome::batch_message_output;
+use recipient_state::EndedRecipient;
 
 const ONE_RECIPIENT_FORM: &str =
     "Provide exactly one of `target` or a non-empty `targets` list.";
@@ -293,7 +295,24 @@ impl From<FunctionCallError> for MessageDeliveryFailure {
     }
 }
 
-fn single_message_output(value: JsonValue) -> Box<dyn ToolOutput> {
+/// What the sender of one queued message gets back.
+#[derive(Serialize)]
+struct Acknowledgment {
+    message_id: String,
+    status: batch_outcome::RecipientStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_id: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    ended: Option<EndedRecipient>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_note: Option<&'static str>,
+}
+
+fn single_message_output(acknowledgment: Acknowledgment) -> Box<dyn ToolOutput> {
+    let mut value = serde_json::json!(acknowledgment);
+    if acknowledgment.ended.is_some() {
+        value["ended_note"] = recipient_state::ATTEMPT_ENDED_NOTE.into();
+    }
     boxed_tool_output(FunctionToolOutput::from_text(value.to_string(), Some(true)))
 }
 
@@ -304,7 +323,7 @@ async fn handle_message_string_tool(
     target: String,
     message: String,
     fanout_index: Option<usize>,
-) -> Result<JsonValue, MessageDeliveryFailure> {
+) -> Result<Acknowledgment, MessageDeliveryFailure> {
     let ToolInvocation {
         session,
         step_context,
@@ -485,6 +504,13 @@ async fn handle_message_string_tool(
     }
     let coverage_id = coverage.map(|mut coverage| std::mem::take(&mut coverage.id));
     let receiver_is_root = receiver_agent_path.is_root();
+    let ended = match mode {
+        MessageDeliveryMode::QueueOnly => recipient_state::ended_recipient(
+            control, &receiver_agent_path, receiver_thread_id,
+        ).await,
+        // A follow-up is only admitted for an active attempt, which it starts.
+        MessageDeliveryMode::Followup(_) => None,
+    };
     emit_sub_agent_activity(
         &session,
         &turn,
@@ -499,19 +525,15 @@ async fn handle_message_string_tool(
     )
     .await;
 
-    let mut output = serde_json::json!({
-        "message_id": identity,
-        "status": batch_outcome::RecipientStatus::Queued,
-    });
-    if let Some(coverage_id) = coverage_id {
-        output["coverage_id"] = serde_json::Value::String(coverage_id);
-    }
     // Look after the handoff: a turn that ended before it cannot read the message.
     // An idle root reads its mail in its next turn, which needs no follow-up.
-    if mode == MessageDeliveryMode::QueueOnly && !receiver_is_root
-        && matches!(control.spawn_child_running(receiver_thread_id).await, Ok(false))
-    {
-        output["delivery_note"] = IDLE_RECIPIENT.into();
-    }
-    Ok(output)
+    let is_idle = ended.is_none() && mode == MessageDeliveryMode::QueueOnly && !receiver_is_root
+        && matches!(control.spawn_child_running(receiver_thread_id).await, Ok(false));
+    Ok(Acknowledgment {
+        message_id: identity,
+        status: batch_outcome::RecipientStatus::Queued,
+        coverage_id,
+        ended,
+        delivery_note: is_idle.then_some(IDLE_RECIPIENT),
+    })
 }

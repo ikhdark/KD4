@@ -6,7 +6,6 @@ use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::StoreError;
 use codex_tools::JsonSchema;
 use codex_tools::ToolSpec;
-use serde_json::json;
 use std::sync::Arc;
 
 mod abandonment;

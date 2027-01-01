@@ -4,6 +4,7 @@ use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
 use codex_agent_task_store::StoreError;
 
+use crate::agent::attempt_result::omit_host_evidence;
 use super::AMEND_AGENT_TASK_TOOL;
 use super::parse_assignment_id;
 use super::super::*;
@@ -23,7 +24,7 @@ pub(super) async fn handle_amend_agent_task(
     let args: AmendAgentTaskArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(AMEND_AGENT_TASK_TOOL, &args.assignment_id)?;
     let coordinator = session.services.agent_control.task_coordinator();
-    let attempt = coordinator
+    let mut attempt = coordinator
         .amend_agent_task(assignment_id, args.into_amendment())
         .await
         .map_err(|error| match error {
@@ -35,7 +36,8 @@ pub(super) async fn handle_amend_agent_task(
             error => task_store_error(AMEND_AGENT_TASK_TOOL, error),
         })?;
 
-    Ok(boxed_tool_output(AmendAgentTaskResult { attempt }))
+    let left_out = omit_host_evidence(&mut attempt, None);
+    Ok(boxed_tool_output(AmendAgentTaskResult { left_out, attempt }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +65,8 @@ impl AmendAgentTaskArgs {
 
 #[derive(Debug, Serialize)]
 struct AmendAgentTaskResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out: Option<&'static str>,
     attempt: Attempt,
 }
 

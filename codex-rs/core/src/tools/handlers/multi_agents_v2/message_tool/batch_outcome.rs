@@ -4,8 +4,10 @@ use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 
+use super::Acknowledgment;
 use super::FailedAdmission;
 use super::MessageDeliveryFailure;
+use super::recipient_state::ATTEMPT_ENDED_NOTE;
 use super::super::*;
 
 const BATCH_RETRY: &str =
@@ -29,9 +31,10 @@ enum BatchStatus {
 }
 
 pub(super) fn batch_message_output(
-    deliveries: Vec<(String, Result<JsonValue, MessageDeliveryFailure>)>,
+    deliveries: Vec<(String, Result<Acknowledgment, MessageDeliveryFailure>)>,
 ) -> Box<dyn ToolOutput> {
     let mut accepted = Vec::new();
+    let mut ended = Vec::new();
     let mut failed = Vec::new();
     let mut uncertain = Vec::new();
     let mut effects_unknown = false;
@@ -39,6 +42,9 @@ pub(super) fn batch_message_output(
     for (target, delivery) in deliveries {
         match delivery {
             Ok(acknowledgment) => {
+                if acknowledgment.ended.is_some() {
+                    ended.push(target.clone());
+                }
                 outcomes.push(serde_json::json!({
                     "target": target, "status": RecipientStatus::Queued, "acknowledgment": acknowledgment,
                 }));
@@ -71,6 +77,10 @@ pub(super) fn batch_message_output(
         "uncertain_targets": uncertain, "recipients": outcomes,
         "retry": BATCH_RETRY,
     });
+    if !ended.is_empty() {
+        value["ended_targets"] = serde_json::json!(ended);
+        value["ended_note"] = ATTEMPT_ENDED_NOTE.into();
+    }
     let success = matches!(status, BatchStatus::Success);
     if !success {
         let mut failure = ToolFailure::new(

@@ -5,26 +5,29 @@ use std::path::Path;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::Assignment;
 use codex_agent_task_store::AssignmentRelation;
-use codex_agent_task_store::Attempt;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::RepoScope;
 use codex_protocol::agent_execution_guidance as guidance;
 
 use crate::tools::handlers::multi_agents_v2::schema::RECEIPT_TEMPLATE_STATUSES;
 
+const RECEIPT_CRITERION_PLACEHOLDER: &str = "<id from requirements>";
 const RECEIPT_EVIDENCE_PLACEHOLDER: &str = "<actual result or locator>";
 const RECEIPT_ARGUMENTS: &str = concat!(
-    "Base agent_task/submit_receipt arguments for the contract admitted at spawn. ",
+    "Base agent_task/submit_receipt arguments. ",
     "Replace the placeholders and submit directly without printing the description first. ",
-    "A correction may add criterion IDs but never removes the original IDs:",
+    "criterion_results needs exactly one row for every id in the task capsule's requirements. ",
+    "A correction may add criterion IDs, listed in its additional_requirements, but never removes the original IDs:",
 );
 
 // Keep receipt instructions in child configuration, not the canonical capsule.
 // Select access guidance and its matching receipt example together.
+// This text precedes the context that sibling workers share, so a value that
+// differs per assignment ends their common cached prefix here. The capsule
+// carries those values, including the criterion IDs.
 pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instructions(
     instructions: &mut String,
     assignment: &Assignment,
-    attempt: &Attempt,
     rival: bool,
 ) {
     let mut sections = vec![guidance::TYPED_RECEIPT_LIFECYCLE];
@@ -56,24 +59,17 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
     }
     instructions.push_str(&sections.join("\n\n"));
 
-    // Every typed worker submits a receipt. State the shape once with the
-    // admitted criterion IDs to avoid a separate schema lookup.
+    // Every typed worker submits a receipt. State the shape once to avoid a
+    // separate schema lookup.
     let criterion_status = CriterionStatus::ALL.iter().map(|status| status.as_str()).collect::<Vec<_>>().join("|");
-    let results = assignment
-        .effective_criteria(attempt.amendment.as_ref())
-        .iter()
-        .map(|criterion| {
-            serde_json::json!({
-                "criterion_id": criterion.id,
-                "status": criterion_status,
-                "evidence": RECEIPT_EVIDENCE_PLACEHOLDER,
-            })
-        })
-        .collect::<Vec<_>>();
     let arguments = serde_json::json!({
         "status": RECEIPT_TEMPLATE_STATUSES.map(AgentStatusClaim::as_str).join("|"),
         "summary": "<outcome>",
-        "criterion_results": results,
+        "criterion_results": [{
+            "criterion_id": RECEIPT_CRITERION_PLACEHOLDER,
+            "status": criterion_status,
+            "evidence": RECEIPT_EVIDENCE_PLACEHOLDER,
+        }],
     });
     instructions.push_str(&format!("\n\n{RECEIPT_ARGUMENTS}\n{arguments}"));
 }

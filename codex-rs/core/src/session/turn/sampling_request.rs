@@ -150,6 +150,9 @@ pub(super) async fn dispatch_logical_request(
         if !notices.is_empty() {
             sess.record_conversation_items(turn_context, &notices).await?;
         }
+        if !generation_request.terminal_completion_only {
+            crate::agent::task_coordinator::report_waiting_workers(sess, turn_context).await?;
+        }
         // Compare only launches admitted under this request's task and intent.
         if generation_id.ordinal != 0 && !generation_request.terminal_completion_only {
             crate::tools::reruns::report_changes(

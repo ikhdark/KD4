@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use codex_protocol::plan_tool::pending::NextOperation;
 use codex_tools::CanonicalToolResult;
 use serde_json::Value;
 use serde_json::json;
@@ -20,8 +21,17 @@ const OPEN_WORK_NOTICE: &str = concat!(
 const INVENTORY_SOURCE: &str = "plan_open_work";
 const INVENTORY_POINTER: &str = "/open_obligations";
 const STEPS_POINTER: &str = "/unfinished_steps";
-const INLINE_BYTES: usize = 2_048;
+/// An inventory that is sent whole needs no read before the model can act on it.
+/// Two open dispatches and a few unfinished steps fit.
+const WHOLE_BYTES: usize = 4_096;
+/// A larger one has to be read from its artifact anyway, so its preview stays short.
+const PREVIEW_BYTES: usize = 2_048;
+const READ_PAGE_BYTES: usize = 2_048;
 const INLINE_ROWS: usize = 8;
+/// Sent once for all rows that take a disposition. It does not count toward the limits above, so
+/// it never displaces a row.
+const DISPOSITION_CALL: &str =
+    "tools.update_plan({expected_revision:<plan_revision>,inventory:{dispositions:[{id:<open obligation ID>,status,evidence:<1-2048 bytes>}]}})";
 const FOLLOW_REPAIR_INVENTORY: &str = concat!(
     "Read the retained plan rows and steps. Follow each selector's continuation until rows_exhausted. ",
     "If a row exceeds the read budget, follow read_bytes and its continuations for the exact JSON. ",
@@ -72,9 +82,14 @@ impl Session {
         let mut full = plan.open_work_repair(&delegations);
         let indexed = full["open_obligations"].as_object().expect("plan repair rows are indexed");
         let steps = full["unfinished_steps"].as_array().expect("plan repair steps are ordered");
+        let takes_disposition = indexed.values()
+            .any(|row| row["next_operation"] == json!(NextOperation::InventoryDispositions));
         if indexed.len() <= INLINE_ROWS && steps.len() <= INLINE_ROWS
-            && full.to_string().len() <= INLINE_BYTES
+            && full.to_string().len() <= WHOLE_BYTES
         {
+            if takes_disposition {
+                full["disposition_call"] = json!(DISPOSITION_CALL);
+            }
             return full;
         }
 
@@ -92,13 +107,13 @@ impl Session {
         // recovered from the same immutable inventory as the rest.
         for id in &ids {
             preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").push(json!(id));
-            if preview.to_string().len() > INLINE_BYTES {
+            if preview.to_string().len() > PREVIEW_BYTES {
                 preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").pop();
             }
         }
         for step in steps.iter().take(INLINE_ROWS) {
             preview["unfinished_steps"].as_array_mut().expect("ordered preview").push(step.clone());
-            if preview.to_string().len() > INLINE_BYTES {
+            if preview.to_string().len() > PREVIEW_BYTES {
                 preview["unfinished_steps"].as_array_mut().expect("ordered preview").pop();
                 break;
             }
@@ -106,7 +121,7 @@ impl Session {
         for id in ids {
             if let Some(row) = indexed.get(id) {
                 preview["open_obligations"][id] = row.clone();
-                if preview.to_string().len() > INLINE_BYTES {
+                if preview.to_string().len() > PREVIEW_BYTES {
                     preview["open_obligations"].as_object_mut().expect("indexed preview").remove(id);
                 }
             }
@@ -117,6 +132,9 @@ impl Session {
         preview["omitted_unfinished_step_count"] = json!(
             steps.len() - preview["unfinished_steps"].as_array().expect("ordered preview").len()
         );
+        if takes_disposition {
+            preview["disposition_call"] = json!(DISPOSITION_CALL);
+        }
 
         // The stored rows are an array, so the native structured selector can
         // page over all of them rather than treating the map as a single row.
@@ -136,7 +154,7 @@ impl Session {
                     json!({"kind":"structured","format":"json","pointer":STEPS_POINTER,"max_rows":INLINE_ROWS}),
                 ]);
                 let mut bytes = codex_tool_artifacts::byte_recovery_recipe(&artifact_id, canonical.exact_bytes);
-                bytes["arguments"]["max_bytes"] = json!(INLINE_BYTES);
+                bytes["arguments"]["max_bytes"] = json!(READ_PAGE_BYTES);
                 preview["read_bytes"] = bytes;
                 preview["canonical_sha256"] = json!(canonical.sha256);
                 preview["canonical_bytes"] = json!(canonical.exact_bytes);

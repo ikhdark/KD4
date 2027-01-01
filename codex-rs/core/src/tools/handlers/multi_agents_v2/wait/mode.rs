@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::arguments::WaitArgs;
+use super::consumer::bound_attempt;
 use super::dependencies::wait_for_dependencies;
 use super::mailbox::wait_for_mailbox;
 use super::open_wait::EndedWait;
@@ -27,6 +28,9 @@ pub(super) async fn run_selected_mode(
     }
     open.stop_for_input(None).await?;
     if args.mailbox_only {
+        let coordinator = open.session.services.agent_control.task_coordinator();
+        let _parked = bound_attempt(open.session, open.turn)
+            .map(|binding| coordinator.park_worker(binding, open.session.thread_id));
         return Err(wait_for_mailbox(open, None).await);
     }
     if args.dependencies_only {

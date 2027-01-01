@@ -33,7 +33,7 @@ pub(crate) const RESULT_RECOVERY_LABEL: &str = "\nFull result recovery: ";
 const SEE_RECEIPT: &str = "See sealed receipt.";
 const OPEN_PARENT_ROW: &str = concat!(
     "Before drafting, reconcile this open parent row. ",
-    "If still current, use update_plan({expected_revision, inventory:{dispositions:[{id,status,evidence}]}}). ",
+    "If still current, use tools.update_plan({expected_revision, inventory:{dispositions:[{id,status,evidence}]}}). ",
     "read_attempt is the pinned Receipt above.",
 );
 const RECHECK_PARENT_ROW: &str =
@@ -136,6 +136,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         snapshot.projected_from.as_ref().filter(|observed| {
             *observed != status && !matches!(observed, AgentStatus::Completed(None))
                 && !snapshot.is_generated_report(observed)
+                && !snapshot.receipt_quotes(observed)
         })
     });
     if let Some(observed) = displaced {

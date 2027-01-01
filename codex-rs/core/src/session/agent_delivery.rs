@@ -1,5 +1,7 @@
 //! Telling the parent how a child's turn ended.
 
+mod unread_mail;
+
 use super::*;
 use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::status::AgentHandoff;
@@ -10,8 +12,6 @@ use crate::agent_communication::AgentCommunicationKind;
 
 const COMPLETION_STATE_NOT_RETAINED: &str =
     "failed to retain parent completion delivery recovery state";
-const PEER_MAIL_STILL_QUEUED: &str =
-    "non-progress peer messages still queued; receiver use not established. Recover /pending_peer_mail in Full result recovery before integration.";
 const RECOVER_CHILD_OUTCOME: &str = "to recover the retained outcome; do not re-execute the child.";
 
 impl Session {
@@ -235,29 +235,23 @@ impl Session {
         // pending peer identities with the retained terminal report, without
         // consuming mail, waking a worker or attributing it to the receipt.
         let mut diagnostics = protected_host_summary.unwrap_or_default().to_owned();
-        let peers = self.input_queue.pending_passive_mail().await.into_iter()
-            .filter(|mail| &mail.author != child_agent_path && &mail.recipient == child_agent_path
-                && crate::agent::control::agent_parent(mail.author.as_str()) == Some(parent_agent_path.as_str()))
-            .collect::<Vec<_>>();
-        if !peers.is_empty() {
+        let unread = self.unread_mail(child_agent_path, &parent_agent_path).await;
+        if let Some(note) = unread.parent_note() {
             if !diagnostics.is_empty() {
                 diagnostics.push('\n');
             }
-            diagnostics.push_str(&format!(
-                "{} {PEER_MAIL_STILL_QUEUED}",
-                peers.len(),
-            ));
+            diagnostics.push_str(&note);
         }
         let communication =
             crate::agent_communication::completion::inter_agent_completion_communication_with_diagnostics(
                 (&self.services.agent_control, &turn_context.config.codex_home),
-                (parent_thread_id, parent_agent_path),
+                (parent_thread_id, parent_agent_path.clone()),
                 (child_agent_path.clone(), self.thread_id),
                 &status,
                 handoff,
                 (binding, inline_attempt),
                 (!diagnostics.is_empty()).then_some(diagnostics.as_str()),
-                &peers,
+                unread.messages(),
             ).await;
         let mut communication = match communication {
             Ok(Some(communication)) => communication,
@@ -334,6 +328,9 @@ impl Session {
             }
             return false;
         }
+        self.tell_peers_of_unread_mail(
+            &unread, child_agent_path, &parent_agent_path, binding, &turn_context.sub_id,
+        ).await;
         true
     }
 
