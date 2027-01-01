@@ -16,8 +16,6 @@ const TURN_START: RequestType = ("turn/start", "TurnStartParams");
 const TURN_STEER: RequestType = ("turn/steer", "TurnSteerParams");
 const REMOTE_CONTROL_ENABLE: RequestType = ("remoteControl/enable", "RemoteControlEnableParams");
 const MCP_RESOURCE_READ: RequestType = ("mcpServer/resource/read", "McpResourceReadParams");
-const REMOTE_CONTROL_ENABLE: RequestType = ("remoteControl/enable", "RemoteControlEnableParams");
-const REMOTE_CONTROL_DISABLE: RequestType = ("remoteControl/disable", "RemoteControlDisableParams");
 
 const PERMISSION_REQUESTS: &[RequestType] =
     &[THREAD_START, THREAD_RESUME, THREAD_FORK, THREAD_SETTINGS_UPDATE, TURN_START];
@@ -139,12 +137,6 @@ static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
         requests: &[REMOTE_CONTROL_ENABLE],
         harmless: HarmlessValues::NullOrFalse,
         refusal: "KD4 saves remote control for the account; it was not turned on for this process only",
-    },
-    UnsupportedField {
-        name: "ephemeral",
-        requests: &[REMOTE_CONTROL_ENABLE, REMOTE_CONTROL_DISABLE],
-        harmless: HarmlessValues::NullOrFalse,
-        refusal: "KD4 keeps the remote control choice until it is changed",
     },
     UnsupportedField {
         name: "history",

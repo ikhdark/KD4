@@ -17,9 +17,6 @@ pub(super) struct ActiveConnection {
     pub(super) outstanding_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) initialized: Arc<AtomicBool>,
     pub(super) supports_openai_form_elicitation: bool,
-    /// Settled file bodies repeat whole files. Only a client in this process,
-    /// such as `exec --json`, gets them; they never go over a wire.
-    pub(super) file_change_effects: bool,
     /// Streamed command output would be filtered out and lost.
     suppresses_command_output: bool,
     remote_control: bool,
@@ -85,10 +82,6 @@ impl OutgoingMessageSender {
                 initialized,
                 supports_openai_form_elicitation: false,
                 suppresses_command_output: false,
-                file_change_effects: matches!(
-                    origin,
-                    codex_app_server_transport::ConnectionOrigin::InProcess
-                ),
                 remote_control: matches!(
                     origin,
                     codex_app_server_transport::ConnectionOrigin::RemoteControl

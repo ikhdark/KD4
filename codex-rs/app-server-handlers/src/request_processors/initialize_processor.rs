@@ -107,6 +107,7 @@ impl InitializeRequestProcessor {
             .map_err(|error| super::internal_error(format!("failed to load initialize configuration: {error}")))?;
         let analytics_initialize_params = params.clone();
         let capabilities = params.capabilities.unwrap_or_default();
+        let is_remote_control = self.outgoing.connection_is_remote_control(connection_id).await;
         let request_attestation = capabilities.request_attestation;
         let supports_openai_form_elicitation = capabilities.mcp_server_openai_form_elicitation;
         let opt_out_notification_methods = capabilities
