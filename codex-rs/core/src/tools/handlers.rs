@@ -23,7 +23,7 @@ mod mcp_resource;
 pub(crate) mod multi_agents_v2;
 pub(crate) mod native_tools;
 mod plan;
-mod project_history;
+pub(crate) mod project_history;
 pub(crate) mod read_file;
 mod read_tool_output;
 pub(crate) use read_tool_output::spec as read_tool_output_spec;
@@ -69,7 +69,7 @@ pub(crate) use read_file::validate_read_file_arguments;
 pub use read_tool_output::ReadToolOutputHandler;
 pub(crate) use read_tool_output::argument_hint as read_tool_output_argument_hint;
 pub(crate) use read_tool_output::validate_read_tool_output_arguments;
-pub(crate) use read_tool_output::route_audit_to_readable_owner;
+pub(crate) use read_tool_output::audit_at_readable_owner;
 pub use request_user_input::RequestUserInputHandler;
 
 pub(crate) use snapshot_freshness::CheckSnapshotFreshnessHandler;

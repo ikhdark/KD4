@@ -1,5 +1,6 @@
 //! The project_history tool: what earlier turns of this project were asked, concluded, changed and ran.
 
+pub(crate) mod earlier_edits;
 mod excerpt;
 mod file_state;
 
