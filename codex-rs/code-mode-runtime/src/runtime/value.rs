@@ -7,6 +7,7 @@ mod json;
 use codex_code_mode_protocol::OutputAttribution;
 
 pub(super) use image::normalize_output_image;
+pub(super) use image::resource_images;
 pub(super) use image::parse_image_detail_value;
 pub(super) use error_text::EVIDENCE_HEADER;
 pub(super) use error_text::HELPER_MARKER;
