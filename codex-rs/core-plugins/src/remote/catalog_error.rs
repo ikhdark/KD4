@@ -1,7 +1,5 @@
 //! Owns the errors of the remote plugin service, including how they are reported.
 
-use std::path::PathBuf;
-
 use codex_app_server_protocol_types::PluginRemoteErrorData;
 use codex_app_server_protocol_types::PluginRemoteErrorReason;
 use codex_http_client::RouteAwareRequestError;
@@ -22,9 +20,6 @@ pub enum RemotePluginCatalogError {
         #[source]
         source: RouteAwareRequestError,
     },
-
-    #[error("workspace plugin upload request failed: {category}")]
-    SignedUploadRequest { category: &'static str },
 
     #[error("failed to read remote plugin catalog response from {url}: {source}")]
     Body {
@@ -77,29 +72,12 @@ pub enum RemotePluginCatalogError {
         actual_enabled: bool,
     },
 
-    #[error("{}", crate::plugin_bundle_archive::invalid_plugin_path(.path, .reason))]
-    InvalidPluginPath { path: PathBuf, reason: String },
-
-    #[error("failed to archive plugin at `{path}`: {source}")]
-    Archive {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("failed to join plugin archive task: {0}")]
-    ArchiveJoin(#[source] tokio::task::JoinError),
-
-    #[error(
-        "plugin archive would be {bytes} bytes, exceeding the maximum upload size of {max_bytes} bytes"
-    )]
-    ArchiveTooLarge { bytes: usize, max_bytes: usize },
-
-    #[error("workspace plugin upload response did not include an etag")]
-    MissingUploadEtag,
-
     #[error("remote plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_BYTES} total response bytes")]
     ListingTooLarge,
+
+    /// The official remote catalog is larger than a listing may read.
+    #[error("the official remote plugin catalog is too large to list; open the plugin from its own page or link")]
+    CatalogNotListed,
 
     #[error("{0}")]
     UnexpectedResponse(String),
@@ -113,7 +91,7 @@ impl RemotePluginCatalogError {
         match self {
             Self::HttpClient(_) => "remote_catalog_http_client",
             Self::AuthRequired => "remote_catalog_auth_required",
-            Self::Request { .. } | Self::SignedUploadRequest { .. } => "remote_catalog_request",
+            Self::Request { .. } => "remote_catalog_request",
             Self::Body { .. } => "remote_catalog_body",
             Self::InventoryTimeout | Self::ListingTimeout { .. } => "remote_catalog_timeout",
             Self::UnexpectedStatus { .. } => "remote_catalog_unexpected_status",
@@ -123,11 +101,7 @@ impl RemotePluginCatalogError {
             Self::InvalidRequestPathSegment { .. } => "remote_catalog_invalid_request_path_segment",
             Self::UnexpectedPluginId { .. } => "remote_catalog_unexpected_plugin_id",
             Self::UnexpectedEnabledState { .. } => "remote_catalog_unexpected_enabled_state",
-            Self::InvalidPluginPath { .. } => "remote_catalog_invalid_plugin_path",
-            Self::Archive { .. } => "remote_catalog_archive",
-            Self::ArchiveJoin(_) => "remote_catalog_archive_join",
-            Self::ArchiveTooLarge { .. } => "remote_catalog_archive_too_large",
-            Self::MissingUploadEtag => "remote_catalog_missing_upload_etag",
+            Self::CatalogNotListed => "remote_catalog_not_listed",
             Self::ListingTooLarge | Self::UnexpectedResponse(_) => "remote_catalog_unexpected_response",
             Self::CacheRemove(_) => "remote_catalog_cache_remove",
         }
@@ -146,7 +120,6 @@ impl RemotePluginCatalogError {
                 PluginRemoteErrorReason::NotFound
             }
             Self::Request { .. }
-            | Self::SignedUploadRequest { .. }
             | Self::Body { .. }
             | Self::InventoryTimeout
             | Self::ListingTimeout { .. } => PluginRemoteErrorReason::Transient,
@@ -157,21 +130,18 @@ impl RemotePluginCatalogError {
             {
                 PluginRemoteErrorReason::Transient
             }
-            Self::InvalidPluginPath { .. }
-            | Self::InvalidRequestPathSegment { .. }
-            | Self::ArchiveTooLarge { .. } => PluginRemoteErrorReason::InvalidRequest,
+            Self::InvalidRequestPathSegment { .. } | Self::CatalogNotListed => {
+                PluginRemoteErrorReason::InvalidRequest
+            }
             Self::Decode { .. }
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedPluginId { .. }
             | Self::UnexpectedEnabledState { .. }
-            | Self::MissingUploadEtag
             | Self::ListingTooLarge
             | Self::UnexpectedResponse(_) => PluginRemoteErrorReason::InvalidResponse,
             Self::HttpClient(_)
             | Self::InvalidBaseUrl(_)
             | Self::InvalidBaseUrlPath
-            | Self::Archive { .. }
-            | Self::ArchiveJoin(_)
             | Self::CacheRemove(_) => PluginRemoteErrorReason::Internal,
         };
         PluginRemoteErrorData {

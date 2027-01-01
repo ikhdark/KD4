@@ -1,13 +1,11 @@
 use super::PluginRequestProcessor;
 use super::hydrate_remote_plugin_local_versions;
-use super::load_shared_plugin_ids_by_local_path;
 use super::local_plugin_interface_to_info;
 use super::marketplace_plugin_source_to_info;
 use super::plugin_service_config;
 use super::remote_plugin_catalog_error_ref_to_jsonrpc;
 use super::remote_plugin_catalog_error_to_jsonrpc;
 use super::remote_plugin_summary_to_info;
-use super::share_context_for_source;
 use codex_app_server_protocol_types::MarketplaceLoadErrorInfo;
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::RemoteMarketplaceLoadErrorInfo;
@@ -22,11 +20,9 @@ use codex_core_plugins::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPL
 use codex_core_plugins::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME;
 use codex_core_plugins::remote::RemoteMarketplaceLoadFailure;
 use crate::error_code::internal_error;
-use crate::request_processors::AbsolutePathBuf;
 use crate::request_processors::Arc;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexAuth;
-use crate::request_processors::Config;
 use crate::request_processors::HashSet;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::MarketplaceError;
@@ -58,30 +54,9 @@ async fn join_plugin_listing_reads<L, R, E>(
     Ok((local, remote?))
 }
 
-// Sharing metadata is optional on listings, but its failure stays visible.
-async fn load_shared_plugin_ids_for_listing(
-    config: &Config,
-) -> (
-    std::collections::BTreeMap<AbsolutePathBuf, String>,
-    Vec<MarketplaceLoadErrorInfo>,
-) {
-    match load_shared_plugin_ids_by_local_path(config).await {
-        Ok(mapping) => (mapping, Vec::new()),
-        Err(err) => (
-            Default::default(),
-            vec![MarketplaceLoadErrorInfo {
-                marketplace_path: config.codex_home.clone(),
-                message: err.message,
-            }],
-        ),
-    }
-}
-
 fn convert_configured_marketplace_plugin_to_plugin_summary(
     plugin: codex_core_plugins::ConfiguredMarketplacePlugin,
-    shared_plugin_ids_by_local_path: &std::collections::BTreeMap<AbsolutePathBuf, String>,
 ) -> PluginSummary {
-    let share_context = share_context_for_source(&plugin.source, shared_plugin_ids_by_local_path);
     PluginSummary {
         id: plugin.id,
         remote_plugin_id: None,
@@ -90,7 +65,7 @@ fn convert_configured_marketplace_plugin_to_plugin_summary(
         installed: plugin.installed,
         enabled: plugin.enabled,
         name: plugin.name,
-        share_context,
+        share_context: None,
         source: marketplace_plugin_source_to_info(plugin.source),
         install_policy: plugin.policy.installation.into(),
         install_policy_source: None,
@@ -217,9 +192,7 @@ impl PluginRequestProcessor {
             let outcome = if include_local {
             let scopes_for_marketplace_listing = scopes.clone();
             let plugins_manager_for_marketplace_listing = plugins_manager.clone();
-            let (shared_plugin_ids_by_local_path, share_mapping_errors) =
-                load_shared_plugin_ids_for_listing(&config).await;
-            let mut outcome = match tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 let outcome = plugins_manager_for_marketplace_listing
                     .list_marketplaces_for_scopes(&scopes_for_marketplace_listing)?;
                 Ok::<
@@ -243,12 +216,7 @@ impl PluginRequestProcessor {
                             plugins: marketplace
                                 .plugins
                                 .into_iter()
-                                .map(|plugin| {
-                                    convert_configured_marketplace_plugin_to_plugin_summary(
-                                        plugin,
-                                        &shared_plugin_ids_by_local_path,
-                                    )
-                                })
+                                .map(convert_configured_marketplace_plugin_to_plugin_summary)
                                 .collect(),
                         })
                         .collect(),
@@ -273,9 +241,7 @@ impl PluginRequestProcessor {
                         "failed to list marketplace plugins: {err}"
                     )));
                 }
-            };
-            outcome.1.extend(share_mapping_errors);
-            outcome
+            }
         } else {
             (Vec::new(), Vec::new())
         };
@@ -290,7 +256,7 @@ impl PluginRequestProcessor {
             // as unavailable without downloading any of it.
             if include_vertical {
                 let error = if auth.is_some() {
-                    RemotePluginCatalogError::ListingTooLarge
+                    RemotePluginCatalogError::CatalogNotListed
                 } else {
                     RemotePluginCatalogError::AuthRequired
                 };
@@ -455,7 +421,6 @@ impl PluginRequestProcessor {
         let ((mut data, mut marketplace_load_errors), (remote, remote_errors)) = join_plugin_listing_reads(
             self.load_local_installed_plugins(
                 plugins_manager.clone(),
-                &config,
                 scopes,
             ),
             async {
@@ -487,7 +452,6 @@ impl PluginRequestProcessor {
     async fn load_local_installed_plugins(
         &self,
         plugins_manager: Arc<codex_core_plugins::PluginsManager>,
-        config: &Config,
         scopes: Vec<PluginMarketplaceScope>,
     ) -> Result<
         (
@@ -496,9 +460,7 @@ impl PluginRequestProcessor {
         ),
         JSONRPCErrorError,
     > {
-        let (shared_plugin_ids_by_local_path, share_mapping_errors) =
-            load_shared_plugin_ids_for_listing(config).await;
-        let mut outcome = match tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             let outcome = plugins_manager.list_marketplaces_for_scopes(&scopes)?;
             Ok::<
                 (
@@ -515,12 +477,7 @@ impl PluginRequestProcessor {
                             .plugins
                             .into_iter()
                             .filter(|plugin| plugin.installed)
-                            .map(|plugin| {
-                                convert_configured_marketplace_plugin_to_plugin_summary(
-                                    plugin,
-                                    &shared_plugin_ids_by_local_path,
-                                )
-                            })
+                            .map(convert_configured_marketplace_plugin_to_plugin_summary)
                             .collect::<Vec<_>>();
 
                         (!plugins.is_empty()).then_some(PluginMarketplaceEntry {
@@ -555,9 +512,7 @@ impl PluginRequestProcessor {
             Err(err) => Err(internal_error(format!(
                 "failed to list installed plugins: {err}"
             ))),
-        }?;
-        outcome.1.extend(share_mapping_errors);
-        Ok(outcome)
+        }
     }
 
     async fn load_remote_installed_plugins(

@@ -4,7 +4,6 @@ mod install;
 mod listing;
 mod local_projection;
 mod remote_projection;
-mod sharing;
 
 use super::AbsolutePathBuf;
 use super::AnalyticsEventsClient;
@@ -24,7 +23,6 @@ use super::PluginDetail;
 use super::PluginReadParams;
 use super::PluginReadRequest;
 use super::PluginReadResponse;
-use super::PluginShareContext;
 use super::PluginSource;
 use super::PluginSummary;
 use super::RemotePluginServiceConfig;
@@ -43,16 +41,10 @@ use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_plugin::PluginId;
 use local_projection::local_plugin_interface_to_info;
 use local_projection::marketplace_plugin_source_to_info;
-use remote_projection::plugin_share_principal_from_remote;
 use remote_projection::remote_plugin_catalog_error_ref_to_jsonrpc;
 use remote_projection::remote_plugin_catalog_error_to_jsonrpc;
 use remote_projection::remote_plugin_detail_to_info;
-use remote_projection::remote_plugin_share_context_to_info;
-use remote_projection::remote_plugin_share_discoverability_to_info;
 use remote_projection::remote_plugin_summary_to_info;
-use sharing::load_share_context_for_source;
-use sharing::load_shared_plugin_ids_by_local_path;
-use sharing::share_context_for_source;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -267,58 +259,12 @@ impl PluginRequestProcessor {
                     .read_plugin_for_config(&plugins_input, &request)
                     .await
                     .map_err(|err| Self::marketplace_error(err, "read plugin details"))?;
-                let share_context = load_share_context_for_source(&config, &outcome.plugin.source).await?;
-                let sharing = async { match share_context {
-                    Some(context) => {
-                        let remote_plugin_service_config = plugin_service_config(&config);
-                        match codex_core_plugins::remote::fetch_remote_plugin_share_context(
-                            &remote_plugin_service_config,
-                            auth.as_ref(),
-                            &context.remote_plugin_id,
-                        )
-                        .await
-                        {
-                            Ok(Some(remote_share_context)) => {
-                                if remote_share_context.share_principals.is_some() {
-                                    Some(remote_plugin_share_context_to_info(remote_share_context))
-                                } else {
-                                    let remote_version = remote_share_context.remote_version;
-                                    let remote_plugin_id = context.remote_plugin_id.clone();
-                                    warn!(
-                                        remote_plugin_id = %remote_plugin_id,
-                                        "remote shared plugin detail did not include share principals; returning local share mapping context with remote version"
-                                    );
-                                    Some(PluginShareContext {
-                                        remote_version,
-                                        ..context
-                                    })
-                                }
-                            }
-                            Ok(None) => {
-                                warn!(
-                                    remote_plugin_id = %context.remote_plugin_id,
-                                    "remote shared plugin detail did not include share context; returning local share mapping context"
-                                );
-                                Some(context)
-                            }
-                            Err(err) => {
-                                warn!(
-                                    remote_plugin_id = %context.remote_plugin_id,
-                                    error = %err,
-                                    "failed to hydrate local plugin share context; returning local share mapping context"
-                                );
-                                Some(context)
-                            }
-                        }
-                    }
-                    None => None,
-                }};
-                let apps = load_plugin_app_summaries(
+                let app_summaries = load_plugin_app_summaries(
                     &config,
                     &outcome.plugin.apps,
                     &outcome.plugin.app_category_by_id,
-                );
-                let (share_context, app_summaries) = tokio::join!(sharing, apps);
+                )
+                .await;
                 let plugin = PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
@@ -328,7 +274,7 @@ impl PluginRequestProcessor {
                         version: None,
                         local_version: outcome.plugin.local_version,
                         name: outcome.plugin.name,
-                        share_context,
+                        share_context: None,
                         source: marketplace_plugin_source_to_info(outcome.plugin.source),
                         installed: outcome.plugin.installed,
                         enabled: outcome.plugin.enabled,
