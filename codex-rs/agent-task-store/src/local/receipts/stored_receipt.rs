@@ -61,8 +61,8 @@ pub(in crate::local) async fn load_receipt_tx(
     };
     let body: String = row.get("body_json");
     let receipt: AgentReceipt = decode(&body)?;
-    let status: AgentStatusClaim = decode(&row.get::<String, _>("status"))?;
-    let sealed_at: chrono::DateTime<Utc> = decode(&row.get::<String, _>("sealed_at"))?;
+    let status: AgentStatusClaim = decode(row.get("status"))?;
+    let sealed_at: chrono::DateTime<Utc> = decode(row.get("sealed_at"))?;
     // Failed host review can downgrade lifecycle state without rewriting the
     // worker's immutable completed claim or its relational seal.
     let mut state_matches = status.attempt_state() == attempt.state;
@@ -75,14 +75,14 @@ pub(in crate::local) async fn load_receipt_tx(
             .fetch_all(&mut **transaction)
             .await?;
         for verdict in verdicts {
-            let gate: AgentGate = decode(&verdict.get::<String, _>("body_json"))?;
-            let gate_sealed_at: chrono::DateTime<Utc> = decode(&verdict.get::<String, _>("sealed_at"))?;
+            let gate: AgentGate = decode(verdict.get("body_json"))?;
+            let gate_sealed_at: chrono::DateTime<Utc> = decode(verdict.get("sealed_at"))?;
             let gate_updated_at: chrono::DateTime<Utc> =
-                decode(&verdict.get::<String, _>("updated_at"))?;
-            if verdict.get::<String, _>("assignment_id") != attempt.assignment_id.to_string()
+                decode(verdict.get("updated_at"))?;
+            if verdict.get::<&str, _>("assignment_id") != attempt.assignment_id.to_string()
                 || gate.assignment_id != attempt.assignment_id
-                || verdict.get::<String, _>("kind") != encode(&gate.kind)?
-                || verdict.get::<String, _>("status") != encode(&gate.status)?
+                || verdict.get::<&str, _>("kind") != encode(&gate.kind)?
+                || verdict.get::<&str, _>("status") != encode(&gate.status)?
                 || gate.sealed_at != Some(gate_sealed_at)
                 || gate.updated_at != gate_updated_at
             {
@@ -93,8 +93,8 @@ pub(in crate::local) async fn load_receipt_tx(
             state_matches |= gate.status.is_rejected();
         }
     }
-    if row.get::<String, _>("attempt_id") != attempt.attempt_id.to_string()
-        || row.get::<String, _>("assignment_id") != attempt.assignment_id.to_string()
+    if row.get::<&str, _>("attempt_id") != attempt.attempt_id.to_string()
+        || row.get::<&str, _>("assignment_id") != attempt.assignment_id.to_string()
         || receipt.assignment_id != attempt.assignment_id
         || receipt.attempt_id != attempt.attempt_id
         || receipt.status != status || !state_matches

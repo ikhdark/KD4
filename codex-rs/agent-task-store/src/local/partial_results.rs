@@ -15,9 +15,10 @@ fn version_exhausted() -> StoreError {
 fn checked_partial(
     assignment: &Assignment,
     attempt_id: AttemptId,
-    (version, body): (i64, String),
+    row: sqlx::sqlite::SqliteRow,
 ) -> StoreResult<AgentPartialResult> {
-    let item: AgentPartialResult = decode(&body)?;
+    let version: i64 = row.try_get("version")?;
+    let item: AgentPartialResult = decode(row.try_get("body_json")?)?;
     if item.schema_version != 1 || item.assignment_id != assignment.assignment_id
         || item.attempt_id != attempt_id || item.repository_id != assignment.repository_id
         || item.workspace_id != assignment.workspace_id || i64::from(item.version) != version
@@ -203,7 +204,7 @@ impl LocalAgentTaskStore {
         let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
         TaskActor::RootSession(root_session_id).require_root_for(&assignment.root_session_id)?;
-        let latest = sqlx::query_as::<_, (i64, String)>(
+        let latest = sqlx::query(
             "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
         ).bind(attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
             .fetch_optional(&mut *transaction).await?
@@ -417,18 +418,18 @@ impl LocalAgentTaskStore {
             ));
         }
         let body = match version {
-            Some(version) => sqlx::query_as::<_, (i64, String)>(
+            Some(version) => sqlx::query(
                 "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version = ?",
             ).bind(attempt.attempt_id.to_string()).bind(i64::from(version))
                 .fetch_optional(&mut *transaction).await?,
             None => {
-                let worker = sqlx::query_as::<_, (i64, String)>(
+                let worker = sqlx::query(
                     "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
                 ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
                     .fetch_optional(&mut *transaction).await?;
                 match worker {
                     Some(body) => Some(body),
-                    None => sqlx::query_as::<_, (i64, String)>(
+                    None => sqlx::query(
                         "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version >= ? ORDER BY version DESC LIMIT 1",
                     ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
                         .fetch_optional(&mut *transaction).await?,

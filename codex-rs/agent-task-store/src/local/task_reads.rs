@@ -2,6 +2,7 @@
 mod next_action;
 
 use super::*;
+use super::persisted_values::decode_body;
 use crate::local::gates::load_current_gates_tx;
 use next_action::recommend_next_action;
 
@@ -45,8 +46,8 @@ impl LocalAgentTaskStore {
         let mut observed = HashMap::with_capacity(rows.len());
         for row in rows {
             let decode = || {
-                let assignment = parse_persisted_id(&row.get::<String, _>("assignment_id"), "attempts.assignment_id")?;
-                let attempt = parse_persisted_id(&row.get::<String, _>("attempt_id"), "attempts.attempt_id")?;
+                let assignment = parse_persisted_id(row.get("assignment_id"), "attempts.assignment_id")?;
+                let attempt = parse_persisted_id(row.get("attempt_id"), "attempts.attempt_id")?;
                 let (state, _) = super::attempt_records::attempt_state_from_row(attempt, &row)?;
                 Ok::<_, StoreError>((assignment, (attempt, state)))
             };
@@ -93,7 +94,7 @@ impl LocalAgentTaskStore {
         .fetch_all(&mut *transaction)
         .await?
         .into_iter()
-        .map(|row| decode(row.get::<String, _>("body_json").as_str()))
+        .map(|row| decode(row.get("body_json")))
         .collect::<StoreResult<Vec<_>>>()?;
         let mut observations: Vec<RuntimeObservation> = if limit == 0 {
             Vec::new()
@@ -104,14 +105,14 @@ impl LocalAgentTaskStore {
                 .fetch_all(&mut *transaction)
                 .await?;
             rows.into_iter()
-                .map(|row| decode(row.get::<String, _>("body_json").as_str()))
+                .map(|row| decode(row.get("body_json")))
                 .collect::<StoreResult<Vec<_>>>()?
         };
         observations.reverse();
         // Terminal diagnostics are a status projection, not an optional general
         // history tail. Read the latest origin and its delivery recovery in the
         // same snapshot as the attempt/receipt, including when limit is zero.
-        let terminal = sqlx::query_scalar::<_, String>(
+        let terminal = sqlx::query(
             "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
              AND json_extract(body_json, '$.call_id') NOT GLOB ('*' || ?)
              ORDER BY sequence DESC LIMIT 1",
@@ -121,11 +122,11 @@ impl LocalAgentTaskStore {
         .bind(crate::model::PARENT_DELIVERY_SUFFIX)
         .fetch_optional(&mut *transaction)
         .await?
-        .map(|body| decode::<RuntimeObservation>(&body))
+        .map(decode_body::<RuntimeObservation>)
         .transpose()?;
         if let Some(terminal) = terminal {
             let turn = terminal.call_id.as_deref().unwrap_or_default();
-            let delivery = sqlx::query_scalar::<_, String>(
+            let delivery = sqlx::query(
                 "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
                  AND json_extract(body_json, '$.call_id') = ? ORDER BY sequence DESC LIMIT 1",
             )
@@ -134,7 +135,7 @@ impl LocalAgentTaskStore {
             .bind(crate::parent_delivery_origin(turn))
             .fetch_optional(&mut *transaction)
             .await?
-            .map(|body| decode::<RuntimeObservation>(&body))
+            .map(decode_body::<RuntimeObservation>)
             .transpose()?;
             // Keep requested history retrievable, but put the current projection
             // last and include it only once. Consumers select this origin, not
@@ -150,7 +151,7 @@ impl LocalAgentTaskStore {
         } else {
             // Old clean turns had no terminal marker. Preserve a delivery-only
             // recovery fact without inventing a matching completion assessment.
-            let delivery = sqlx::query_scalar::<_, String>(
+            let delivery = sqlx::query(
                 "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
                  ORDER BY sequence DESC LIMIT 1",
             )
@@ -158,7 +159,7 @@ impl LocalAgentTaskStore {
             .bind(encode(&ObservationKind::HostCompletion)?)
             .fetch_optional(&mut *transaction)
             .await?
-            .map(|body| decode::<RuntimeObservation>(&body))
+            .map(decode_body::<RuntimeObservation>)
             .transpose()?;
             if let Some(delivery) = delivery {
                 observations.retain(|observation| observation.event_id != delivery.event_id);
@@ -176,18 +177,18 @@ impl LocalAgentTaskStore {
         .await?;
         let last_progress_at = actor_row
             .as_ref()
-            .map(|row| decode(row.get::<String, _>("last_progress_at").as_str()))
+            .map(|row| decode(row.get("last_progress_at")))
             .transpose()?;
         let lease_state = actor_row
             .as_ref()
             .map(|row| {
-                let state = row.get::<String, _>("state");
+                let state = row.get::<&str, _>("state");
                 let expires_at = row
-                    .get::<Option<String>, _>("lease_expires_at")
-                    .map(|value| decode::<chrono::DateTime<Utc>>(&value))
+                    .get::<Option<&str>, _>("lease_expires_at")
+                    .map(decode::<chrono::DateTime<Utc>>)
                     .transpose()?;
                 Ok::<Option<crate::LeaseState>, StoreError>(workspace_actor_lease_state(
-                    &state,
+                    state,
                     expires_at,
                     Utc::now(),
                 ))
@@ -196,8 +197,8 @@ impl LocalAgentTaskStore {
             .flatten();
         let nudge_sent_at = actor_row
             .as_ref()
-            .and_then(|row| row.get::<Option<String>, _>("nudge_sent_at"))
-            .map(|value| decode::<chrono::DateTime<Utc>>(&value))
+            .and_then(|row| row.get::<Option<&str>, _>("nudge_sent_at"))
+            .map(decode::<chrono::DateTime<Utc>>)
             .transpose()?;
         let pending_gates = gates
             .iter()
@@ -276,18 +277,18 @@ LIMIT 1
         .fetch_optional(&self.pool)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-        let assignment = decode_assignment(row.get::<String, _>("assignment_body_json").as_str())?;
+        let assignment = decode_assignment(row.get("assignment_body_json"))?;
         let assignment = reconcile_assignment_binding(
             assignment,
             assignment_id,
-            row.get::<String, _>("assignment_root_session_id").as_str(),
+            row.get("assignment_root_session_id"),
             row.get("repository_id"),
             row.get("workspace_id"),
         )?;
         let attempt_id = row
-            .get::<Option<String>, _>("attempt_id")
+            .get::<Option<&str>, _>("attempt_id")
             .ok_or_else(|| missing_current_attempt(assignment_id))?;
-        let attempt_id = parse_persisted_id(&attempt_id, "attempts.attempt_id")?;
+        let attempt_id = parse_persisted_id(attempt_id, "attempts.attempt_id")?;
 
         Ok(AgentTaskAuthorization {
             root_session_id: assignment.root_session_id.clone(),

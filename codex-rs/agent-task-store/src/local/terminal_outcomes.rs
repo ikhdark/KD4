@@ -35,11 +35,11 @@ impl LocalAgentTaskStore {
         .fetch_optional(&mut *tx)
         .await?;
         let encoded = encode(&binding)?;
-        let prior_binding = sqlx::query_scalar::<_, String>(
+        let prior_binding = sqlx::query(
             "SELECT binding_json FROM pending_terminal_outcomes WHERE attempt_id = ? LIMIT 1",
         ).bind(binding.attempt_id.to_string()).fetch_optional(&mut *tx).await?;
         if let Some(prior) = prior_binding {
-            let mut prior: AgentTaskBinding = decode(&prior)?;
+            let mut prior: AgentTaskBinding = decode(prior.try_get("binding_json")?)?;
             prior.updated_at = binding.updated_at;
             prior.bound_at = binding.bound_at;
             if prior != binding {
@@ -47,14 +47,14 @@ impl LocalAgentTaskStore {
             }
         }
         if let Some(existing) = existing {
-            let mut prior: AgentTaskBinding = decode(&existing.get::<String, _>("binding_json"))?;
+            let mut prior: AgentTaskBinding = decode(existing.get("binding_json"))?;
             prior.updated_at = binding.updated_at;
             prior.bound_at = binding.bound_at;
             // A delivered outcome no longer holds its event.
             let delivered = existing.get::<i64, _>("acknowledged") != 0;
             if prior != binding
-                || existing.get::<String, _>("status_json") != status_json
-                || !delivered && existing.get::<String, _>("event_json") != event_json
+                || existing.get::<&str, _>("status_json") != status_json
+                || !delivered && existing.get::<&str, _>("event_json") != event_json
             {
                 return Err(StoreError::CorruptData(
                     "terminal outcome identity has a conflicting binding or payload".into(),
@@ -187,7 +187,7 @@ impl LocalAgentTaskStore {
         if row.get::<i64, _>("acknowledged") != i64::from(acknowledged) {
             return Ok(None);
         }
-        decode::<AgentTaskBinding>(&row.get::<String, _>("binding_json"))
+        decode::<AgentTaskBinding>(row.get("binding_json"))
             .map(|binding| Some(binding.agent_path))
     }
 

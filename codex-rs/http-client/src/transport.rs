@@ -179,9 +179,9 @@ impl ReqwestTransport {
         let accepts_not_modified = req.headers.contains_key(IF_NONE_MATCH);
         let max_response_bytes = req.max_response_bytes;
         let url = req.url.clone();
-        let (resp, deadline) = self.send(req, operation_deadline).await?;
+        let (mut resp, deadline) = self.send(req, operation_deadline).await?;
         let status = resp.status();
-        let headers = resp.headers().clone();
+        let headers = std::mem::take(resp.headers_mut());
         if !(status.is_success() || status == StatusCode::NOT_MODIFIED && accepts_not_modified) {
             let retry_after = RetryAfter::from_headers(&headers);
             let body = collect_error_body_before(resp.bytes_stream(), deadline).await;

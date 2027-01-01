@@ -184,9 +184,11 @@ impl RolloutLineReader {
         self.exclude_context_replay = true;
     }
 
-    pub(crate) fn capture_source_revision(&mut self, source_only: bool) {
+    pub(crate) fn read_source_only(&mut self) {
+        self.source_only = true;
+    }
+    pub(crate) fn capture_source_revision(&mut self) {
         self.source_revision = Some(Default::default());
-        self.source_only = source_only;
     }
     pub(crate) fn take_source_revision(&mut self) -> Option<crate::diagnostic_revision::Revision> {
         self.source_revision.take()

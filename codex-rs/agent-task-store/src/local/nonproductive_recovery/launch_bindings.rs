@@ -118,7 +118,7 @@ impl LocalAgentTaskStore {
             .map(|row| {
                 Ok((
                     parse_persisted_id(
-                        &row.get::<String, _>("assignment_id"),
+                        row.get("assignment_id"),
                         "assignments.assignment_id",
                     )?,
                     row.get("launch_owner"),

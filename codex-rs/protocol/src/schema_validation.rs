@@ -43,6 +43,13 @@ impl std::error::Error for SchemaInputLimitExceeded {}
 /// Bound the already-parsed document before cloning, meta-validating or compiling it.
 /// This is not a transport limit or a deadline for local evaluation.
 pub fn check_input_schema(schema: &Value) -> Result<(), SchemaInputLimitExceeded> {
+    check_schema_bytes(schema, |_| {})
+}
+
+fn check_schema_bytes(
+    schema: &Value,
+    on_bytes: impl FnMut(&[u8]),
+) -> Result<(), SchemaInputLimitExceeded> {
     fn check_nodes(
         value: &Value,
         remaining: &mut usize,
@@ -70,15 +77,24 @@ pub fn check_input_schema(schema: &Value) -> Result<(), SchemaInputLimitExceeded
         Ok(())
     }
 
-    struct Budget(usize);
+    struct Budget<F> {
+        remaining: usize,
+        on_bytes: F,
+    }
 
-    impl Write for Budget {
+    impl<F: FnMut(&[u8])> Write for Budget<F> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
+            self.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.remaining = self
+                .remaining
                 .checked_sub(bytes.len())
                 .ok_or_else(|| io::Error::other("JSON Schema exceeds byte budget"))?;
-            Ok(bytes.len())
+            (self.on_bytes)(bytes);
+            Ok(())
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -89,8 +105,8 @@ pub fn check_input_schema(schema: &Value) -> Result<(), SchemaInputLimitExceeded
     let mut remaining = MAX_SCHEMA_NODES;
     check_nodes(schema, &mut remaining, 1)?;
     // Serialize into a bounded counter so escaped keys/values count without allocating a copy.
-    serde_json::to_writer(Budget(MAX_SCHEMA_BYTES), schema)
-        .map_err(|_| SchemaInputLimitExceeded::Bytes)
+    let budget = Budget { remaining: MAX_SCHEMA_BYTES, on_bytes };
+    serde_json::to_writer(budget, schema).map_err(|_| SchemaInputLimitExceeded::Bytes)
 }
 
 /// Untrusted KD4 contracts may reference bundled and local resources, but must
@@ -162,19 +178,6 @@ struct SharedSchemaValidators {
 pub fn shared_schema_validator(
     schema: &Value,
 ) -> Result<Arc<SharedSchemaValidator>, SchemaInputLimitExceeded> {
-    struct Digest<H>(H);
-
-    impl<H: Hasher> Write for Digest<H> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.write(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     // `Value` equality ignores member order, which can change the order of
     // reported errors; one contract serves one serialized document only.
     fn same_document(left: &Value, right: &Value) -> bool {
@@ -224,13 +227,10 @@ pub fn shared_schema_validator(
 
     static CONTRACTS: OnceLock<(RandomState, Mutex<SharedSchemaValidators>)> = OnceLock::new();
 
-    check_input_schema(schema)?;
     let (hasher, contracts) = CONTRACTS.get_or_init(Default::default);
-    let mut digest = Digest(hasher.build_hasher());
-    // The document serialized a moment ago for admission; an error here could
-    // only shorten the digest, never make two different documents compare equal.
-    serde_json::to_writer(&mut digest, schema).ok();
-    let digest = digest.0.finish();
+    let mut digest = hasher.build_hasher();
+    check_schema_bytes(schema, |bytes| digest.write(bytes))?;
+    let digest = digest.finish();
 
     let mut retired = Vec::new();
     let found = live_contract(

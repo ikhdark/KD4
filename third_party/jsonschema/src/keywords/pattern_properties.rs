@@ -77,7 +77,19 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
                 if ctx.is_match(&**re, key.as_ref(), || {
                     MatchSite::located_node(node, tracker, location)
                 }) {
-                    node.collect_errors(&value, &location.push(key.as_ref()), tracker, ctx, errors);
+                    if node
+                        .collect_child_errors(
+                            &value,
+                            &location.push(key.as_ref()),
+                            tracker,
+                            ctx,
+                            errors,
+                        )
+                        .is_break()
+                        && R::INFALLIBLE
+                    {
+                        return;
+                    }
                 }
             }
         }
@@ -179,13 +191,19 @@ impl<F: Json, R: RegexEngine> Validate<F> for SingleValuePatternPropertiesValida
             if ctx.is_match(&*self.regex, key.as_ref(), || {
                 MatchSite::located_node(&self.node, tracker, location)
             }) {
-                self.node.collect_errors(
-                    &value,
-                    &location.push(key.as_ref()),
-                    tracker,
-                    ctx,
-                    errors,
-                );
+                if self.node
+                    .collect_child_errors(
+                        &value,
+                        &location.push(key.as_ref()),
+                        tracker,
+                        ctx,
+                        errors,
+                    )
+                    .is_break()
+                    && R::INFALLIBLE
+                {
+                    return;
+                }
             }
         }
     }

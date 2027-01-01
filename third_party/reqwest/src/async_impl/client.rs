@@ -3430,7 +3430,12 @@ impl Future for PendingRequest {
                 Err(e) => {
                     return Poll::Ready(Err(e.if_no_url(|| self.url.clone())));
                 }
+                // Only a build with both transports needs a common body type
+                // here. Otherwise box once, after installing the timeouts.
+                #[cfg(feature = "http3")]
                 Ok(res) => res.map(super::body::boxed),
+                #[cfg(not(feature = "http3"))]
+                Ok(res) => res,
             },
             #[cfg(feature = "http3")]
             ResponseFuture::H3(r) => match ready!(Pin::new(r).poll(cx)) {

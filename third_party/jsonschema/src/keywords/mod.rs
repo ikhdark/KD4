@@ -280,15 +280,17 @@ pub(crate) fn keyword_priority(keyword: &Keyword) -> u8 {
     }
 }
 
-/// Whether the keyword asserts on the instance itself rather than applying subschemas.
-///
-/// Only such a keyword may be checked with `is_valid` before `validate`: re-running it on
-/// failure repeats one cheap check, while re-running an applicator would walk its subtree twice.
-pub(crate) fn keyword_is_leaf(keyword: &Keyword) -> bool {
-    match keyword {
-        Keyword::Builtin(BuiltinKeyword::ContentSchema) | Keyword::Custom(_) => false,
-        Keyword::Builtin(_) => keyword_priority(keyword) < 40,
-    }
+/// Precheck cheap assertions and keep the fast path for passing pattern matches.
+/// Other expensive assertions and subschemas should run only once on failure.
+pub(crate) fn cheap_precheck(keyword: &Keyword) -> bool {
+    use BuiltinKeyword::*;
+    matches!(
+        keyword,
+        Keyword::Builtin(
+            Type | Minimum | Maximum | ExclusiveMinimum | ExclusiveMaximum | MinItems | MaxItems
+                | MinProperties | MaxProperties | Required | Pattern
+        )
+    )
 }
 
 pub(crate) fn get_for_draft<'a, F: Json>(

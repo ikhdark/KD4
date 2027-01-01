@@ -72,8 +72,12 @@ impl<F: Json> Validate<F> for AdditionalItemsObjectValidator<F> {
             return;
         };
         for (idx, item) in array.elements().enumerate().skip(self.items_count) {
-            self.node
-                .collect_errors(&item, &location.push(idx), tracker, ctx, errors);
+            if self.node
+                .collect_child_errors(&item, &location.push(idx), tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
     fn evaluate(

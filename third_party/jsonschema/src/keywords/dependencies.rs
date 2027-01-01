@@ -101,7 +101,12 @@ impl<F: Json> Validate<F> for DependenciesValidator<F> {
         };
         for (property, node) in &self.dependencies {
             if object.get(property).is_some() {
-                node.collect_errors(instance, location, tracker, ctx, errors);
+                if node
+                    .collect_child_errors(instance, location, tracker, ctx, errors)
+                    .is_break()
+                {
+                    return;
+                }
             }
         }
     }
@@ -249,7 +254,12 @@ impl<F: Json> Validate<F> for DependentRequiredValidator<F> {
         };
         for (property, node) in &self.dependencies {
             if object.get(property).is_some() {
-                node.collect_errors(instance, location, tracker, ctx, errors);
+                if node
+                    .collect_child_errors(instance, location, tracker, ctx, errors)
+                    .is_break()
+                {
+                    return;
+                }
             }
         }
     }
@@ -367,7 +377,12 @@ impl<F: Json> Validate<F> for DependentSchemasValidator<F> {
         };
         for (property, node) in &self.dependencies {
             if object.get(property).is_some() {
-                node.collect_errors(instance, location, tracker, ctx, errors);
+                if node
+                    .collect_child_errors(instance, location, tracker, ctx, errors)
+                    .is_break()
+                {
+                    return;
+                }
             }
         }
     }

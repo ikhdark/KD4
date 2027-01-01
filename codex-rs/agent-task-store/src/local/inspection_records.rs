@@ -25,12 +25,12 @@ impl LocalAgentTaskStore {
         .fetch_optional(&mut *transaction)
         .await?
         {
-            if row.get::<String, _>("attempt_id") != call.attempt_id.to_string() {
+            if row.get::<&str, _>("attempt_id") != call.attempt_id.to_string() {
                 return Err(StoreError::ValidationCallOwnership {
                     call_ids: vec![call.call_id],
                 });
             }
-            let existing: ValidationCall = decode(row.get::<String, _>("body_json").as_str())?;
+            let existing: ValidationCall = decode(row.get("body_json"))?;
             call.call_id = row.get("call_id");
             call.evidence.validation_result.call_id.clone_from(&call.call_id);
             call.recorded_at = existing.recorded_at;
@@ -205,7 +205,7 @@ async fn reusable_inspection_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     call: &ValidationCall,
 ) -> StoreResult<Option<String>> {
-    let previous = sqlx::query_scalar::<_, String>(
+    let previous = sqlx::query(
         "SELECT body_json FROM validation_call_timeline WHERE attempt_id = ?
          AND json_extract(body_json, '$.command_summary') = ?
          ORDER BY observation DESC LIMIT 1",
@@ -214,8 +214,8 @@ async fn reusable_inspection_tx(
     .bind(&call.command_summary)
     .fetch_optional(&mut **transaction)
     .await?;
-    let Some(body) = previous else { return Ok(None); };
-    let prior: ValidationCall = decode(&body)?;
+    let Some(row) = previous else { return Ok(None); };
+    let prior: ValidationCall = decode(row.try_get("body_json")?)?;
     let (old, new) = (&prior.evidence, &call.evidence);
     Ok((prior.attempt_id == call.attempt_id && prior.command_summary == call.command_summary
         && prior.is_intact_inspection()

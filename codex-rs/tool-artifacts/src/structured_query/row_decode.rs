@@ -18,7 +18,10 @@ fn prune(raw: &RawValue, paths: &[&str]) -> Result<Value> {
     if !raw.get().starts_with('{') || paths.contains(&"") {
         return serde_json::from_str(raw.get()).map_err(err);
     }
-    let map: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get()).map_err(err)?;
+    prune_object(serde_json::from_str(raw.get()).map_err(err)?, paths)
+}
+
+fn prune_object(map: BTreeMap<String, &RawValue>, paths: &[&str]) -> Result<Value> {
     let mut out = json!({});
     for (key, value) in map {
         let part = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
@@ -40,5 +43,14 @@ pub(super) fn decode_row(buf: &[u8], begin: usize, paths: &[&str]) -> Result<Val
     } else {
         buf
     };
+    // An object map already validates the frame and keeps the last duplicate
+    // before pruning. On a decode failure, use the original RawValue path:
+    // frame syntax errors take precedence over map-local key diagnostics.
+    if !paths.is_empty() && !paths.contains(&"")
+        && raw.trim_ascii_start().starts_with(b"{")
+        && let Ok(map) = serde_json::from_slice(raw)
+    {
+        return prune_object(map, paths);
+    }
     prune(serde_json::from_slice(raw).map_err(err)?, paths)
 }

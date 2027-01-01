@@ -50,15 +50,15 @@ async fn dependency_reaches_tx(
         let dependencies = match cache.adjacency.entry(next) {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
-                let json = sqlx::query_scalar::<_, String>(
+                let row = sqlx::query(
                     "SELECT body_json FROM assignments WHERE assignment_id = ? AND root_session_id = ?",
                 )
                 .bind(next.to_string())
                 .bind(&target.root_session_id)
                 .fetch_optional(&mut **transaction)
                 .await?;
-                let dependencies = match json {
-                    Some(json) => decode_assignment(&json)?.dependencies,
+                let dependencies = match row {
+                    Some(row) => decode_assignment(row.try_get("body_json")?)?.dependencies,
                     None => Vec::new(),
                 };
                 entry.insert(dependencies)
@@ -151,10 +151,10 @@ pub(super) async fn load_dependency_admissions_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
-    sqlx::query_scalar::<_, String>(
+    sqlx::query(
         "SELECT body_json FROM dependency_admissions WHERE assignment_id = ? ORDER BY dependency_id",
     ).bind(assignment_id.to_string()).fetch_all(&mut **transaction).await?
-        .into_iter().map(|body| decode(&body)).collect()
+        .into_iter().map(super::persisted_values::decode_body).collect()
 }
 
 const DEPENDENCY_CHANGED_SINCE_ADMISSION: &str =

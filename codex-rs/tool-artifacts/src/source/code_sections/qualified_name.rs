@@ -1,6 +1,5 @@
 //! Owns the qualified name of an item: its owners, its aliases, and what it inherits from them.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use super::SourceKind;
@@ -14,14 +13,13 @@ use super::powershell;
 pub(super) struct OwnerNames<'s> {
     // Borrow names along the current traversal path. PowerShell blocks need
     // no parent rewalk or inference about runtime command visibility.
-    shell_owners: Vec<(u32, powershell::Declaration<'s>)>,
-    test_contexts: HashMap<usize, bool>,
+    shell_owners: Vec<(usize, powershell::Declaration<'s>)>,
 }
 
 /// The item to name, before its owners are known.
 pub(super) struct NamedItem<'a, 's, 'tree> {
     pub(super) node: tree_sitter::Node<'tree>,
-    pub(super) depth: u32,
+    pub(super) ancestors: &'a [(tree_sitter::Node<'tree>, bool)],
     pub(super) kind: &'static str,
     pub(super) name: &'a str,
     pub(super) enclosure_only: bool,
@@ -39,10 +37,6 @@ pub(super) struct ItemIdentity {
 }
 
 impl<'s> OwnerNames<'s> {
-    pub(super) fn remember_test_context(&mut self, node: tree_sitter::Node<'_>, context: bool) {
-        self.test_contexts.insert(node.id(), context);
-    }
-
     /// Return None when the deadline or the outline budget ends the walk.
     pub(super) fn identify(
         &mut self,
@@ -54,13 +48,14 @@ impl<'s> OwnerNames<'s> {
         let rust = language == SourceKind::Rust;
         let typescript = language.is_typescript();
         let javascript = language.is_javascript();
-        let NamedItem { node, depth, kind, name, enclosure_only, declaration } = item;
+        let NamedItem { node, ancestors, kind, name, enclosure_only, declaration } = item;
         let mut in_test_context = false;
         let mut syntax_error = false;
         let mut qualifiers = Vec::new();
         let mut trait_alias = None;
         let mut generic_owner = None;
-        let mut ancestor = if let Some(item) = declaration {
+        let ancestors = if let Some(item) = declaration {
+            let depth = ancestors.len();
             while self.shell_owners.last().is_some_and(|(owner_depth, _)| *owner_depth >= depth) {
                 self.shell_owners.pop();
             }
@@ -70,15 +65,15 @@ impl<'s> OwnerNames<'s> {
                 syntax_error |= owner.header_error;
             }
             self.shell_owners.push((depth, item));
-            None
+            &[][..]
         } else {
-            node.parent()
+            ancestors
         };
-        while let Some(parent) = ancestor {
+        for &(parent, test_scope) in ancestors.iter().rev() {
             if Instant::now() >= deadline {
                 return None;
             }
-            in_test_context |= self.test_contexts.get(&parent.id()).is_some_and(|context| *context);
+            in_test_context |= test_scope;
             if matches!(
                 parent.kind(),
                 "impl_item"
@@ -161,7 +156,6 @@ impl<'s> OwnerNames<'s> {
                                 source[owner.byte_range()].to_owned(),
                             ));
                         }
-                        ancestor = parent.parent();
                         continue;
                     }
                     if selecting && parent.kind() == "impl_item" && owner.kind() == "generic_type"
@@ -180,7 +174,6 @@ impl<'s> OwnerNames<'s> {
                     qualifiers.push(source[owner.byte_range()].to_owned());
                 }
             }
-            ancestor = parent.parent();
         }
         qualifiers.reverse();
         let qualifier_bytes = qualifiers.iter()

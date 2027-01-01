@@ -161,8 +161,12 @@ impl<F: Json> Validate<F> for AdditionalPropertiesValidator<F> {
             return;
         };
         for (name, value) in object.members() {
-            self.node
-                .collect_errors(&value, &location.push(name.as_ref()), tracker, ctx, errors);
+            if self.node
+                .collect_child_errors(&value, &location.push(name.as_ref()), tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
 
@@ -814,24 +818,15 @@ impl<F: Json, M: PropertiesValidatorsMap<F>> Validate<F>
             return;
         };
         for (property, value) in object.members() {
-            if let Some((name, property_validators)) =
-                self.properties.get_key_validator(property.as_ref())
+            let (name, node) = self
+                .properties
+                .get_key_validator(property.as_ref())
+                .unwrap_or((property.as_ref(), &self.node));
+            if node
+                .collect_child_errors(&value, &location.push(name), tracker, ctx, errors)
+                .is_break()
             {
-                property_validators.collect_errors(
-                    &value,
-                    &location.push(name),
-                    tracker,
-                    ctx,
-                    errors,
-                );
-            } else {
-                self.node.collect_errors(
-                    &value,
-                    &location.push(property.as_ref()),
-                    tracker,
-                    ctx,
-                    errors,
-                );
+                return;
             }
         }
     }

@@ -85,7 +85,7 @@ pub(super) async fn load_current_attempt_tx(
     else {
         return Err(classify_missing_current_attempt_tx(transaction, assignment_id).await?);
     };
-    let attempt_id = parse_persisted_id(&row.get::<String, _>("attempt_id"), "attempts.attempt_id")?;
+    let attempt_id = parse_persisted_id(row.get("attempt_id"), "attempts.attempt_id")?;
     attempt_from_row(attempt_id, &row)
 }
 
@@ -158,10 +158,10 @@ pub(super) fn attempt_state_from_row(
     attempt_id: AttemptId,
     row: &sqlx::sqlite::SqliteRow,
 ) -> StoreResult<(AttemptState, Option<chrono::DateTime<chrono::Utc>>)> {
-    let state: AttemptState = decode(row.get::<String, _>("state").as_str())?;
+    let state: AttemptState = decode(row.get("state"))?;
     let sealed_at = row
-        .get::<Option<String>, _>("sealed_at")
-        .map(|value| decode(&value))
+        .get::<Option<&str>, _>("sealed_at")
+        .map(decode)
         .transpose()?;
     if state.is_terminal() != sealed_at.is_some() {
         return Err(StoreError::CorruptData(format!("attempt {attempt_id}: {ATTEMPT_SEAL_STATE_MISMATCH}")));
@@ -174,17 +174,17 @@ pub(super) fn attempt_from_row(attempt_id: AttemptId, row: &sqlx::sqlite::Sqlite
     Ok(Attempt {
         attempt_id,
         assignment_id: parse_persisted_id(
-            &row.get::<String, _>("assignment_id"),
+            row.get("assignment_id"),
             "attempts.assignment_id",
         )?,
         ordinal: u8::try_from(row.get::<i64, _>("ordinal"))
             .map_err(|_| StoreError::CorruptData("attempt ordinal is out of range".to_string()))?,
         amendment: row
-            .get::<Option<String>, _>("amendment_json")
-            .map(|value| decode(&value))
+            .get::<Option<&str>, _>("amendment_json")
+            .map(decode)
             .transpose()?,
         state,
-        created_at: decode(row.get::<String, _>("created_at").as_str())?,
+        created_at: decode(row.get("created_at"))?,
         sealed_at,
     })
 }

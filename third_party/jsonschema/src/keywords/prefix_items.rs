@@ -75,7 +75,12 @@ impl<F: Json> Validate<F> for PrefixItemsValidator<F> {
             return;
         };
         for (idx, (schema, item)) in self.schemas.iter().zip(array.elements()).enumerate() {
-            schema.collect_errors(&item, &location.push(idx), tracker, ctx, errors);
+            if schema
+                .collect_child_errors(&item, &location.push(idx), tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
 

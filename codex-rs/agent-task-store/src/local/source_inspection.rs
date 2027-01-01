@@ -58,11 +58,11 @@ pub(super) async fn assess_tx(
         match observation.calls.get(&key) {
             Some(calls) => calls.clone(),
             None => {
-                let calls = Arc::new(sqlx::query_scalar::<_, String>(
+                let calls = Arc::new(sqlx::query(
                     "SELECT body_json FROM validation_calls WHERE attempt_id = ?
                      AND call_id IN (SELECT value FROM json_each(?))",
                 ).bind(key.0.as_str()).bind(key.1.as_str()).fetch_all(&mut **transaction).await?
-                 .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?);
+                 .into_iter().map(super::persisted_values::decode_body::<ValidationCall>).collect::<StoreResult<Vec<_>>>()?);
                 observation.calls.insert(key, calls.clone());
                 calls
             }

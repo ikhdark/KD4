@@ -17,7 +17,7 @@ pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Blo
         return Ok(None);
     };
     let invalid = || io::Error::other("invalid chunked replay reference");
-    let blocks: Vec<Block> = serde_json::from_value(value.clone())?;
+    let blocks = <Vec<Block> as serde::Deserialize>::deserialize(value)?;
     let bytes = payload["bytes"].as_u64().ok_or_else(invalid)?;
     if !valid_manifest(&blocks, bytes) {
         return Err(invalid());

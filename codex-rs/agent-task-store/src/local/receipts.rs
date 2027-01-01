@@ -40,10 +40,10 @@ impl LocalAgentTaskStore {
         }
         crate::model::validate_nonempty("receipt summary", &draft.summary)?;
         let capsule_snapshot = if draft.status == AgentStatusClaim::Completed {
-            let body: String = sqlx::query_scalar("SELECT assignments.body_json FROM assignments JOIN attempts USING (assignment_id) WHERE attempt_id = ?")
+            let row = sqlx::query("SELECT assignments.body_json FROM assignments JOIN attempts USING (assignment_id) WHERE attempt_id = ?")
                 .bind(attempt_id.to_string()).fetch_optional(&self.pool).await?
                 .ok_or(StoreError::AttemptNotFound(attempt_id))?;
-            let mut assignment = decode_assignment(&body)?;
+            let mut assignment = decode_assignment(row.try_get("body_json")?)?;
             let lease = try_capsule_lease(task_capsule_path(&self.coordination_root, assignment.assignment_id).with_extension("lock")).await?
                 .ok_or_else(|| StoreError::InvalidTaskCapsule("capsule publication or recovery is still active".into()))?;
             hydrate_task_capsule(&self.pool, &self.coordination_root, &mut assignment).await?;

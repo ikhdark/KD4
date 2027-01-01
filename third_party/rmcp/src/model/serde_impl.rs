@@ -190,32 +190,18 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
     {
         use serde::ser::SerializeMap;
 
-        // Serialize _rest to a Value so we can inspect and strip any duplicate _meta
-        let mut rest_value =
-            serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)?;
+        let mut rest_obj =
+            match serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)? {
+                serde_json::Value::Object(map) => map,
+                _ => JsonObject::new(),
+            };
 
-        // Extract _meta from the serialized params (if it's an object containing one)
-        let params_meta: Option<JsonObject> = rest_value
-            .as_object_mut()
-            .and_then(|obj| obj.remove("_meta"))
-            .and_then(|v| serde_json::from_value(v).ok());
-
-        // Merge: params-level _meta as base, extensions-level _meta overwrites on conflict
-        let merged_meta = match (self._meta.as_deref(), params_meta) {
-            (Some(ext_meta), Some(mut params_meta)) => {
-                params_meta.extend(ext_meta.clone());
-                Some(params_meta)
-            }
-            (Some(ext_meta), None) => Some(ext_meta.clone()),
-            (None, Some(params_meta)) => Some(params_meta),
-            (None, None) => None,
-        };
-
-        // Serialize as a flat map: single _meta + remaining params fields
-        let rest_obj = match rest_value {
-            serde_json::Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
+        // Borrow the extensions directly unless params also supplied _meta.
+        let params_meta = rest_obj
+            .remove("_meta")
+            .and_then(|value| serde_json::from_value(value).ok())
+            .map(Cow::Owned);
+        let merged_meta = merge_meta(params_meta, self._meta.as_deref());
         let meta_count = usize::from(merged_meta.is_some());
         let mut map = serializer.serialize_map(Some(rest_obj.len() + meta_count))?;
 
@@ -250,28 +236,32 @@ struct ProxyNoParam<M> {
     method: M,
 }
 
-/// Combine the message-specific `_meta` map with a legacy [`MetaObject`]
-/// extension so metadata stored in [`Extensions`] is not lost on the wire.
-/// On key conflicts the message-specific map wins.
+/// Keep the original key order with the higher-priority metadata winning conflicts.
+fn merge_meta<'a>(
+    base: Option<Cow<'a, JsonObject>>,
+    overlay: Option<&'a JsonObject>,
+) -> Option<Cow<'a, JsonObject>> {
+    match (base, overlay) {
+        (Some(mut base), Some(overlay)) => {
+            base.to_mut().extend(
+                overlay
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            Some(base)
+        }
+        (None, Some(overlay)) => Some(Cow::Borrowed(overlay)),
+        (base, None) => base,
+    }
+}
+
+/// Preserve the legacy extension, but prefer message-specific metadata.
 fn merge_legacy_meta<'a>(
     typed: Option<&'a JsonObject>,
     extensions: &'a Extensions,
 ) -> Option<Cow<'a, JsonObject>> {
-    let legacy = extensions.get::<MetaObject>().map(|meta| &meta.0);
-    match (typed, legacy) {
-        (Some(typed), None) => Some(Cow::Borrowed(typed)),
-        (None, Some(legacy)) => Some(Cow::Borrowed(legacy)),
-        (Some(typed), Some(legacy)) => {
-            let mut merged = legacy.clone();
-            merged.extend(
-                typed
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            Some(Cow::Owned(merged))
-        }
-        (None, None) => None,
-    }
+    let legacy = extensions.get::<MetaObject>().map(|meta| Cow::Borrowed(&meta.0));
+    merge_meta(legacy, typed)
 }
 
 /// Borrow the request `_meta` map from extensions, if any.

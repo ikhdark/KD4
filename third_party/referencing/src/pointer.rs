@@ -98,6 +98,14 @@ impl ParsedPointerSegment {
 /// **NOTE**: A slightly faster version of pointer resolution based on `Value::pointer` from `serde_json`.
 #[must_use]
 pub fn pointer<'a>(document: &'a Value, pointer: &str) -> Option<&'a Value> {
+    walk_pointer(document, pointer, |_| {})
+}
+
+pub(crate) fn walk_pointer<'a>(
+    document: &'a Value,
+    pointer: &str,
+    mut visit: impl FnMut(&'a Value),
+) -> Option<&'a Value> {
     if pointer.is_empty() {
         return Some(document);
     }
@@ -109,11 +117,13 @@ pub fn pointer<'a>(document: &'a Value, pointer: &str) -> Option<&'a Value> {
             return None;
         }
         let token = unescape_segment(segment);
-        match target {
+        let next = match target {
             Value::Object(map) => map.get(&*token),
             Value::Array(list) => parse_index(&token).and_then(|x| list.get(x)),
             _ => None,
-        }
+        }?;
+        visit(next);
+        Some(next)
     })
 }
 

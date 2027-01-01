@@ -145,12 +145,14 @@ pub fn create_session(
     let (work_tx, work_rx) = unbounded();
     let nucleo_notify_queued = Arc::new(AtomicBool::new(false));
     let notify = coalescing_nucleo_notify(work_tx.clone(), Arc::clone(&nucleo_notify_queued));
-    let nucleo = Nucleo::new(
+    let mut nucleo = Nucleo::new(
         Config::DEFAULT.match_paths(),
         notify,
         Some(threads.get()),
         1,
     );
+    // Ranker selects the top N from all matches using its own relevance order.
+    nucleo.sort_results(false);
     let injector = nucleo.injector();
 
     let cancelled = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));

@@ -267,18 +267,18 @@ impl LocalAgentTaskStore {
 pub(super) fn binding_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<AgentTaskBinding> {
     Ok(AgentTaskBinding {
         assignment_id: parse_persisted_id(
-            &row.get::<String, _>("assignment_id"),
+            row.get("assignment_id"),
             "agent_task_bindings.assignment_id",
         )?,
         attempt_id: parse_persisted_id(
-            &row.get::<String, _>("attempt_id"),
+            row.get("attempt_id"),
             "agent_task_bindings.attempt_id",
         )?,
         root_session_id: row.get("root_session_id"),
         agent_path: row.get("agent_path"),
         task_name: row.get("task_name"),
         thread_id: row.get("thread_id"),
-        bound_at: decode(row.get::<String, _>("bound_at").as_str())?,
-        updated_at: decode(row.get::<String, _>("updated_at").as_str())?,
+        bound_at: decode(row.get("bound_at"))?,
+        updated_at: decode(row.get("updated_at"))?,
     })
 }

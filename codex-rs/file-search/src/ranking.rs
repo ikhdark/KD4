@@ -1,3 +1,5 @@
+//! Select and highlight the most relevant paths in a matcher snapshot.
+
 use super::FileMatch;
 use super::IndexedPath;
 use nucleo::Config;
@@ -87,9 +89,9 @@ impl Ranker {
         let rank = |a: &(&nucleo::Match, usize, &str, u8),
                     b: &(&nucleo::Match, usize, &str, u8)| {
             a.3.cmp(&b.3)
-                .then(b.0.score.cmp(&a.0.score))
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(b.2))
+                .then_with(|| b.0.score.cmp(&a.0.score))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(b.2))
         };
         if limit < ranked.len() {
             ranked.select_nth_unstable_by(limit, rank);

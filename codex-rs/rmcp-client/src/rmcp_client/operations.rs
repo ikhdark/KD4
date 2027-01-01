@@ -227,7 +227,7 @@ impl RmcpClient {
         operation: F,
     ) -> Result<T>
     where
-        F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
+        F: FnOnce(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
         self.run_service_operation_with_timing(kind, timeout, operation)
@@ -242,7 +242,7 @@ impl RmcpClient {
         operation: F,
     ) -> Result<(T, Duration)>
     where
-        F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
+        F: FnOnce(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
         let tracker = OperationRequestTracker::new(Some(self.elicitation_pause_state.clone()));
@@ -282,7 +282,7 @@ impl RmcpClient {
         operation: F,
     ) -> Result<T>
     where
-        F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
+        F: FnOnce(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
         let service = self.service().await?;
