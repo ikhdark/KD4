@@ -134,7 +134,7 @@ impl ConfigManager {
         let generation = self.policy_generation();
         self.validate_policy_generation(generation)?;
         let ignore_project_config = cwd.is_none();
-        let mut config = self
+        let config = self
             .config_builder(self.current_cli_overrides(), cwd, ignore_project_config)
             .build()
             .await?;
@@ -149,7 +149,7 @@ impl ConfigManager {
         let refreshed_config = self
             .load_latest_config(Some(thread_config.cwd.to_path_buf()))
             .await?;
-        let mut config = thread_config
+        let config = thread_config
             .rebuild_preserving_session_layers(&refreshed_config)
             .await?;
         self.with_current_policy(generation, || config)
