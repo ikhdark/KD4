@@ -2,6 +2,7 @@
 
 pub(crate) use codex_conversation::plan_store::{
     DELEGATION_ROWS_NOT_RESOLVED,
+    LaterMessages,
     PlanDelegationObservations,
     PlanExecutionSnapshot,
     PlanHistoryReplay,

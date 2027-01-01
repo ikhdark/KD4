@@ -4,6 +4,7 @@ mod checklist;
 mod coverage;
 mod history;
 mod inventory;
+mod later_messages;
 mod lineage;
 mod scope;
 mod staging;
@@ -40,6 +41,7 @@ pub use coverage::PlanSpawnBinding;
 pub use execution_snapshot::PlanExecutionSnapshot;
 pub use execution_snapshot::STEPS_THAT_CANNOT_GO_ON;
 pub use inventory::InventoryUpdate;
+pub use later_messages::LaterMessages;
 pub use lineage::PlanLineage;
 pub use lineage::PlanObligationSummary;
 pub use lineage::RestoredPlanLineage;
@@ -95,6 +97,7 @@ struct PlanState {
     /// Last host settlement for each inventory row in this predecessor window.
     delegation_settled_at: BTreeMap<String, u64>,
     host_generation: u64,
+    later_messages: LaterMessages,
 }
 
 /// Derived views share the immutable owner revision, never durable authority.
@@ -185,6 +188,8 @@ pub struct StagedPlanUpdate<'a> {
     checkpoint_identity: Option<uuid::Uuid>,
     record_id: std::sync::OnceLock<String>,
     pub update: PlanStoreUpdate,
+    /// Present when this update completes the last step.
+    pub later_messages: Option<LaterMessages>,
 }
 
 impl<'a> StagedPlanUpdate<'a> {
@@ -202,7 +207,10 @@ impl<'a> StagedPlanUpdate<'a> {
             );
         }
         let checkpoint_identity = current.history_head.is_none().then(uuid::Uuid::now_v7);
-        Self { current, next, changes, checkpoint_identity, record_id: Default::default(), update }
+        Self {
+            current, next, changes, checkpoint_identity, record_id: Default::default(), update,
+            later_messages: None,
+        }
     }
 
     pub fn changed_step_states(&self) -> Vec<(String, StepStatus)> {

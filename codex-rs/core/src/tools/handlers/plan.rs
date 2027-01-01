@@ -206,6 +206,8 @@ impl PlanHandler {
                         first
                     })
                     .map(|(_, items)| items),
+                later_messages: staged.later_messages.clone()
+                    .filter(|_| !turn.session_source.is_non_root_agent()),
                 verification_gap: None,
                 gap_holds_answer: false,
             };

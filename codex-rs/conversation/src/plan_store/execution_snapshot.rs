@@ -7,6 +7,7 @@ use std::sync::Arc;
 use sha2::Digest;
 use sha2::Sha256;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::pending::NextOperation;
 
 use super::PlanDelegationObservations;
 use super::PlanStore;
@@ -131,6 +132,16 @@ impl PlanExecutionSnapshot {
     pub fn only_blocked_work(&self) -> bool {
         !self.open_beside_steps
             && self.step_states.as_ref().is_some_and(|states| states.ready.is_empty() && !states.blocked.is_empty())
+    }
+
+    pub fn has_unfinished_steps(&self) -> bool {
+        self.repair_steps.iter().any(|(_, status)| *status != StepStatus::Completed)
+    }
+
+    /// Whether every open obligation is one that nothing can close any more.
+    pub fn can_only_report(&self, delegations: &PlanDelegationObservations) -> bool {
+        let rows = self.repair_lineage.pending_with_delegations(&self.obligations.unresolved, delegations);
+        !rows.is_empty() && rows.values().all(|row| row["next_operation"] == serde_json::json!(NextOperation::ReportGap))
     }
 
     /// Complete current inventory for a refused answer or seal: the unfinished
