@@ -27,16 +27,16 @@ const PROJECT_HISTORY: &str = concat!(
 /// How a change to the turn itself is exercised. The routes to run KD4 code name this section.
 const OFFLINE_TURN: &str = concat!(
     "`codex debug run-turn` runs one real KD4 turn (turn loop, tools, plan, steering, completion checks) without a provider. ",
-    "Run the built codex.exe directly or as a verify_feature case with args ['debug','run-turn',SCRIPT,'--workspace',DIR]. ",
+    "Run the built codex.exe directly or as a verify_feature case with args ['debug','run-turn',SCRIPT]. ",
     "The turn also needs codex-code-mode-host.exe beside it, so build both packages. ",
     "SCRIPT is a JSON file {prompt,responses:[[item,...],...]} with one entry per model request. An item is {exec:'Code Mode source'}, {wait:{}} for a cell still running, {say:'progress text'}, {answer:'final text'} or a raw Responses output item. ",
     "Script the model behavior that triggers the changed path, including an answer that a gate must refuse and the reply after it. ",
     "It prints one JSON document. In a case, state exact values at its pointers in observe, e.g. {'/end/state':'completed','/requests/count':2}, and use a positive count such as '/tools/count' for coverage. ",
     "Other pointers: /steering/notices, /steering/fired, /gates, /plan, /relief, /warnings, /requests/items, /tools/calls, /final_answer. ",
     "Exit 0: the turn completed. Exit 3: it ended otherwise, see /end; set exit_code:3 for an intended refusal. Exit 1: it could not run. ",
-    "Tools really run in DIR without a sandbox, so give a disposable folder. ",
+    "Tools really run, without a sandbox, in a new folder or in the prepared one of --workspace DIR. A run that did not complete keeps its folders, see /kept. ",
     "A recorded rollout .jsonl as SCRIPT with --turn ID replays recorded tool results until the first request that differs, see /recording/first_difference. It repeats no file changes, so it cannot exercise gates that depend on them. ",
-    "For a recorded turn only, --refuse-call CALL_ID with --tools recorded substitutes one refusal. ",
+    "For a recorded turn only, --refuse-call CALL_ID substitutes one refusal. ",
     "Check /recording/counterfactual/applied before attributing a divergence to it. ",
     "Scripted replies show what the harness does, not what a model would choose.",
 );
