@@ -11,6 +11,8 @@ use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 
+/// Longer arguments are not worth repeating.
+const FILLED_ARGUMENTS_BYTES: usize = 2 * 1024;
 const NOT_TOP_LEVEL: &str = "is not a top-level tool, so nothing ran.";
 const FIND_NESTED_TOOL: &str =
     "Call `exec` and use `ALL_TOOL_NAMES` or `resolve_tool(name)` in the cell to find the nested tool you need.";
@@ -102,9 +104,14 @@ impl ToolCallRuntime {
                 format!(
                     "`{name}` {NOT_TOP_LEVEL} Ordinary tools run only inside Code Mode: call `exec` and invoke it in the cell."
                 ),
-                format!(
-                    "Call `exec` with `text(await resolve_tool({name:?})(args))`, passing the same arguments; use `resolve_tool({name:?}).description` there for its contract."
-                ),
+                match &call.payload {
+                    codex_tools::ToolPayload::Function { arguments } if arguments.len() <= FILLED_ARGUMENTS_BYTES
+                        && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|value| value.is_object()) =>
+                    {
+                        format!("Call `exec` with `text(await resolve_tool({name:?})({arguments}))`.")
+                    }
+                    _ => format!("Call `exec` with `text(await resolve_tool({name:?})(args))`, passing the same arguments."),
+                },
             )
         } else {
             (

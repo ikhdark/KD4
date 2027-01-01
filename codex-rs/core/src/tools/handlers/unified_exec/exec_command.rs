@@ -176,6 +176,17 @@ impl ExecCommandHandler {
         {
             return super::WriteStdinHandler::default().join_build(call, session_id, incarnation).await;
         }
+        // Only a build that stands alone: nothing else of the call is lost with it.
+        if analysis.contents.single_work().is_some_and(|found| found.class.only_compiles())
+            && let Some(missing) = crate::tools::source_graph::before_build(&session, site.native_cwd.as_path()).await
+        {
+            let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
+                codex_protocol::tool_failure::ToolFailureCode::Failed,
+                missing["note"].as_str().unwrap_or_default(),
+            );
+            failure.details = Some(missing);
+            return Err(FunctionCallError::structured(failure));
+        }
         let LaunchAnalysis {
             args,
             effective_environment,

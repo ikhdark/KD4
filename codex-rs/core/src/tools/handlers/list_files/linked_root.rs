@@ -1,18 +1,14 @@
-//! A listing root that is reached through a directory link: where it leads and
-//! whether the listing may continue there.
+//! A listing root that is reached through a directory link, and where it leads.
 
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_path_uri::PathUri;
 use serde_json::Value;
 use serde_json::json;
 
-const OUTSIDE_WORKSPACE: &str =
-    "path goes through a directory link that leaves the working directory, so it was not followed; pass linked_root.target to list it";
-
 pub(super) struct LinkedRoot {
     requested: String,
     pub(super) target: PathUri,
-    pub(super) inside_workspace: bool,
+    inside_workspace: bool,
 }
 
 impl LinkedRoot {
@@ -43,15 +39,7 @@ impl LinkedRoot {
         json!({
             "requested": self.requested,
             "target": self.target.inferred_native_path_string(),
-        })
-    }
-
-    /// The answer for a link that leads out of the workspace.
-    pub(super) fn not_followed(&self) -> Value {
-        json!({
-            "path": self.requested, "linked_root": self.report(), "entries": [],
-            "errors": [{"path": self.requested, "message": OUTSIDE_WORKSPACE}],
-            "complete": false, "truncated": false,
+            "inside_workspace": self.inside_workspace,
         })
     }
 }

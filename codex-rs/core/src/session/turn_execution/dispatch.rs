@@ -104,6 +104,7 @@ impl SamplingRequestSignalCollector {
                             .filter(|gate| gate.action_identity == action.identity)
                             .map(|gate| SuppressedFailureGuard {
                                 failure_fingerprint: gate.failure_fingerprint.clone(),
+                                earlier_failure: gate.failure_recovery.clone(),
                             })
                             .or_else(|| {
                                 (failure_reuse == crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
@@ -112,6 +113,7 @@ impl SamplingRequestSignalCollector {
                                     .flatten()
                                     .map(|fingerprint| SuppressedFailureGuard {
                                         failure_fingerprint: fingerprint.clone(),
+                                        earlier_failure: None,
                                     })
                             })
                     });
@@ -243,6 +245,8 @@ pub(super) struct BlockedWaitGate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SuppressedFailureGuard {
     pub(crate) failure_fingerprint: String,
+    /// What the failed call answered, if it was kept.
+    pub(crate) earlier_failure: Option<Value>,
 }
 
 #[derive(Clone, Debug)]

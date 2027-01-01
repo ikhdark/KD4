@@ -18,6 +18,7 @@ const NOT_REPEATED: &str = "Not executed: this exact call failed before and noth
 fn reused_failure_diagnosis(
     tool_name: &codex_tools::ToolName,
     failure_fingerprint: &str,
+    earlier_failure: Option<&serde_json::Value>,
 ) -> String {
     serde_json::json!({
         "kind": "reused_failure_diagnosis",
@@ -27,6 +28,7 @@ fn reused_failure_diagnosis(
         "outcome": ToolOutputOutcome::Skipped,
         "retry_condition": "changed_action_or_relevant_state",
         "reason": NOT_REPEATED,
+        "earlier_failure": earlier_failure,
     })
     .to_string()
 }
@@ -42,7 +44,9 @@ impl ToolCallRuntime {
         let signal_collector = &self.sampling_request_signals;
         if let Some(guard) = registration.suppressed_failure.as_ref()
         {
-            let message = reused_failure_diagnosis(&call.tool_name, &guard.failure_fingerprint);
+            let message = reused_failure_diagnosis(
+                &call.tool_name, &guard.failure_fingerprint, guard.earlier_failure.as_ref(),
+            );
             let response = self.suppressed_function_response(call.clone(), timing, message, None);
             if let Some(signal_collector) = signal_collector.as_ref() {
                 signal_collector.record_suppressed_failure(

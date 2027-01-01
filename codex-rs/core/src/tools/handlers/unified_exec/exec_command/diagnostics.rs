@@ -56,9 +56,19 @@ pub(super) fn attach_command_failure_advisory(
             )
         }
     };
-    if let Some(advisory) = advisory {
-        super::super::append_notice(&mut response.repair_notice, "\n\n", advisory);
+    let Some(advisory) = advisory else { return };
+    if advisory == RUST_COMPILER_MISMATCH
+        && let CommandInvocation::Argv { args, .. } = invocation
+        && !args.first().is_some_and(|arg| arg.starts_with('+'))
+        && let Some((channel, file)) = producer_toolchain(&String::from_utf8_lossy(&response.raw_output))
+    {
+        super::super::append_notice(&mut response.repair_notice, "\n\n", format!(
+            "Rust compiler mismatch: {} builds these crates with `{channel}`. Run `rustc +{channel}` with the same arguments; do not clean shared artifacts.",
+            file.display(),
+        ));
+        return;
     }
+    super::super::append_notice(&mut response.repair_notice, "\n\n", advisory);
 }
 
 const LINES_COUNT_AT_COMMIT: &str = concat!(
@@ -96,6 +106,71 @@ fn git_line_history_advisory(line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// More history than this is fetched with the tool that reads it.
+const SHOWN_HISTORY_BYTES: usize = 6 * 1024;
+const HISTORY_INSTEAD: &str = "KD4 read the history of these lines itself. It counts them in the working tree and follows moved text:";
+
+/// The line ranges that the call named by numbers, as `-L start,end:path`.
+fn numbered_ranges(args: &[String]) -> Vec<codex_git_utils::HistoryRange> {
+    let values = args.iter().enumerate().filter_map(|(index, arg)| {
+        let value = arg.strip_prefix("-L")?;
+        if value.is_empty() { args.get(index + 1).map(String::as_str) } else { Some(value) }
+    });
+    values.filter_map(|value| {
+        let (lines, path) = value.split_once(':')?;
+        let (start, end) = lines.split_once(',')?;
+        let start = start.parse::<usize>().ok()?;
+        let end = match end.strip_prefix('+') {
+            Some(count) => start.checked_add(count.parse::<usize>().ok()?.checked_sub(1)?)?,
+            None => end.parse().ok()?,
+        };
+        Some(codex_git_utils::HistoryRange { path: path.to_owned(), start, end })
+    }).collect()
+}
+
+/// Answers a `git log -L` that Git refused for its path or its line numbers.
+pub(super) async fn attach_line_history(
+    response: &mut ExecCommandToolOutput,
+    invocation: &CommandInvocation,
+    cwd: &std::path::Path,
+) {
+    let CommandInvocation::Argv { args, .. } = invocation else { return };
+    if response.process_id.is_some() || response.exit_code != Some(128)
+        || !response.repair_notice.as_deref().is_some_and(|notice|
+            notice.contains(LINES_COUNT_AT_COMMIT) || notice.contains(PATH_ABSENT_AT_COMMIT))
+    {
+        return;
+    }
+    let ranges = numbered_ranges(args);
+    if ranges.is_empty() {
+        return;
+    }
+    let request = codex_git_utils::LineHistoryRequest {
+        ranges, commits: Vec::new(), max_patch_bytes: SHOWN_HISTORY_BYTES / 2,
+    };
+    let history = codex_git_utils::line_history(cwd.to_path_buf(), request);
+    let Ok(Ok(history)) = tokio::time::timeout(std::time::Duration::from_secs(5), history).await else { return };
+    if let Ok(text) = serde_json::to_string(&history)
+        && text.len() <= SHOWN_HISTORY_BYTES
+    {
+        super::super::append_notice(&mut response.repair_notice, "\n\n", format!("{HISTORY_INSTEAD}\n{text}"));
+    }
+}
+
+/// The toolchain file of the workspace that built the crates which rustc names in the error.
+fn producer_toolchain(output: &str) -> Option<(String, std::path::PathBuf)> {
+    let (_, artifact) = output.lines().find(|line| line.contains(" compiled by rustc "))?.split_once("): ")?;
+    std::path::Path::new(artifact.trim()).ancestors().find_map(|folder| {
+        ["rust-toolchain.toml", "rust-toolchain"].into_iter().find_map(|name| {
+            let file = folder.join(name);
+            let text = std::fs::read_to_string(&file).ok()?;
+            let channel = text.lines().find_map(|line| line.trim().strip_prefix("channel")?.trim().strip_prefix('='))
+                .map_or_else(|| text.trim().to_owned(), |value| value.trim().trim_matches('"').to_owned());
+            (!channel.is_empty() && !channel.contains(char::is_whitespace)).then_some((channel, file))
+        })
+    })
 }
 
 /// The line where git began a pattern search that found nothing. The pattern itself is quoted

@@ -11,6 +11,7 @@ use crate::tools::source_path_repair::completion::Probe;
 use crate::unified_exec::UnifiedExecContext;
 
 use super::diagnostics::attach_command_failure_advisory;
+use super::diagnostics::attach_line_history;
 use super::launch_result::LaunchedCommand;
 use super::launch_result::TrackedExecution;
 
@@ -54,6 +55,7 @@ pub(super) async fn observed_receipt(
         tracked_execution.finish(Some(exit_code)).await;
     }
     attach_command_failure_advisory(&mut response, &launched.command_invocation);
+    attach_line_history(&mut response, &launched.command_invocation, launched.site.native_cwd.as_path()).await;
     attach_search_advisories(
         &mut response,
         launched.site.native_cwd.as_path(),
