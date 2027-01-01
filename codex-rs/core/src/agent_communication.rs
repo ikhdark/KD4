@@ -13,7 +13,6 @@ pub(crate) use logging::logging_enabled;
 pub(crate) enum AgentCommunicationKind {
     Message,
     Followup,
-    Nudge,
     Result,
 }
 
@@ -22,7 +21,6 @@ impl AgentCommunicationKind {
         match self {
             Self::Message => "message",
             Self::Followup => "followup",
-            Self::Nudge => "nudge",
             Self::Result => "result",
         }
     }
@@ -58,7 +56,7 @@ impl AgentCommunicationContext {
     }
 
     /// Only a deliberate follow-up delegates its sender's validation scope.
-    /// Terminal results and host nudges never move a receiver between scopes.
+    /// Terminal results never move a receiver between scopes.
     pub(crate) fn followup_validation_scope(&self) -> Option<&(String, String)> {
         (self.kind == AgentCommunicationKind::Followup)
             .then_some(self.sender_validation_scope.as_ref())
@@ -66,7 +64,7 @@ impl AgentCommunicationContext {
     }
 
     pub(crate) fn needs_attempt(&self) -> bool {
-        matches!(self.kind, AgentCommunicationKind::Followup | AgentCommunicationKind::Nudge)
+        self.kind == AgentCommunicationKind::Followup
     }
 
     pub(crate) fn followup_turn_owner(&self) -> Option<(ThreadId, &str)> {
@@ -78,9 +76,7 @@ impl AgentCommunicationContext {
     pub(crate) fn tracks_last_task_message(&self) -> bool {
         matches!(
             self.kind,
-            AgentCommunicationKind::Message
-                | AgentCommunicationKind::Followup
-                | AgentCommunicationKind::Nudge
+            AgentCommunicationKind::Message | AgentCommunicationKind::Followup
         )
     }
 

@@ -1,16 +1,11 @@
 use super::*;
 use codex_agent_task_store::Assignment;
-use codex_agent_task_store::ObservationKind;
 use codex_otel::SessionTelemetry;
 use super::super::task_metrics::MetricsError;
-use super::super::task_metrics::TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC;
 use super::super::task_metrics::terminal_metrics_ready;
-use chrono::DateTime;
-use chrono::Utc;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_protocol::ThreadId;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use super::super::task_metrics::TaskMetricRuntime;
@@ -25,66 +20,6 @@ impl AgentTaskCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         metrics.configured_capacity.get_or_insert(capacity);
-    }
-
-    pub(crate) fn record_first_meaningful_progress_once(
-        &self,
-        attempt_id: AttemptId,
-        kind: ObservationKind,
-        task_started_at: &DateTime<Utc>,
-        progress_created_at: &DateTime<Utc>,
-        session_telemetry: &SessionTelemetry,
-    ) -> bool {
-        if !kind.is_meaningful_progress() {
-            return false;
-        }
-        let mut metrics = self
-            .metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !metrics.first_progress_attempts.insert(attempt_id) {
-            return false;
-        }
-        drop(metrics);
-        session_telemetry.counter(
-            "codex.multi_agent.first_meaningful_progress",
-            1,
-            &[("kind", kind.as_str())],
-        );
-        // These are persisted UTC timestamps, possibly from different
-        // processes. A backward wall-clock adjustment is not zero latency.
-        if let Ok(duration) = progress_created_at
-            .signed_duration_since(task_started_at)
-            .to_std()
-        {
-            session_telemetry.record_duration(
-                TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC,
-                duration,
-                &[("kind", kind.as_str())],
-            );
-        }
-        true
-    }
-
-    pub(crate) fn record_root_receipt_hydration_once(
-        &self,
-        attempt_id: AttemptId,
-        session_telemetry: &SessionTelemetry,
-    ) -> bool {
-        let mut metrics = self
-            .metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !metrics.hydrated_receipt_attempts.insert(attempt_id) {
-            return false;
-        }
-        drop(metrics);
-        session_telemetry.counter(
-            "codex.multi_agent.root_evidence_hydration",
-            1,
-            &[("evidence", "sealed_child_receipt")],
-        );
-        true
     }
 
     pub(crate) fn record_task_usage_for_turn(
@@ -496,8 +431,6 @@ pub(super) struct TaskMetricIndex {
     active: HashSet<AssignmentId>,
     live_usage: HashMap<(ThreadId, String), LiveTaskUsage>,
     pending_terminal_metrics: HashMap<AssignmentId, PendingTerminalMetrics>,
-    first_progress_attempts: AttemptDiagnosticWindow,
-    hydrated_receipt_attempts: AttemptDiagnosticWindow,
     configured_capacity: Option<u32>,
 }
 
@@ -513,28 +446,4 @@ pub(super) struct LiveTaskUsage {
     worker_stopped: bool,
     final_usage_settled: bool,
     runtime_unavailable: bool,
-}
-
-const MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES: usize = 4_096;
-
-/// Keep the newest observed UUIDv7 attempt IDs. A delayed ID at or below the
-/// retired floor is skipped rather than counted again after eviction.
-#[derive(Default)]
-struct AttemptDiagnosticWindow {
-    recent: BTreeSet<AttemptId>,
-    retired_through: Option<AttemptId>,
-}
-
-impl AttemptDiagnosticWindow {
-    pub(super) fn insert(&mut self, attempt_id: AttemptId) -> bool {
-        if self.retired_through.is_some_and(|floor| attempt_id <= floor)
-            || !self.recent.insert(attempt_id)
-        {
-            return false;
-        }
-        if self.recent.len() > MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES {
-            self.retired_through = self.recent.pop_first();
-        }
-        true
-    }
 }

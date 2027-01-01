@@ -26,9 +26,6 @@ use std::time::Instant;
 
 const MAX_METRIC_ROWS: usize = 256;
 
-pub(super) const TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC: &str =
-    "codex.multi_agent.task.first_meaningful_progress.duration_ms";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CapabilityLabel {
     ReadSearch,

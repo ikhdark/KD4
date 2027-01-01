@@ -248,7 +248,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         Some(message) => (message, ReportCoverage::FullInline),
         None => render(&format!("{recovery}\n{report}{receipt_note}"), status)?,
     };
-    let (message, coverage) = match text_coverage {
+    let (mut message, coverage) = match text_coverage {
         ReportCoverage::FullInline if displaced.is_some() || surface_omitted => (message, ReportCoverage::SummaryOnly),
         ReportCoverage::FullInline => (message, ReportCoverage::FullInline),
         ReportCoverage::SummaryOnly => (
