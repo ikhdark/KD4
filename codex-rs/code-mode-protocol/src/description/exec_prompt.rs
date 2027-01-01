@@ -34,8 +34,6 @@ mod prototypes;
 mod sources;
 mod tools;
 
-pub(super) use output::RECOVER_OUTPUT;
-pub(super) use processes::FINISH_STDIN;
 pub use prototypes::OFFLINE_TURN;
 pub(super) use processes::PIPED_INPUT;
 pub use prototypes::evidence_helper_guidance;
