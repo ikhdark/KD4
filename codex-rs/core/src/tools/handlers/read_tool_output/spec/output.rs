@@ -31,7 +31,7 @@ const READ_TOOL_OUTPUT_OUTPUT_PAGE_SELECTORS_DESCRIPTION: &str =
 const READ_TOOL_OUTPUT_OUTPUT_VALUE_DESCRIPTION: &str =
     "Exact selected JSON value, search_result, tail metadata (lines_returned, first_line_partial, last_line_unterminated, requested_lines_complete, window_bytes), or a structured page: rows [{row,value}], errors [{row,message}], malformed_rows and rows_scanned counts, rows_exhausted, coverage_complete. Structured values are projections, not exact source-byte acquisition; continuation resumes the same selection at the next unconsumed input row. A full JSONL page can carry a continuation when an EOF probe cannot confirm exhaustion; reading that row may still fail on the continuation.";
 const READ_TOOL_OUTPUT_OUTPUT_MATCH_COUNT_COMPLETE_DESCRIPTION: &str =
-    "For regex and bounded literal pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Literal searches count exactly by default; exact_match_count:false permits bounded counting. Independent of source coverage and page delivery.";
+    "For regex and bounded literal pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Independent of source coverage and page delivery.";
 const READ_TOOL_OUTPUT_OUTPUT_COVERAGE_COMPLETE_DESCRIPTION: &str =
     "The original source is fully retained. False means zero matches cannot establish absence; counts describe only retained bytes from start_byte.";
 const READ_TOOL_OUTPUT_OUTPUT_SEARCH_EXHAUSTED_DESCRIPTION: &str =
