@@ -48,7 +48,7 @@ impl TurnExecutionControl {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut process_progress = state.observed_successful_process_monitor();
+        let process_progress = state.observed_successful_process_monitor();
         let wait_calls_only = state.is_wait_only();
         let mut progress = Vec::new();
         if baselines.has_patch_effect(settled) {
