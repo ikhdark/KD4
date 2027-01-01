@@ -13,8 +13,9 @@ use super::super::steer::steer_input_error;
 
 impl TurnRequestProcessor {
     /// Adds the message of `start` to the running turn `turn_id`. Settings of
-    /// the start apply from the next turn. `false` means that the turn took
-    /// nothing because it ended, changed or is compacting.
+    /// the start apply from the next turn. A compaction keeps the message and
+    /// starts a turn with it at its end. `false` means that the turn took
+    /// nothing because it ended or changed.
     pub(super) async fn join_running_turn(
         &self,
         request_id: &ConnectionRequestId,
@@ -40,8 +41,7 @@ impl TurnRequestProcessor {
             Ok(_) => {}
             Err(
                 SteerInputError::NoActiveTurn(_)
-                | SteerInputError::ExpectedTurnMismatch { .. }
-                | SteerInputError::ActiveTurnNotSteerable { .. },
+                | SteerInputError::ExpectedTurnMismatch { .. },
             ) => return Ok(false),
             Err(error) => {
                 let unknown = matches!(error, SteerInputError::ReceiptUnavailable { .. });
