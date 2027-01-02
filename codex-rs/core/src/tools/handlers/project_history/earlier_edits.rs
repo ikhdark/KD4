@@ -18,6 +18,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 
+use super::Project;
 use super::REFRESH_LIMIT;
 use super::excerpt;
 use super::project;
@@ -96,7 +97,7 @@ pub(crate) async fn notice(session: &Session, turn: &TurnContext, tracker: &Shar
 async fn look_up(
     db: &Arc<StateRuntime>, own: ThreadId, cwd: &Path, files: &[PathBuf],
 ) -> anyhow::Result<Vec<(TurnHistoryHit, Vec<String>)>> {
-    let (scope, checkout) = project(cwd).await;
+    let Project { scope, checkout, .. } = project(cwd).await;
     codex_rollout::refresh_turn_history(db, &scope, REFRESH_LIMIT).await?;
     let now = chrono::Utc::now().timestamp_millis();
     let mut turns = BTreeMap::<String, (TurnHistoryHit, Vec<String>)>::new();

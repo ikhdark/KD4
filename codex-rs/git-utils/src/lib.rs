@@ -2,6 +2,7 @@
 
 mod change_coupling;
 mod committed_lines;
+mod deleted_files;
 mod executable;
 mod file_sets;
 mod filter_config;
@@ -48,6 +49,8 @@ pub use change_coupling::MIN_SHARE_PERCENT;
 pub use change_coupling::MIN_SHARED_COMMITS;
 pub use change_coupling::Partner;
 pub use change_coupling::change_coupling;
+pub use deleted_files::DeletedFiles;
+pub use deleted_files::deleted_files;
 pub use file_sets::CheckoutFiles;
 pub use file_sets::CommitFiles;
 pub use file_sets::checkout_files;

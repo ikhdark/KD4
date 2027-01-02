@@ -76,7 +76,7 @@ const LINES_COUNT_AT_COMMIT: &str = concat!(
     "Numbers of the working tree are mapped only without a revision and with every -L as start,end:path.",
 );
 const LINES_START_AT_ONE: &str = "git log -L counts lines from 1. Repeat the check with a start of 1 or more.";
-const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD.";
+const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD. For a deleted file, project_history with files names the commit.";
 const PATTERN_MATCHED_AT_COMMIT: &str = "The pattern is matched at the starting commit (default HEAD), not against local edits. Find the lines with git grep -n -F -e <literal> HEAD -- <path> and use their numbers.";
 const PATTERN_SEARCHED_BELOW_START: &str = "git searched only from the line in the error, so an earlier match does not count. A start pattern continues after the previous -L range of the same file: write ^/regex/ or ^:funcname to search from line 1. An end pattern must match below its start and takes no ^.";
 const NUMERIC_RANGE: &str = "Pass numbers as one argument after -L: start,end:path, counted at the starting commit (default HEAD); $ and /regex/+offset do not work there.";

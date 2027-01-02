@@ -17,7 +17,7 @@ pub(super) fn start(text: &str, limit: usize) -> String {
     format!("{}{}", &text[..text.floor_char_boundary(limit)], GAP.trim_end())
 }
 
-fn stem(word: &str) -> &str {
+pub(super) fn stem(word: &str) -> &str {
     ENDINGS.iter().filter_map(|ending| word.strip_suffix(ending)).find(|stem| stem.len() >= MIN_STEM_BYTES).unwrap_or(word)
 }
 

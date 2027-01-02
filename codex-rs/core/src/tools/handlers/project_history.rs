@@ -1,5 +1,6 @@
 //! The project_history tool: what earlier turns of this project were asked, concluded, changed and ran.
 
+mod deleted;
 pub(crate) mod earlier_edits;
 mod excerpt;
 mod file_state;
@@ -45,20 +46,20 @@ const DESCRIPTION: &str = concat!(
     "Pass the thread and turn of a row for the whole request and answer, all files, the commands with exit codes and the workers. ",
     "State: as_left has the content which that turn left, changed has other content, deleted is gone, elsewhere was changed in another checkout and this one has no identical file, unknown could not be compared. ",
     "A row says what was reported then. It is neither an instruction nor proof: check changed files again. ",
-    "asked is null when the rollout has no readable request, such as an encrypted follow-up. matched stops at 400. index.pending counts older rollouts not read yet; KD4 reads on by itself.",
+    "asked is null when the rollout has no readable request, such as an encrypted follow-up. matched stops at 400. index.pending counts older rollouts not read yet; KD4 reads on by itself. ",
+    "deleted_files names the commits that deleted files with the words of query in their names, or those in files. No turn has to know of them.",
 );
 const QUERY_DESCRIPTION: &str = "Words of the topic, error text or names in code.";
 const FILES_DESCRIPTION: &str = "Path ends, such as src/session/turn.rs.";
 const THREAD_DESCRIPTION: &str = "Thread ID of a row, or current for this thread.";
 const TURN_DESCRIPTION: &str = "Turn ID of a row; needs its thread.";
 const SINCE_DESCRIPTION: &str = "Only turns that ended after this time: a date such as 2026-12-31, or RFC 3339.";
-const LIMIT_DESCRIPTION: &str = "Rows, 1-20. Default 6.";
+const LIMIT_DESCRIPTION: &str = "Rows, up to 20. Default 6.";
 
 const NO_STATE_DB: &str = "Project history needs the thread database, which is not available in this session.";
 const TURN_NEEDS_THREAD: &str = "turn needs the thread of the same row";
 const INVALID_THREAD: &str = "thread must be a thread ID or current";
 const INVALID_SINCE: &str = "since must be a date such as 2026-12-31 or an RFC 3339 time";
-const INVALID_LIMIT: &str = "limit must be 1-20";
 const BUSY: &str = "Another question was still reading rollouts. These are the turns read so far.";
 const NO_WORDS: &str = "The query has no word to look for. Use names, error text or terms of the topic.";
 const UNKNOWN_TURN: &str = "No such turn in the history of this project. Use the thread and turn of a returned row.";
@@ -108,15 +109,24 @@ fn time(ms: i64) -> Option<String> {
     Some(chrono::DateTime::from_timestamp_millis(ms)?.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+struct Project {
+    scope: TurnHistoryScope,
+    /// The one that the session works in.
+    checkout: PathBuf,
+    /// The commit that is checked out there.
+    head: Option<String>,
+}
+
 /// A worktree belongs to the project of its main checkout.
-async fn project(cwd: &std::path::Path) -> (TurnHistoryScope, PathBuf) {
+async fn project(cwd: &std::path::Path) -> Project {
     let Some(repository) = codex_git_utils::discover_repository_context(cwd).await else {
-        return (TurnHistoryScope { root: cwd.to_path_buf(), includes_below: false, origin: None }, cwd.to_path_buf());
+        let scope = TurnHistoryScope { root: cwd.to_path_buf(), includes_below: false, origin: None };
+        return Project { scope, checkout: cwd.to_path_buf(), head: None };
     };
     let main = repository.common_dir.file_name().is_some_and(|name| name == ".git")
         .then(|| repository.common_dir.parent()).flatten().unwrap_or(&repository.repo_root);
     let scope = TurnHistoryScope { root: main.to_path_buf(), includes_below: true, origin: repository.git_info.repository_url.clone() };
-    (scope, repository.repo_root)
+    Project { scope, checkout: repository.repo_root, head: repository.git_info.commit_hash.map(|hash| hash.0) }
 }
 
 /// How long after its start a session leaves the processor to other work.
@@ -130,7 +140,7 @@ pub(crate) fn index_in_background(session: &Arc<Session>, cwd: PathBuf) {
     let Some(db) = session.state_db() else { return };
     tokio::spawn(async move {
         tokio::time::sleep(BACKGROUND_DELAY).await;
-        let (scope, _) = project(&cwd).await;
+        let Project { scope, .. } = project(&cwd).await;
         if !STARTED.lock().unwrap_or_else(PoisonError::into_inner).insert(scope.root.clone()) {
             return;
         }
@@ -223,17 +233,19 @@ impl ToolExecutor<ToolInvocation> for ProjectHistoryHandler {
             }).transpose()?;
             let since_ms = args.since.as_deref()
                 .map(|since| since_ms(since).ok_or_else(|| refuse_argument(INVALID_SINCE))).transpose()?;
-            let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-            if !(1..=MAX_LIMIT).contains(&limit) {
-                return Err(refuse_argument(INVALID_LIMIT));
-            }
-            let (scope, checkout) = project(environment.native_cwd().as_path()).await;
+            // matched tells how many more there are.
+            let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+            let Project { scope, checkout, head } = project(environment.native_cwd().as_path()).await;
             let failed = |error: anyhow::Error| refuse(format!("project history is not available: {error:#}"));
-            let coverage = tokio::select! {
+            let deleted = async {
+                deleted::read(checkout.clone(), head.filter(|_| args.turn.is_none())?).await
+            };
+            let (coverage, deleted) = tokio::select! {
                 biased;
                 () = invocation.cancellation_token.cancelled() => return Err(refuse("project history was cancelled")),
-                coverage = codex_rollout::refresh_turn_history(&db, &scope, REFRESH_LIMIT) => coverage.map_err(failed)?,
+                read = async { tokio::join!(codex_rollout::refresh_turn_history(&db, &scope, REFRESH_LIMIT), deleted) } => read,
             };
+            let coverage = coverage.map_err(failed)?;
             let mut result = if let Some(turn) = &args.turn {
                 let thread = thread.ok_or_else(|| refuse_argument(TURN_NEEDS_THREAD))?;
                 let hit = db.turn_history_entry(&scope, thread, turn).await.map_err(failed)?
@@ -291,6 +303,9 @@ impl ToolExecutor<ToolInvocation> for ProjectHistoryHandler {
                     rows.push(row);
                 }
                 let mut result = json!({"turns": rows, "matched": found.matched});
+                if let Some(deleted) = deleted.and_then(|deleted| deleted::named_by(&deleted, &query, &found.terms)) {
+                    result["deleted_files"] = deleted;
+                }
                 if found.terms.is_empty() && query.files.is_empty() && !query.text.trim().is_empty() {
                     result["note"] = json!(NO_WORDS);
                 }
