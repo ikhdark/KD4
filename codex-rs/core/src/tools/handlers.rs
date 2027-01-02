@@ -22,7 +22,7 @@ pub(crate) mod mcp;
 mod mcp_resource;
 pub(crate) mod multi_agents_v2;
 pub(crate) mod native_tools;
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod project_history;
 pub(crate) mod read_file;
 mod read_tool_output;

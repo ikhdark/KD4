@@ -106,10 +106,6 @@ impl PlanScopeInputs {
         self.preceding_answer.as_ref().map(|answer| answer.text.as_str())
     }
 
-    /// What the user wrote in this turn.
-    pub fn turn_texts(&self) -> impl Iterator<Item = &str> {
-        self.turn_inputs.iter().map(|input| input.text.as_str())
-    }
 
     fn look_for(&mut self, words: &str, id: &ResponseItemId, text: &str) {
         // Do not fall back to an older complete quote when the user has

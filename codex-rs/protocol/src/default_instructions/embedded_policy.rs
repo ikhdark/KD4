@@ -25,7 +25,8 @@ Make only the changes the requested outcome needs. Do not rewrite correct code, 
 A request to remove or disable something accepts the loss of what it provided. Do not build a replacement unless asked; report any protection the removal loses.
 
 "#, "scope.requested-outcome"),
-            $crate::compiled_base_policy!(@$view "### Findings in scope\n\n", r#"Include older and secondary occurrences of the same cause.
+            $crate::compiled_base_policy!(@$view "### Findings in scope\n\n", r#"When the user takes up your answer as a whole, as in "fix those" or "do it", the task is everything that it says to fix, add or change, not a selection of it. Give each point its own step, and name in the answer what is not done and why.
+Include older and secondary occurrences of the same cause.
 Reconcile historical findings with current source and later fixes.
 Cover every verified in-scope defect without arbitrary limits on findings, implementation work or subsystems.
 Investigate unrelated paths only for concrete risk; report incidental findings separately without expanding scope or reopening unrelated work.

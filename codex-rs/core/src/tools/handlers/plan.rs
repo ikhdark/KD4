@@ -1,7 +1,7 @@
 //! Publishes one plan update in order: gate, durable commit, client event.
 
-mod proposal;
 mod receipt;
+pub(crate) mod report_points;
 
 use crate::FunctionCallError;
 use crate::plan_store::PlanToolArgs;
@@ -141,17 +141,6 @@ impl PlanHandler {
                         no_effects(format!("the user's inputs could not be read: {error}; no changes were made")))?,
                     _ = cancellation_token.cancelled() => return Err(cancelled()),
                 };
-                // Once per turn: what a later plan of it leaves out was left out on purpose.
-                if !turn.session_source.is_non_root_agent()
-                    && let Some(plan) = &requested_args.plan
-                    && let Some(answer) = inputs.preceding_answer()
-                    && turn.extension_data.get::<proposal::ItemsAdded>().is_none()
-                {
-                    turn.extension_data.insert(proposal::ItemsAdded);
-                    let request = inputs.turn_texts().collect::<Vec<_>>().join("\n");
-                    let steps = plan.iter().map(|row| row.step.as_str()).collect::<Vec<_>>();
-                    requested_args.append_steps(proposal::missing_items(answer, &request, &steps));
-                }
                 requested_args.scope_inputs = Some(inputs);
                 Some(guard)
             } else {
@@ -210,6 +199,7 @@ impl PlanHandler {
                     "durable plan publication failed: {error}; the previous plan and revision are unchanged"
                 )))?;
             let update = crate::session::candidate::commit_published(staged, &turn, &closing);
+            report_points::note_plan(&turn);
             drop(scope_guard);
             if closes_plan {
                 turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);

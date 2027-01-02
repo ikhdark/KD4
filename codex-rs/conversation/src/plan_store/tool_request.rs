@@ -134,12 +134,6 @@ impl PlanToolArgs {
         if changes { Ok(()) } else { Err(NOTHING_TO_CHANGE.into()) }
     }
 
-    /// Adds rows to a new checklist for work that the caller's own rows do not cover.
-    pub fn append_steps(&mut self, steps: Vec<String>) {
-        if let Some(plan) = &mut self.plan {
-            plan.extend(steps.iter().map(|step| PlanStepArg::kept(step, StepStatus::Pending)));
-        }
-    }
 
     /// Takes the workers' rows out of a withdrawal and names their assignments. Ending a worker
     /// closes its row, so the caller does that first.

@@ -167,6 +167,11 @@ pub(super) async fn dispatch_logical_request(
         {
             request_context::record_developer_steering(sess, turn_context, "earlier_edits", turns).await?;
         }
+        if !generation_request.terminal_completion_only
+            && let Some(points) = crate::tools::handlers::plan::report_points::without_plan(sess, turn_context).await
+        {
+            request_context::record_developer_steering(sess, turn_context, "report_points", points).await?;
+        }
         if !generation_request.terminal_completion_only {
             crate::session::topic_guides::record_due(sess, turn_context).await?;
         }

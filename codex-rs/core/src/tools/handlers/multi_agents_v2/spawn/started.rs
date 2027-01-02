@@ -43,6 +43,7 @@ pub(super) async fn record_started_worker(
     if assignment_kind == AssignmentKind::ScopedWrite {
         crate::session::candidate::track(turn, assignment_id, attempt_id);
     }
+    crate::tools::handlers::plan::report_points::note_worker(turn);
     emit_sub_agent_activity(
         session,
         turn,
