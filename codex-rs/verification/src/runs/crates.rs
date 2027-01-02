@@ -36,11 +36,14 @@ pub(super) struct Unused {
     packages: BTreeSet<String>,
     /// The files that only the library of the program's own package holds, as keys.
     files: BTreeSet<String>,
+    /// What the program compiles as its own modules. `#[path]` can take a file from any package.
+    own: Inputs,
 }
 
 impl Unused {
     pub(super) fn contains(&self, edit: &Edit) -> bool {
-        self.files.contains(&edit.key) || edit.package_key().is_some_and(|package| self.packages.contains(package))
+        (self.files.contains(&edit.key) || edit.package_key().is_some_and(|package| self.packages.contains(package)))
+            && !self.own.hold(edit)
     }
 }
 
@@ -99,7 +102,8 @@ pub(super) fn script_of(package: &Path) -> Option<PathBuf> {
     script(package, &parsed(std::fs::read(package.join(MANIFEST)).ok())?)
 }
 
-pub(super) fn package_above(path: &Path) -> Option<&Path> {
+/// The folder of the Cargo package that holds the file.
+pub fn package_above(path: &Path) -> Option<&Path> {
     path.ancestors().skip(1).find(|folder| folder.join(MANIFEST).is_file())
 }
 
@@ -275,10 +279,13 @@ pub(super) fn unused(program: &str, sources: &BTreeSet<PathBuf>, built: SystemTi
     let mut open = vec![0];
     // Each name, and the part that code with this name uses.
     let (mut names, mut named) = (Vec::new(), Vec::new());
-    let mut is_made = false;
+    let (mut is_made, mut own) = (false, Inputs::default());
     for (at, package) in packages.iter().enumerate() {
         let start = package.program(program);
-        is_made |= start.is_some();
+        if let Some(start) = start {
+            is_made = true;
+            own = Inputs::of(vec![start.clone()], &[]);
+        }
         let is_patched = package.name().is_some_and(|name| patched.contains(name));
         // Where its library was not built, another package has taken in its files directly.
         if start.is_some() || is_patched || package.library().is_none() {
@@ -311,10 +318,10 @@ pub(super) fn unused(program: &str, sources: &BTreeSet<PathBuf>, built: SystemTi
         }
     }
 
-    let mut unused = Unused::default();
+    let mut unused = Unused { own, ..Unused::default() };
     for (at, package) in packages.iter().enumerate() {
-        let own = (0..parts.len()).filter(|part| parts[*part].package == Some(at));
-        let (kept, others): (Vec<_>, Vec<_>) = own.partition(|part| used.contains(part));
+        let parts_of_it = (0..parts.len()).filter(|part| parts[*part].package == Some(at));
+        let (kept, others): (Vec<_>, Vec<_>) = parts_of_it.partition(|part| used.contains(part));
         if kept.is_empty() {
             unused.packages.insert(file_key(&package.folder));
         } else {

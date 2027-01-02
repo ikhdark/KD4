@@ -2,6 +2,7 @@
 
 use super::project::Project;
 use super::route;
+use super::route::CARGO_ROUTES;
 use super::route::ROUTES;
 use crate::session::Session;
 use crate::session::TurnContext;
@@ -161,6 +162,8 @@ impl RuntimeGap {
                     if let Some(installed) = route::installed(files.changes()).await {
                         request = format!("{request} {installed}");
                     }
+                } else if !route::told(turn) && route::has_cargo_source(files.files.iter().map(|file| file.edit.path.as_path())) {
+                    request = format!("{request} {CARGO_ROUTES}");
                 }
                 format!("{request}\n{}", files.inventory(session).await)
             }

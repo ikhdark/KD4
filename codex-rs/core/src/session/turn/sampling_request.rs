@@ -159,7 +159,6 @@ pub(super) async fn dispatch_logical_request(
             && let Some(route) = crate::session::candidate::first_run_route(turn_context, turn_diff_tracker).await
         {
             request_context::record_developer_steering(sess, turn_context, "run_route", route).await?;
-            crate::session::topic_guides::note_offline_turn(turn_context);
         }
         if !generation_request.terminal_completion_only
             && let Some(turns) = crate::tools::handlers::project_history::earlier_edits::notice(

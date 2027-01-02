@@ -147,6 +147,10 @@ impl Required {
         Self { files: files.collect(), unknown: false }
     }
 
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+
     pub(super) fn add_worker_file(&mut self, root: &Path, name: &str, layouts: &codex_agent_task_store::HostLayouts) {
         if !can_run(Path::new(name)) {
             return;

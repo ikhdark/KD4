@@ -32,6 +32,7 @@ pub use edit::Edit;
 pub use edit::Layout;
 pub use edit::Recorded;
 pub use command::Programs;
+pub use crates::package_above;
 pub use launch::Surroundings;
 pub use page::has_script;
 pub use visit::Visit;
