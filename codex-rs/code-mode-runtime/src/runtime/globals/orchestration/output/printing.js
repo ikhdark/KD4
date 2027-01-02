@@ -7,7 +7,7 @@ let printing;
 function installPrinting({ownDescriptor, nativeIsArray, defineProperty}) {
   const printText = globalThis.text, printImage = globalThis.image, isProxy = globalThis.__codex_is_proxy;
   const own = (value, name) => ownDescriptor(value, name)?.value;
-  const displays = new WeakMap(), partOf = new WeakMap(), unprinted = new Set();
+  const displays = new WeakMap(), partOf = new WeakMap(), unprinted = new Set(), asAsked = new Set();
 
   const isImage = value => {
     if (value === null || typeof value !== "object" || isProxy(value) || nativeIsArray(value)) return false;
@@ -58,11 +58,14 @@ function installPrinting({ownDescriptor, nativeIsArray, defineProperty}) {
   printing = {
     // `render` returns what to print for `value`.
     display: (value, render) => { displays.set(value, render); },
-    // Printed at the end of the cell, unless the script prints it or one of its parts.
-    expect: (value, parts) => {
+    // Printed at the end of the cell, unless the script prints it or one of its parts. One that says
+    // no more than that everything went as asked is not worth holding back an answer.
+    expect: (value, parts, wentAsAsked) => {
       unprinted.add(value);
+      if (wentAsAsked) asAsked.add(value);
       for (const part of parts) partOf.set(part, value);
     },
+    answered: () => { for (const value of asAsked) unprinted.delete(value); },
   };
   atCellEnd(() => { for (const value of [...unprinted]) print(value); });
 }

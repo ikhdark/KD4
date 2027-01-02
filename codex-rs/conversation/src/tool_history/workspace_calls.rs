@@ -318,7 +318,7 @@ fn source_dependencies_from_arguments(
                     && path.as_path().starts_with(cwd)
                     && ["intent", "if_source_hash", "if_file_revision", "revision", "encoding"].iter()
                         .all(|key| arguments.get(*key).is_none_or(serde_json::Value::is_null))
-                    && arguments.get("selectors").and_then(|v| v.as_array()).is_none_or(|items| {
+                    && arguments.get("selectors").and_then(|v| v.as_array()).is_some_and(|items| {
                         !items.is_empty() && items.iter().all(|item| {
                             match item.get("kind").and_then(|kind| kind.as_str()) {
                                 Some("symbol") => true,

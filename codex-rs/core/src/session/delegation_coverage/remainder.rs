@@ -38,6 +38,8 @@ struct Owed {
     /// Attempts that an answer was already checked against. Closing a delivery row can fail and
     /// run again, which must not ask a second time.
     settled: BTreeSet<AttemptId>,
+    /// Ended attempts that the root looked up itself. A compaction can drop the message with a result.
+    looked_up: BTreeSet<AttemptId>,
 }
 
 struct Remainder {
@@ -57,7 +59,15 @@ impl Session {
             || self.has_read_result(task.current_attempt.attempt_id).await
     }
 
+    /// The root has read the record of this ended attempt.
+    pub(crate) fn note_result_looked_up(&self, attempt: AttemptId) {
+        self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner).looked_up.insert(attempt);
+    }
+
     async fn has_read_result(&self, attempt: AttemptId) -> bool {
+        if self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner).looked_up.contains(&attempt) {
+            return true;
+        }
         self.clone_history().await.raw_items().iter().any(|item| match item {
             ResponseItem::AgentMessage { content, .. } => content.iter().any(|part| matches!(
                 part, AgentMessageInputContent::InputText { text } if carried_attempt(text, attempt).is_some()

@@ -88,3 +88,13 @@ pub(super) struct TerminalFinalization {
     pub(super) terminal_post_dispatch_completed: bool,
     pub(super) restart_for_pending_input: bool,
 }
+
+impl TerminalFinalization {
+    /// Whether the input that nobody read yet outlives this turn. Stop discards the input of the turn
+    /// that it ends, but what came during a compaction was meant for the next turn.
+    pub(super) fn keeps_pending_input(&self) -> bool {
+        !matches!(self.outcome, TurnTerminalOutcome::Aborted(_))
+            || (self.task.kind == crate::state::TaskKind::Compact
+                && self.abort_reason == Some(TurnAbortReason::Interrupted))
+    }
+}

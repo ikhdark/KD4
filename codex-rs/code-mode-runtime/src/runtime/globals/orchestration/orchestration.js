@@ -120,6 +120,7 @@ function reparsedJson(value) {
       if (checks !== undefined) globalThis.require_checks(checks);
       if (!checked || typeof answer !== "string" || !answer.trim()) throw new TypeError(missingAnswer);
       checked = false;
+      printing.answered();
       emitAnswer(answer);
     },
   });

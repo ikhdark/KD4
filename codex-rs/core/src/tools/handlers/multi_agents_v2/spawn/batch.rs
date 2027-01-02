@@ -68,7 +68,7 @@ pub(super) async fn dispatch(
     let input = parsed.checked_value().map_err(|error| FunctionCallError::structured(error.clone()))?;
     let Some(items) = input.get("assignments") else {
         let request = decode_spawn(input)?;
-        if let Some(repeated) = repeated::find(&invocation.session, &request) {
+        if let Some(repeated) = repeated::find(&invocation.session, &request).await {
             return Ok(repeated.into_output());
         }
         let mut pending = prepare(&invocation, admit(&invocation, &request)?, request, None).await?;
@@ -225,15 +225,16 @@ async fn prepare_all(
         Repeated(SpawnOutcome),
     }
     // Every name has to be registered before the first reference is resolved.
-    let admitted = requests.into_iter()
-        .map(|request| {
-            let request = request?;
-            if let Some(repeated) = repeated::find(&invocation.session, &request) {
-                return Ok(Admitted::Repeated(repeated));
-            }
-            Ok(Admitted::New(admit(invocation, &request)?, request))
-        })
-        .collect::<Vec<Result<_, FunctionCallError>>>();
+    let mut admitted = Vec::with_capacity(requests.len());
+    for request in requests {
+        admitted.push(match request {
+            Ok(request) => match repeated::find(&invocation.session, &request).await {
+                Some(repeated) => Ok(Admitted::Repeated(repeated)),
+                None => admit(invocation, &request).map(|ticket| Admitted::New(ticket, request)),
+            },
+            Err(error) => Err(error),
+        });
+    }
     let mut prepared = Vec::with_capacity(admitted.len());
     for (index, admitted) in admitted.into_iter().enumerate() {
         prepared.push(match admitted {

@@ -240,6 +240,22 @@ function installSearchRequests(search, {integer, capped, bytes}) {
     return options;
   };
 
+  // Excerpts come from a scan with a limit per file. What the full scan counted holds for them too.
+  const countedExcerpts = (counted, excerpts) => {
+    const counts = new Map(counted.files.map(entry => [entry.path ?? entry.path_bytes, entry]));
+    let omitted = 0;
+    for (const entry of excerpts.files) {
+      const whole = counts.get(entry.path ?? entry.path_bytes);
+      if (!entry.capped || !whole) continue;
+      entry.lines_omitted = whole.count - entry.count;
+      omitted += entry.lines_omitted;
+      Object.assign(entry, { count: whole.count, pattern_counts: whole.pattern_counts });
+      delete entry.capped;
+    }
+    const { match_count, search_complete, coverage, counts: totals, pattern_counts } = counted;
+    return { ...excerpts, match_count, search_complete, coverage, counts: totals, pattern_counts,
+      ...(omitted && { lines_omitted: omitted }), complete: search_complete && !omitted };
+  };
   // One scan that counts every match. What the result carries of them is decided afterwards.
   const searchLines = async (pattern, options) => {
     let result;
@@ -253,13 +269,13 @@ function installSearchRequests(search, {integer, capped, bytes}) {
     const settings = { ...options, context_lines: capped(options.context_lines ?? 3, 20) };
     for (const entry of result.files) entry.lines?.sort((a, b) => a[0] - b[0]);
     const listed = result.files.filter(entry => Array.isArray(entry.lines));
+    const limit = options.max_per_file ?? linesPerFile(listed, searchLineBudget);
     if (options.auto && result.match_count > 0) {
       if (listed.some(entry => entry.lines.some(([, shown, counts]) => shown.truncated && counts.some(count => count > 1))))
-        return search(pattern, { ...options, match_context: excerptContext });
+        return countedExcerpts(result, await search(pattern, { ...options, match_context: excerptContext, max_per_file: limit }));
       if (result.match_count <= fewSearchHits && listed.every(entry => !entry.binary && entry.lines.every(row => row[3])))
         Object.assign(settings, { hydrate: true, context_lines: fewHitsContext });
     }
-    const limit = options.max_per_file ?? linesPerFile(listed, searchLineBudget);
     let omitted = 0;
     for (const entry of listed) {
       if (entry.lines.length <= limit) continue;
@@ -290,10 +306,12 @@ function installSearchRequests(search, {integer, capped, bytes}) {
     if (globs.some(value => typeof value !== "string" || !value)) throw new TypeError(invalidGlob);
     Object.assign(options, __codex_search_visibility(globs, options.hidden));
     let result = await run(pattern, options);
-    // A caller who names a path wants it searched, even if a filter hides it.
+    // A caller who names a path wants it searched, even if a filter hides it. If the path has files
+    // without the globs, only the globs matched nothing.
     const named = options.path !== undefined && [].concat(options.path).every(path => path !== ".");
     if (result.coverage.observed.files_searched === 0 && !result.coverage.read_errors.present && named &&
-        input.hidden === undefined && input.no_ignore === undefined) {
+        input.hidden === undefined && input.no_ignore === undefined &&
+        !(globs.length && (await search(pattern, { path: options.path, fixed: options.fixed, ignore_case: options.ignore_case, count_only: true })).coverage.observed.files_searched)) {
       const wider = await run(pattern, { ...options, hidden: true, no_ignore: true });
       if (wider.coverage.observed.files_searched > 0)
         result = { ...wider, hint: [filtersOff, wider.hint].filter(Boolean).join(" ") };

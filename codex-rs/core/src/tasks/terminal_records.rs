@@ -3,7 +3,6 @@
 use crate::session::turn_context::TurnContext;
 use crate::tasks::Session;
 use crate::tasks::TerminalFinalization;
-use crate::tasks::TurnTerminalOutcome;
 use std::sync::Arc;
 use tracing::warn;
 
@@ -35,7 +34,7 @@ impl Session {
             );
             unsaved_records.push(format!("conversation history ({err})"));
         }
-        if matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_))
+        if !finalization.keeps_pending_input()
             && let Err(err) = self.revoke_pending_turn_input(&turn_context.sub_id, &finalization.turn_state).await
         {
             warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts: {err}");

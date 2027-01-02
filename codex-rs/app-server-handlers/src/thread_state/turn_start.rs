@@ -130,7 +130,7 @@ impl InFlightTurnRequest {
 }
 
 /// The last turn/start that a running turn took as added input. Its re-send is
-/// recognized like the re-send of the start that opened the turn.
+/// recognized like the re-send of the start that opened the turn, and until that turn ends.
 pub(super) struct JoinedTurnRequest {
     identity: String,
     turn_id: String,
@@ -324,6 +324,9 @@ impl ThreadStateManager {
             state.in_flight_turn_starts.remove(&thread_id);
             state.in_flight_client_submissions.remove(&thread_id);
             state.in_flight_turn_requests.remove(&thread_id);
+        }
+        if state.joined_turn_requests.get(&thread_id).is_some_and(|joined| joined.turn_id == turn_id) {
+            state.joined_turn_requests.remove(&thread_id);
         }
     }
 }

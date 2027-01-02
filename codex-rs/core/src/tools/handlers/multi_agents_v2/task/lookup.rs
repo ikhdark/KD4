@@ -63,6 +63,17 @@ async fn capsule_in_context(
     })
 }
 
+/// Only the root owes its user what an ended attempt left.
+fn note_result_looked_up(
+    session: &crate::session::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
+    attempt: &codex_agent_task_store::Attempt,
+) {
+    if attempt.state.is_terminal() && !turn.session_source.is_non_root_agent() {
+        session.note_result_looked_up(attempt.attempt_id);
+    }
+}
+
 pub(super) async fn handle_get_agent_task(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -98,6 +109,7 @@ pub(super) async fn handle_get_agent_task(
         };
         let (attempt, receipt) = store.get_agent_attempt_in_root(&root, assignment_id, attempt_id).await
             .map_err(|error| assignment_refusal(GET_AGENT_TASK_TOOL, "get_agent_task_lookup", error))?;
+        note_result_looked_up(session, &turn, &attempt);
         let source_freshness = SourceFreshness::observe(&invocation, receipt.as_ref()).await;
         return Ok(boxed_tool_output(ExactAttempt {
             result: AgentAttemptResult::new(attempt, receipt),
@@ -130,6 +142,7 @@ pub(super) async fn handle_get_agent_task(
             full_record: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
         }));
     }
+    note_result_looked_up(session, &turn, &task.current_attempt);
     let reads_own_task = caller_binding
         .as_ref()
         .is_some_and(|binding| binding.assignment_id == assignment_id);

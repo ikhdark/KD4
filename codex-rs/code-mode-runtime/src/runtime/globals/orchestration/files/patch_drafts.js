@@ -110,7 +110,7 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
         ? () => renderPlanResult({patch, review, exact_postimages, ...shown}) : () => patch);
       if (showsReview.test(source)) return result;
     }
-    printing.expect(result, [patch, review, ...review.files]);
+    printing.expect(result, [patch, review, ...review.files], patch.success === true && exact_postimages === true);
     return result;
   };
   // Files that this cell read and did not edit, if they are no longer what it read.

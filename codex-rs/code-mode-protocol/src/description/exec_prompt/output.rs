@@ -23,7 +23,7 @@ pub(super) const RECOVERY: &str = concat!(
 pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["select_output"],
-        "nested_results": "For a notice with nested_result_directory, an intact directory object or its JSON text, the result also has nested_results: historical rows in original order; compact read_rows expand, object rows retain their fields. Pass a row's whole outcome to select_output for its text; pending or incomplete custody is not completion. Never replay producers.",
+        "nested_results": "For a notice with nested_result_directory the result also has nested_results; for an intact directory object or its JSON text it has nothing else: historical rows in original order; compact read_rows expand, object rows retain their fields. Pass a row's whole outcome to select_output for its text; pending or incomplete custody is not completion. Never replay producers.",
         "select_output": concat!(
             "await select_output({artifact_id, selectors, source_thread_id?, max_bytes?}) selects only the requested rows in the same cell. ",
             "It follows only exact resumable byte remainders, not producers or arbitrary next actions. ",

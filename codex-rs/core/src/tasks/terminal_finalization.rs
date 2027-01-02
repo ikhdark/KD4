@@ -117,15 +117,15 @@ impl Session {
         // input. Recovery retains it; allows_pending_input_restart still forbids
         // automatic resampling after worker failure.
         finalization.restart_for_pending_input =
-            if matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_)) {
+            if finalization.keeps_pending_input() {
+                self.input_queue
+                    .recover_pending_input_for_turn_state(finalization.turn_state.as_ref(), /*suppress_mail_start*/ false)
+                    .await
+            } else {
                 self.input_queue
                     .clear_pending_for_turn_state(finalization.turn_state.as_ref())
                     .await;
                 false
-            } else {
-                self.input_queue
-                    .recover_pending_input_for_turn_state(finalization.turn_state.as_ref(), /*suppress_mail_start*/ false)
-                    .await
             };
 
         // Interrupt hooks have always observed shutdown aborts; keep that.
@@ -404,7 +404,7 @@ impl Session {
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
-        if !matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_)) {
+        if finalization.keeps_pending_input() {
             finalization.restart_for_pending_input |= self
                 .input_queue
                 .recover_pending_input_for_turn_state(finalization.turn_state.as_ref(), /*suppress_mail_start*/ false)

@@ -63,7 +63,7 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
     value: function show_source(input, ...requests) {
       if (isRequest(input)) {
         requests = [input, ...requests];
-        input = [...new Set(requests.map(request => request[0]))];
+        input = [...new Set(requests.flatMap(request => Array.isArray(request) && typeof request[0] === "string" ? [request[0]] : []))];
       }
       const stored = typeof input === "string" ? load(input) ?? [input] : input;
       const passed = Array.isArray(stored?.rows) ? stored.rows : Array.isArray(stored) ? stored : [stored];
