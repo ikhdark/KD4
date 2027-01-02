@@ -72,8 +72,7 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
     let checkpoint = history.pressure_retirement_checkpoint(
         &call_ids,
         trigger,
-        // A model switch retires only tool output, not older reasoning.
-        if model_switched { evidence } else { history.reasoning_retirement_evidence(evidence) },
+        evidence,
     );
     let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
     let after = FormattedEstimate::new(&projected, turn_context);

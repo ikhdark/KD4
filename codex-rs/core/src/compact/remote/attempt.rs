@@ -173,8 +173,8 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
                 if cancellation_token.is_cancelled() {
                     return Err(codex_protocol::error::CodexErr::TurnAborted);
                 }
-                let (ids, saved) = history.pressure_retirement_selection(
-                    CONTEXT_PRESSURE_KEPT_GENERATIONS, target,
+                let (ids, saved) = history.tool_history_state_ref().compaction_retirement_selection(
+                    history.raw_items(), CONTEXT_PRESSURE_KEPT_GENERATIONS, target,
                 );
                 if ids.is_empty() || ids.len() == selected_for_pinning {
                     break;

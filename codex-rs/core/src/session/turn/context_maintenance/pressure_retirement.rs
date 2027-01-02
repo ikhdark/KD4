@@ -118,7 +118,7 @@ impl TrimPlanner<'_> {
         self.history.pressure_retirement_checkpoint(
             call_ids,
             PressureRetirementTrigger::ContextLimit,
-            self.history.reasoning_retirement_evidence(evidence),
+            evidence,
         )
     }
 

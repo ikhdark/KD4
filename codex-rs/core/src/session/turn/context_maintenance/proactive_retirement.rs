@@ -180,7 +180,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     let checkpoint = history.pressure_retirement_checkpoint(
         &call_ids,
         observation.trigger,
-        history.reasoning_retirement_evidence(observation.checkpoint_evidence()),
+        observation.checkpoint_evidence(),
     );
     // Selection prices individual outputs. Accounting must price the actual
     // sampling rewrite, including the exact checkpoint we are about to publish.

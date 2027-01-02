@@ -1,3 +1,5 @@
+//! Select live retirement candidates and validate private or historical reasoning receipts.
+
 use super::ContextManager;
 use super::SamplingHistoryExtent;
 use codex_protocol::models::ContentItem;
@@ -11,10 +13,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Newest generations that a context-pressure retirement keeps as the active
-/// working set: the outputs they first consumed stay inline, and their reasoning
-/// stays in the sampling projection. Failed-summary retirement keeps fewer
-/// outputs inline but writes the same checkpoint, so its reasoning keeps this
-/// window too.
+/// working set. Live retirement additionally protects the entire reasoning
+/// prefix. Only a private summary request may retire older reasoning.
 pub const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
 const MAX_REASONING_RECEIPTS_PER_CHECKPOINT: usize = 128;
 
@@ -82,8 +82,8 @@ impl ContextManager {
         self.completed_reasoning_generations.iter().cloned().collect()
     }
 
-    /// Add position- and content-bound retirement receipts to the existing
-    /// checkpoint evidence. Do not emit new receipts for unqualified history.
+    /// Add position- and content-bound receipts for a private compaction
+    /// request. Live sampling still honors receipts from older sessions.
     pub fn reasoning_retirement_evidence(&self, mut lifecycle: serde_json::Value) -> serde_json::Value {
         if !self.pressure_reasoning_retirement {
             return lifecycle;

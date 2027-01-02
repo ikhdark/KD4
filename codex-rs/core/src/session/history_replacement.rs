@@ -1,3 +1,5 @@
+//! Validate and durably install replacements of the live conversation history.
+
 use super::*;
 use crate::rollout::instruction_turns::turns_to_roll_back;
 use codex_protocol::protocol::CompactedItem;
@@ -33,6 +35,12 @@ impl ReplacementBasis {
         match self {
             Self::WholeHistory => newer.is_empty().then_some(newer),
             Self::SettledPrefix | Self::BeforeUnconfirmed => {
+                // The checkpoint changes the prefix of every later reasoning
+                // item. Neither replaying it against that prefix nor dropping
+                // it preserves the work. Compact the live history instead.
+                if newer.iter().any(|item| matches!(item, ResponseItem::Reasoning { .. })) {
+                    return None;
+                }
                 let start = live.raw_items().len() - newer.len();
                 let pairs = crate::tool_occurrence::pairs(live.raw_items());
                 let settled = newer.iter().enumerate().all(|(offset, item)| {
@@ -47,15 +55,6 @@ impl ReplacementBasis {
             }
         }
     }
-}
-
-/// What follows a checkpoint of an earlier snapshot. Reasoning belongs to the
-/// context it was written in, so it stays behind with that context, as in
-/// OpenAI's own client.
-pub(crate) fn kept_after_checkpoint(newer: &[ResponseItem]) -> impl Iterator<Item = &ResponseItem> {
-    newer
-        .iter()
-        .filter(|item| !matches!(item, ResponseItem::Reasoning { .. }))
 }
 
 impl Session {
@@ -199,7 +198,7 @@ impl Session {
             // must contain the same policy before delivery is reconciled.
             let insertion_index = items.len().saturating_sub(1);
             items.splice(insertion_index..insertion_index, application_context);
-            items.extend(kept_after_checkpoint(newer).cloned());
+            items.extend_from_slice(newer);
             let mut items = Self::assign_missing_response_item_ids(Cow::Owned(items)).into_owned();
             let source_state = serde_json::to_value(&session.state.lock().await.additional_context)
                 .map_err(|error| {

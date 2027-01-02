@@ -33,7 +33,6 @@ use crate::codex_thread::ThreadConfigSnapshot;
 use crate::context_manager::ContextManager;
 use crate::responses_metadata::CompactionTurnMetadata;
 use crate::session::history_replacement::ReplacementBasis;
-use crate::session::history_replacement::kept_after_checkpoint;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
@@ -79,6 +78,7 @@ struct RunningAttempt {
     started: Instant,
     /// Must still hold when the checkpoint goes in, like the history.
     settings: ThreadConfigSnapshot,
+    source: ContextManager,
     _stop_on_drop: DropGuard,
 }
 
@@ -155,6 +155,7 @@ impl AheadCompaction {
         let Some(snapshot) = sess.claim_ahead_snapshot().await else {
             return;
         };
+        let source = snapshot.clone();
         let timing = step_context.turn.open_request_beside_turn();
         let (sent, checkpoint) = oneshot::channel();
         let mut stop_on_drop = None;
@@ -206,6 +207,7 @@ impl AheadCompaction {
         self.0 = stop_on_drop.map(|guard| Box::new(RunningAttempt {
             checkpoint,
             started: Instant::now(),
+            source,
             settings,
             _stop_on_drop: guard,
         }));
@@ -230,7 +232,15 @@ impl AheadCompaction {
             return None;
         };
         let arrived = match running.checkpoint.try_recv() {
-            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Empty) => {
+                // Don't wait at the limit for a snapshot we already know
+                // cannot be installed. Dropping the attempt cancels it.
+                let live = sess.clone_history().await;
+                if ReplacementBasis::SettledPrefix.newer_items(&running.source, &live).is_some() {
+                    return None;
+                }
+                Err(Unused::HistoryChanged)
+            }
             arrived => arrived.map_err(|_| Unused::NoCheckpoint),
         };
         self.take_arrived(sess, turn_context, arrived).await
@@ -401,7 +411,7 @@ pub(super) async fn require_relief(
     candidate.replace(
         replacement
             .iter()
-            .chain(kept_after_checkpoint(newer))
+            .chain(newer)
             .cloned()
             .collect(),
     );

@@ -34,6 +34,7 @@ pub enum PressureRetirementReason {
     ActiveGeneration,
     UnresolvedFailure,
     RepresentationChanged,
+    ReasoningPrefix,
     BeforeCandidateCut,
     Selected,
     NoSmallerRecoveryPin,
@@ -50,6 +51,7 @@ impl PressureRetirementReason {
 /// retain pricing and evidence, keyed by output position (not call ID).
 struct RetirementFacts<'a> {
     items: &'a [ResponseItem],
+    protected_end: usize,
     reused: HashSet<&'a str>,
     retired: BTreeSet<String>,
     pairs: Vec<Option<usize>>,
@@ -59,8 +61,20 @@ struct RetirementFacts<'a> {
 
 impl<'a> RetirementFacts<'a> {
     fn new(items: &'a [ResponseItem]) -> Self {
+        // A new checkpoint also replaces the previous recovery index. If
+        // that index can be inside the prefix, even a later cut is unsafe.
+        let protected_end = match items.iter().rposition(|item| matches!(item, ResponseItem::Reasoning { .. })) {
+            Some(last) if ToolHistoryState::has_phase_checkpoint(&items[..last]) => items.len(),
+            Some(last) => last + 1,
+            None => 0,
+        };
+        Self::for_projection(items, protected_end)
+    }
+
+    fn for_projection(items: &'a [ResponseItem], protected_end: usize) -> Self {
         Self {
             items,
+            protected_end,
             reused: crate::tool_occurrence::reused_call_ids(items),
             retired: items.iter().filter_map(phase_checkpoint_ids).flatten().collect(),
             pairs: crate::tool_occurrence::pairs(items),
@@ -97,6 +111,21 @@ impl ToolHistoryState {
         target_tokens: u64,
     ) -> (Vec<String>, u64) {
         let (calls, saved, _) = self.pressure_retirement_decision(items, keep_generations, target_tokens, false);
+        (calls, saved)
+    }
+
+    /// Only a private compaction input may reset the prefix. Its pins
+    /// never enter live history, even on cancellation or refusal.
+    pub fn compaction_retirement_selection(
+        &self,
+        items: &[ResponseItem],
+        keep_generations: usize,
+        target_tokens: u64,
+    ) -> (Vec<String>, u64) {
+        let mut facts = RetirementFacts::for_projection(items, /*protected_end*/ 0);
+        let (calls, saved, _) = self.pressure_retirement_decision_with_facts(
+            &mut facts, keep_generations, target_tokens, false, false,
+        );
         (calls, saved)
     }
 
@@ -269,6 +298,10 @@ impl ToolHistoryState {
                         resolution_call_id = self.failure_resolution(candidate, &facts.resolutions).map(|resolved| resolved.call_id.as_str());
                         resolution_call_id.is_none()
                     } { Reason::UnresolvedFailure }
+                    // A pin can shorten the argument as well as the output.
+                    else if index < facts.protected_end
+                        || facts.pairs[index].is_some_and(|call| call < facts.protected_end)
+                    { Reason::ReasoningPrefix }
                     else {
                         let price = || {
                             if sha256(output.as_bytes()) != candidate.derived.bounded_model_output_sha256 {
