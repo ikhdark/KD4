@@ -126,8 +126,25 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
     }
 }
 
+/// Longer stretches of blanks than any layout needs are packed tightly by the tokenizer.
+const BLANKS_IN_FULL: usize = 32;
+/// A recorded answer of 588,000 characters, nearly all blank, was billed at 48 of them per token.
+/// Counted like words, two such answers filled the window of a session that had half of it left.
+const PACKED_BLANKS_PER_BYTE: usize = 8;
+
 fn text_bytes(text: &str) -> i64 {
-    i64::try_from(text.len()).unwrap_or(i64::MAX)
+    let (mut packed, mut run) = (0usize, 0usize);
+    let surplus = |run: usize| run.saturating_sub(BLANKS_IN_FULL);
+    for char in text.chars() {
+        if char.is_whitespace() {
+            run += char.len_utf8();
+        } else if run > 0 {
+            packed += surplus(run);
+            run = 0;
+        }
+    }
+    packed += surplus(run);
+    i64::try_from(text.len() - packed + packed.div_ceil(PACKED_BLANKS_PER_BYTE)).unwrap_or(i64::MAX)
 }
 
 fn json_content_bytes(value: &(impl Serialize + ?Sized)) -> i64 {
