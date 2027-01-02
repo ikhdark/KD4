@@ -410,6 +410,7 @@ impl CodeModeService {
                 metrics.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText { text });
             }
             metrics.returned_failures.extend(nested_result.returned_failure.take());
+            metrics.plan_notes.extend(nested_result.plan_notes.take());
             metrics.nested_recovery.entry(ordinal).or_insert_with(|| {
                 serde_json::json!({
                     "call_id": nested_result.call_id, "tool_name": nested_result.tool_name,

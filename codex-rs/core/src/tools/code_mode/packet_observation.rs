@@ -240,6 +240,7 @@ impl CodeModeService {
             unobserved_settlements: metrics.unobserved_settlements,
             omitted_unobserved_settlement_count: metrics.omitted_unobserved_settlement_count,
             returned_failures: metrics.returned_failures,
+            plan_notes: metrics.plan_notes,
             nested_calls_admitted: metrics.next_nested_ordinal,
             first_call_at: metrics.first_call_at,
             settled_calls: metrics.settled_calls,

@@ -58,6 +58,7 @@ pub use output_projection::model_visible_tool_result;
 pub use output_projection::has_display_projection;
 pub use output_projection::printed_tool_result;
 pub use output_projection::pack_evidence_sequence;
+pub use output_projection::plan_notes;
 pub use output_projection::SCRIPT_ONLY_COMMAND_FACTS;
 pub use output_projection::routine_launch_receipt;
 

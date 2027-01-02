@@ -42,21 +42,15 @@ pub(super) fn push_silent_failures(
     response: &RuntimeResponse,
     post_tool_use_feedback: &mut Vec<FunctionCallOutputContentItem>,
 ) {
-    use codex_code_mode::FunctionCallOutputContentItem as ScriptItem;
-
     let mut failures = std::mem::take(&mut packet.returned_failures);
     if failures.is_empty() {
         return;
     }
-    let printed = response.script_items().filter_map(|item| match item {
-        ScriptItem::InputText { text } | ScriptItem::AttributedText { text, .. } => Some(text.as_str()),
-        ScriptItem::InputImage { .. } => None,
-    });
     let pending_notices = packet.unobserved_settlements.iter().filter_map(|item| match item {
         FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
         _ => None,
     });
-    for text in printed.chain(pending_notices) {
+    for text in super::printed_texts(response).chain(pending_notices) {
         failures.retain(|failure| !failure.is_told_by(text));
     }
     for failure in failures.iter().take(MAX_LISTED_FAILURES) {

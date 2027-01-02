@@ -38,6 +38,7 @@ use listings::compact_listing_cutoffs;
 use listings::compact_listing_entries;
 use listings::is_listing;
 use listings::is_listing_tool;
+pub use plans::plan_notes;
 use plans::plan_receipt;
 use tool_names::is_command_tool;
 use tool_names::is_read_tool;

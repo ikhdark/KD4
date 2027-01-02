@@ -11,8 +11,10 @@ use crate::tools::code_mode::nested_results::script::FailureDelivery;
 use crate::tools::code_mode::operation_evidence::CallIdentity;
 use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 use crate::tools::code_mode::patch_review::patch_review_notice;
+use crate::tools::code_mode::runtime_response::plan_notes::PlanNotes;
 use crate::tools::code_mode::runtime_response::silent_failures::ReturnedFailure;
 use crate::tools::context::ToolPayload;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 
 use super::AdmittedCall;
 use super::SelectedTool;
@@ -51,6 +53,7 @@ pub(super) fn describe(
             .flatten(),
         returned_failure: (failure_delivery == Some(FailureDelivery::Returned) && !native_command && !native_read)
             .then(|| ReturnedFailure::new(nested_call_id, tool_name, result_value)),
+        plan_notes: (native_name == Some(UPDATE_PLAN_TOOL_NAME)).then(|| PlanNotes::of(result_value)).flatten(),
         failed: nested_failed,
         command_state: nested_command_state(
             native_command.then_some(tool_name),

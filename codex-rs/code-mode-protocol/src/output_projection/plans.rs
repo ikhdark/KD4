@@ -14,6 +14,14 @@ use serde_json::json;
 
 use crate::output_projection::encoded_json_len;
 
+/// What KD4 says on its own. A script that expects only its plan back may not print it.
+const NOTES: &[&str] = &["later_messages", "verification_gap"];
+
+/// The notes that a plan result carries.
+pub fn plan_notes(raw: &Value) -> Map<String, Value> {
+    NOTES.iter().filter_map(|key| Some(((*key).to_owned(), raw.get(*key)?.clone()))).collect()
+}
+
 /// What the next update needs: the revision, what this one changed and what is still open.
 /// The caller sent the checklist or read it before, so only scripts get it back.
 pub(super) fn plan_receipt(raw: &Value) -> Option<Value> {
@@ -22,13 +30,13 @@ pub(super) fn plan_receipt(raw: &Value) -> Option<Value> {
     object.get("current_plan")?;
     let effect = PlanUpdateEffect::deserialize(object.get("effect")?).ok()?;
     let shown: &[&str] = if effect.keeps_steps() {
-        &["effect", "revision", "changed", "step_states", "unresolved", "pending", "later_messages", "verification_gap"]
+        &["effect", "revision", "changed", "step_states", "unresolved", "pending"]
     } else {
-        &["effect", "revision", "step_ids", "step_states", "unresolved", "remaining_requirements", "pending",
-            "later_messages", "verification_gap"]
+        &["effect", "revision", "step_ids", "step_states", "unresolved", "remaining_requirements", "pending"]
     };
     let mut printed = shown.iter()
         .filter_map(|key| Some(((*key).to_owned(), object.get(*key)?.clone())))
+        .chain(plan_notes(raw))
         .collect::<Map<_, _>>();
     if let Some(mut obligations) = object.get("obligations").and_then(Value::as_object).cloned() {
         // The open IDs stand in unresolved, and a count of zero says nothing.

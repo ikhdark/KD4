@@ -13,6 +13,7 @@ use super::delivery::DeliveryObservation;
 use super::delivery::RetainedDeliveryAnswer;
 use super::delivery_recovery::DeliveryArtifactCoverage;
 use super::receipt_status::no_effects;
+use super::runtime_response::plan_notes::PlanNotes;
 use super::runtime_response::silent_failures::ReturnedFailure;
 
 #[derive(Default)]
@@ -107,6 +108,7 @@ pub(super) struct CodeModePacketMetrics {
     pub(super) unobserved_settlements: Vec<FunctionCallOutputContentItem>,
     pub(super) omitted_unobserved_settlement_count: usize,
     pub(super) returned_failures: Vec<ReturnedFailure>,
+    pub(super) plan_notes: Vec<PlanNotes>,
     pub(super) omitted_nested_result_count: usize,
     pub(super) first_required_terminal: Option<CodeModeNestedTerminal>,
     /// `read_tool_output` recoveries completed in this cell since its last
@@ -156,6 +158,8 @@ pub(super) struct CodeModeNestedResultEvidence {
     #[serde(skip)]
     pub(super) returned_failure: Option<ReturnedFailure>,
     #[serde(skip)]
+    pub(super) plan_notes: Option<PlanNotes>,
+    #[serde(skip)]
     pub(super) command_state: Option<JsonValue>,
     #[serde(skip)]
     pub(super) output_fingerprints: Vec<(String, usize, [u8; 32])>,
@@ -194,6 +198,7 @@ pub(super) struct CodeModePacketReceipt {
     pub(super) unobserved_settlements: Vec<FunctionCallOutputContentItem>,
     pub(super) omitted_unobserved_settlement_count: usize,
     pub(super) returned_failures: Vec<ReturnedFailure>,
+    pub(super) plan_notes: Vec<PlanNotes>,
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     pub(super) nested_calls_admitted: usize,
     pub(super) first_call_at: Option<std::time::SystemTime>,

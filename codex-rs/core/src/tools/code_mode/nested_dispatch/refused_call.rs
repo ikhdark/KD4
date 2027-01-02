@@ -90,6 +90,7 @@ pub(super) async fn refuse_payload(
                 failed: true,
                 patch_advisory: None,
                 returned_failure: None,
+                plan_notes: None,
                 command_state: None,
                 output_fingerprints: Vec::new(),
                 printed_read_projection: None,

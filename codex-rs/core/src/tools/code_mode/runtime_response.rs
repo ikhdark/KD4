@@ -26,6 +26,7 @@ pub(super) mod effects_found;
 mod effect_notices;
 mod lifecycle;
 pub(super) mod operation_status;
+pub(super) mod plan_notes;
 mod plan_status;
 mod preview_deferral;
 mod recovery_directory;
@@ -48,6 +49,7 @@ pub(crate) use effects_found::written_since;
 use effect_notices::push_call_transitions;
 use effect_notices::push_unobserved_settlements;
 use effect_notices::push_unsettled_calls;
+use plan_notes::push_plan_notes;
 use retained_results::RetainedResults;
 use retained_results::collect_retained_results;
 use retained_results::finished_before_check;
@@ -60,6 +62,16 @@ pub(super) type RuntimeResponseOutput = (
     Vec<String>,
     DeliveryDecision,
 );
+
+/// The texts that the script itself printed.
+fn printed_texts(response: &RuntimeResponse) -> impl Iterator<Item = &str> {
+    use codex_code_mode::FunctionCallOutputContentItem as ScriptItem;
+
+    response.script_items().filter_map(|item| match item {
+        ScriptItem::InputText { text } | ScriptItem::AttributedText { text, .. } => Some(text.as_str()),
+        ScriptItem::InputImage { .. } => None,
+    })
+}
 
 pub(super) async fn handle_runtime_response(
     exec: &ExecContext,
@@ -197,10 +209,11 @@ pub(super) async fn handle_runtime_response(
     let directory_identity = retained.directory_identity.take();
     // The script handled what it observed. A cancelled wait observed only an
     // error, so the owner's settled outcome must still reach the model, and so
-    // must a failure the script got as an ordinary value. Cells
-    // that keep retained results already carry it in those results.
+    // must a failure the script got as an ordinary value and what KD4 added to
+    // a plan. Cells that keep retained results already carry it in those results.
     if !needs_retained_results {
         push_silent_failures(&mut packet, &response, &mut post_tool_use_feedback);
+        push_plan_notes(&mut packet, &response, &mut post_tool_use_feedback);
         push_unobserved_settlements(&mut packet, &mut post_tool_use_feedback);
     }
     push_unsettled_calls(
