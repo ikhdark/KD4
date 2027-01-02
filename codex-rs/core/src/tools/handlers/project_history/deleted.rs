@@ -1,6 +1,7 @@
 //! Owns which files that commits deleted a question of the project history is about. No turn may
 //! know of them: the user or another program can have made the commit.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use tokio::sync::OnceCell;
 
 use super::excerpt::stem;
 
-/// The 9,000 commits of KD4 take less than a second.
+/// The 9,000 commits of KD4 take half a second, and three without Git's commit graph.
 const READ_LIMIT: Duration = Duration::from_secs(5);
 const SHOWN_COMMITS: usize = 4;
 const SHOWN_NAMES: usize = 8;
@@ -27,19 +28,20 @@ const MIN_WORD_CHARS: usize = 3;
 const NOTE: &str = "No tracked file has these names now. git show <commit>^:<folder>/<file> prints a file as it was.";
 
 type Deleted = Arc<Vec<DeletedFiles>>;
-/// The checkout and its commit, and what was read for them.
-type Known = (PathBuf, String, Arc<OnceCell<Deleted>>);
+/// By checkout: its commit, and what was read for that.
+type Known = BTreeMap<PathBuf, (String, Arc<OnceCell<Deleted>>)>;
 
 /// What the history up to this commit deleted. Questions that come together read it once. None when
 /// Git could not say it in time.
 pub(super) async fn read(checkout: PathBuf, head: String) -> Option<Deleted> {
-    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
     let deleted = {
         let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*known {
-            Some((root, commit, deleted)) if *root == checkout && *commit == head => Arc::clone(deleted),
-            _ => Arc::clone(&known.insert((checkout.clone(), head, Arc::default())).2),
+        let (commit, deleted) = known.entry(checkout.clone()).or_default();
+        if *commit != head {
+            (*commit, *deleted) = (head, Arc::default());
         }
+        Arc::clone(deleted)
     };
     let read = deleted.get_or_try_init(|| async {
         let read = tokio::time::timeout(READ_LIMIT, codex_git_utils::deleted_files(checkout)).await;

@@ -133,16 +133,19 @@ async fn project(cwd: &std::path::Path) -> Project {
 const BACKGROUND_DELAY: Duration = Duration::from_secs(10);
 const BACKGROUND_ROUNDS: usize = 30;
 
-/// Reads the rollouts that the index does not know yet, once per process and project, so that a
-/// question finds them read.
+/// Reads the rollouts that the index does not know yet and the files that commits deleted, once per
+/// process and project, so that a question finds them read.
 pub(crate) fn index_in_background(session: &Arc<Session>, cwd: PathBuf) {
     static STARTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     let Some(db) = session.state_db() else { return };
     tokio::spawn(async move {
         tokio::time::sleep(BACKGROUND_DELAY).await;
-        let Project { scope, .. } = project(&cwd).await;
+        let Project { scope, checkout, head } = project(&cwd).await;
         if !STARTED.lock().unwrap_or_else(PoisonError::into_inner).insert(scope.root.clone()) {
             return;
+        }
+        if let Some(head) = head {
+            deleted::read(checkout, head).await;
         }
         for _ in 0..BACKGROUND_ROUNDS {
             match codex_rollout::refresh_turn_history(&db, &scope, REFRESH_LIMIT).await {
