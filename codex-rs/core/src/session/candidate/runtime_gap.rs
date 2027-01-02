@@ -200,19 +200,15 @@ fn miss(command: &str, reason: Miss) -> String {
     }
 }
 
-/// For the user, about failures that need not be mistakes, newest first.
+/// For the user, about failures that need not be mistakes, newest first. A server that the script
+/// closed after use also ends with an error code on Windows. That stays on record, but is no news.
 pub(super) fn failure_notes(failures: &[(String, Miss)]) -> Option<String> {
-    let (exits, failed): (Vec<_>, Vec<_>) = failures.iter().partition(|(_, reason)| matches!(reason, Miss::ServerExit(_)));
-    let listed = |rows: &[&(String, Miss)]| {
-        let mut text = rows.iter().take(MAX_LISTED_FAILURES).map(|(command, reason)| miss(command, *reason)).collect::<Vec<_>>();
-        if let Some(more) = rows.len().checked_sub(MAX_LISTED_FAILURES).filter(|more| *more > 0) {
-            text.push(format!("{more} more did too."));
-        }
-        text.join(" ")
-    };
-    let failed = (!failed.is_empty()).then(|| format!("{RUN_FAILED} {}", listed(&failed)));
-    let exits = (!exits.is_empty()).then(|| listed(&exits));
-    failed.into_iter().chain(exits).reduce(|notes, next| format!("{notes} {next}"))
+    let failed = failures.iter().filter(|(_, reason)| !matches!(reason, Miss::ServerExit(_))).collect::<Vec<_>>();
+    let mut text = failed.iter().take(MAX_LISTED_FAILURES).map(|(command, reason)| miss(command, *reason)).collect::<Vec<_>>();
+    if let Some(more) = failed.len().checked_sub(MAX_LISTED_FAILURES).filter(|more| *more > 0) {
+        text.push(format!("{more} more did too."));
+    }
+    (!text.is_empty()).then(|| format!("{RUN_FAILED} {}", text.join(" ")))
 }
 
 /// Not a run of this file: what lies beside it can change what it does.

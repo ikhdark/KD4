@@ -19,7 +19,6 @@ use super::visit::Visitor;
 use codex_shell_command::launch::AppServer;
 use codex_utils_pty::ProcessDetails;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::PoisonError;
@@ -33,7 +32,36 @@ pub(super) struct Request {
     ended: SystemTime,
 }
 
+/// A running program whose connections are those of a visitor.
+struct Client {
+    pid: u32,
+    visitor: u32,
+    /// The program itself and those between it and the visitor. A server among them talks to itself.
+    through: Vec<u32>,
+}
+
 impl Command {
+    /// The running visitors. A browser that a script starts connects for the script.
+    fn clients(&self) -> Vec<Client> {
+        let id = |index: usize| self.processes[index].details.id;
+        let visits = |index: usize| {
+            let process = &self.processes[index];
+            !process.launch.visits.is_empty() && !process.is_followed && process.end.is_none()
+        };
+        let starts_browser = |index: usize| self.processes[index].launch.visits.iter().any(|visit| visit.by == Visitor::Browser);
+        let mut clients = Vec::new();
+        for index in (0..self.processes.len()).filter(|index| self.processes[*index].end.is_none()) {
+            let mut through = Vec::new();
+            for at in std::iter::once(index).chain(self.ancestors(index)) {
+                through.push(id(at));
+                if visits(at) && (at == index || starts_browser(at)) {
+                    clients.push(Client { pid: id(index), visitor: id(at), through: through.clone() });
+                }
+            }
+        }
+        clients
+    }
+
     pub(super) fn take_visits(&mut self) -> Vec<Request> {
         let mut requests = Vec::new();
         for index in 0..self.processes.len() {
@@ -64,9 +92,7 @@ impl Runs {
         let now = Network::now();
         let at = SystemTime::now();
         let mut commands = self.commands();
-        let clients: BTreeSet<_> = commands.iter().flat_map(|command| &command.processes)
-            .filter(|p| !p.launch.visits.is_empty() && !p.is_followed && p.end.is_none())
-            .map(|p| p.details.id).collect();
+        let clients = commands.iter().flat_map(Command::clients).collect::<Vec<_>>();
         for command in commands.iter_mut().filter(|command| command.call.is_some()) {
             for process in &mut command.processes {
                 if process.details.id == 0 || process.end.is_some() {
@@ -75,9 +101,9 @@ impl Runs {
                 for (&port, &owner) in &now.listeners {
                     if owner == process.details.id {
                         process.ports.insert(port);
-                        for &client in &clients {
-                            if now.connected(client, port, &before) {
-                                process.connected.insert((client, port), at);
+                        for client in &clients {
+                            if !client.through.contains(&owner) && now.connected(client.pid, port, &before) {
+                                process.connected.insert((client.visitor, port), at);
                             }
                         }
                     }
@@ -108,7 +134,8 @@ impl Runs {
             }
             // A client can choose a free port at runtime. Only Windows tying the client to a
             // specific listener identifies such a visit. There is no implied page URL.
-            if targets.is_empty() && request.visit.by == Visitor::Client && single {
+            let is_observed = single && !targets.iter().any(|target| !matches!(target, Target::Page(_)));
+            if is_observed {
                 for process in commands.iter().flat_map(|command| &command.processes) {
                     for &port in &process.ports {
                         if request.connected(process, port) {
@@ -216,7 +243,7 @@ impl Runs {
                 });
                 let Some(owner) = owner else { continue };
                 let response = if index != owner && response == Response::ReturnedToParent { Response::Used } else { response };
-                let served = request.served(target, &command.processes[owner]);
+                let served = if is_observed { None } else { request.served(target, &command.processes[owner]) };
                 let asked = Arc::new(Asked {
                     occurrence: super::next_occurrence(), listener: index, target: target.clone(), by: request.visit.by,
                     at: request.ended, started: request.started, response, served,
