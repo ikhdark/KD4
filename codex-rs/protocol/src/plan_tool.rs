@@ -110,13 +110,13 @@ pub struct PlanItemArg {
     pub status: StepStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePlanArgs {
     /// Explanation of the checklist update.
     #[serde(default)]
     pub explanation: Option<String>,
-    /// Checklist rows; at most one row can be in_progress.
+    /// Checklist rows; independent steps can be in progress together.
     pub plan: Vec<PlanItemArg>,
 }
 
@@ -142,29 +142,6 @@ impl<'de> Deserialize<'de> for PlanItemArg {
     }
 }
 
-impl<'de> Deserialize<'de> for UpdatePlanArgs {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawUpdatePlanArgs {
-            #[serde(default)]
-            explanation: Option<String>,
-            plan: Vec<PlanItemArg>,
-        }
-
-        let raw = RawUpdatePlanArgs::deserialize(deserializer)?;
-        validate_plan_items(&raw.plan).map_err(serde::de::Error::custom)?;
-
-        Ok(Self {
-            explanation: raw.explanation,
-            plan: raw.plan,
-        })
-    }
-}
-
 pub fn validate_plan_step(step: &str) -> Result<(), &'static str> {
     if step.trim().is_empty() {
         Err("plan step cannot be empty")
@@ -172,16 +149,3 @@ pub fn validate_plan_step(step: &str) -> Result<(), &'static str> {
         Ok(())
     }
 }
-
-fn validate_plan_items(plan: &[PlanItemArg]) -> Result<(), &'static str> {
-    let in_progress_count = plan
-        .iter()
-        .filter(|item| item.status == StepStatus::InProgress)
-        .count();
-    if in_progress_count > 1 {
-        Err("plan can contain at most one in_progress item")
-    } else {
-        Ok(())
-    }
-}
-
