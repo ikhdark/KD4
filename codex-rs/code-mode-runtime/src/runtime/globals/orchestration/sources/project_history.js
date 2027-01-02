@@ -7,6 +7,7 @@ Object.defineProperty(globalThis, "project_history", {
     // A single hit is what the query was for, so its second step follows here.
     if (!only?.thread || !only.turn || second || found.matched !== 1 || request.turn !== undefined) return found;
     const whole = await ask({thread: only.thread, turn: only.turn});
-    return found.deleted_files === undefined ? whole : {...whole, deleted_files: found.deleted_files};
+    // A turn too large to deliver comes as the receipt of its retained copy.
+    return {...found, turns: [{...only, ...(whole.turns?.[0] ?? whole)}]};
   },
 });

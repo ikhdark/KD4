@@ -37,13 +37,11 @@ const CAPSULE_IN_CONTEXT: &str =
 const STALE_SELF_LOOKUP: &str =
     "agent_task/get: this turn's bound attempt is no longer current and active.";
 
-/// The answer to a worker that looks up what it already has.
+/// The answer to a worker that looks up what it already has. What it says stands where
+/// `GetAgentTaskResult` has it.
 #[derive(Serialize)]
 struct OwnActiveTask {
-    assignment_id: String,
-    attempt_id: String,
-    state: codex_agent_task_store::AttemptState,
-    contract: &'static str,
+    task: JsonValue,
     full_record: JsonValue,
 }
 
@@ -124,10 +122,11 @@ pub(super) async fn handle_get_agent_task(
         && capsule_in_context(session, binding).await
     {
         return Ok(boxed_tool_output(OwnActiveTask {
-            assignment_id: binding.assignment_id.to_string(),
-            attempt_id: binding.attempt_id.to_string(),
-            state: task.current_attempt.state,
-            contract: CAPSULE_IN_CONTEXT,
+            task: json!({
+                "contract": CAPSULE_IN_CONTEXT,
+                "assignment": {"assignment_id": binding.assignment_id},
+                "current_attempt": {"attempt_id": binding.attempt_id, "state": task.current_attempt.state},
+            }),
             full_record: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
         }));
     }

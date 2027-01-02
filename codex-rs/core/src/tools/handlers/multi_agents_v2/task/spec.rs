@@ -21,8 +21,10 @@ const GET_AGENT_TASK: &str = concat!(
     "source_freshness.by_source rechecks those revisions in order at lookup; unavailable includes omitted and legacy references. ",
     "Nothing here proves integrated correctness, and worker statements are not proof.",
 );
-const GET_WORKER_ASSIGNMENT_ID: &str =
-    "Omit for your own current task. For another one, the worker's task name or assignment ID.";
+const GET_WORKER_ASSIGNMENT_ID: &str = concat!(
+    "Omit for the state of your own current task; its contract is the task capsule in your context and is not repeated. ",
+    "For another one, the worker's task name or assignment ID.",
+);
 const GET_ATTEMPT_ID: &str =
     "Optional exact producer attempt from a completion result_recovery reference.";
 const RECEIPT_CRITERION_ID: &str =
