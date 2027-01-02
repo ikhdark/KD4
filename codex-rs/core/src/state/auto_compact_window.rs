@@ -56,8 +56,6 @@ enum AutoCompactWindowPrefill {
 pub(super) struct AutoCompactWindow {
     window_number: u64,
     ids: AutoCompactWindowIds,
-    /// Turn cancellation stops the request but does not open another opportunity.
-    pub(super) ahead_attempted: bool,
     /// Absolute input-token baseline for the current compaction window.
     ///
     /// `body_after_prefix` subtracts this from later active-context usage. It is
@@ -71,7 +69,6 @@ impl AutoCompactWindow {
         Self {
             window_number: 0,
             ids,
-            ahead_attempted: false,
             prefill_input_tokens: None,
         }
     }
@@ -85,9 +82,6 @@ impl AutoCompactWindow {
     }
 
     pub(super) fn restore(&mut self, window_number: u64, ids: AutoCompactWindowIds) {
-        if self.ids.window_id != ids.window_id {
-            self.ahead_attempted = false;
-        }
         self.window_number = window_number;
         self.ids = ids;
     }
@@ -96,7 +90,6 @@ impl AutoCompactWindow {
         self.window_number = self.window_number.saturating_add(1);
         self.ids.previous_window_id = Some(self.ids.window_id);
         self.ids.window_id = Uuid::now_v7();
-        self.ahead_attempted = false;
         self.prefill_input_tokens = None;
         (self.window_number, self.ids)
     }

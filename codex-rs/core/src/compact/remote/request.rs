@@ -27,7 +27,6 @@ use crate::responses_retry::response_stream_failure;
 use crate::responses_retry::wait_for_account_change;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::turn_timing::TurnTimingState;
 
 // Compaction has a smaller safe recovery budget than sampling.
 const MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES: u64 = 2;
@@ -92,8 +91,8 @@ pub(super) async fn run_remote_compaction_request_v2(
             Ok(stream) => {
                 collect_compaction_output(
                     stream,
-                    Some(&turn_context.turn_timing_state),
-                    Some((sess, turn_context)),
+                    sess,
+                    turn_context,
                     client_session.quota_context(),
                     &turn_context.model_info.slug,
                     cancellation_token,
@@ -141,14 +140,15 @@ pub(super) async fn run_remote_compaction_request_v2(
     }
 }
 
-pub(super) async fn collect_compaction_output(
+async fn collect_compaction_output(
     mut stream: ResponseStream,
-    timing_state: Option<&Arc<TurnTimingState>>,
-    accounting_context: Option<(&Session, &TurnContext)>,
+    sess: &Session,
+    turn: &TurnContext,
     quota: &crate::client_common::QuotaContext,
     requested_model: &str,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RemoteCompactionV2Output> {
+    let timing = &turn.turn_timing_state;
     let attempt_identity = stream.attempt_identity().cloned();
     let mut output_item_count = 0usize;
     let mut compaction_count = 0usize;
@@ -156,8 +156,7 @@ pub(super) async fn collect_compaction_output(
     let mut model_mismatch = None;
     let mut response_started = false;
     loop {
-        let model_stream_wait_timing_guard =
-            timing_state.map(TurnTimingState::begin_model_stream_wait);
+        let model_stream_wait_timing_guard = timing.begin_model_stream_wait();
         let next_event = tokio::select! {
             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
             event = stream.next() => event,
@@ -170,12 +169,8 @@ pub(super) async fn collect_compaction_output(
             Ok(event) => event,
             Err(error) => {
                 if let Some(token_usage) = error.terminal_usage() {
-                    if let Some(timing) = timing_state {
-                        timing.record_generation_token_usage(token_usage.as_ref());
-                    }
-                    if let (Some((sess, turn)), Some(usage)) =
-                        (accounting_context, token_usage.as_ref())
-                    {
+                    timing.record_generation_token_usage(token_usage.as_ref());
+                    if let Some(usage) = token_usage.as_ref() {
                         sess.record_compaction_token_usage(
                             turn,
                             Some(usage),
@@ -189,11 +184,7 @@ pub(super) async fn collect_compaction_output(
                     other => other,
                 };
                 if let CodexErr::UsageLimitReached(limit) = provider_error {
-                    if let Some((sess, turn)) = accounting_context {
-                        sess.record_refusal_quota(turn, limit, quota).await;
-                    } else if let (Some(timing), Some(snapshot)) = (timing_state, limit.rate_limits.as_deref()) {
-                        timing.record_provider_quota_windows(snapshot, crate::client_common::QuotaSource::Refusal, quota);
-                    }
+                    sess.record_refusal_quota(turn, limit, quota).await;
                 }
                 let error = if error.is_overload_refusal() { error.into_response_error() } else { error };
                 return Err(if response_started && matches!(error, CodexErr::UsageLimitReached(_)) {
@@ -205,20 +196,17 @@ pub(super) async fn collect_compaction_output(
             }
         };
         response_started |= event.confirms_request_acceptance();
-        let _model_stream_processing_timing_guard =
-            timing_state.and_then(|timing| timing.begin_model_stream_processing(&event));
-        if let Some(timing) = timing_state {
-            // Ignored compactor messages are not user-visible or actionable.
-            if matches!(
-                &event,
-                ResponseEvent::OutputItemDone(ResponseItem::Compaction { .. })
-                    | ResponseEvent::Completed { .. }
-            ) {
-                timing.record_response_event_milestones(&event);
-            }
-            if let ResponseEvent::Completed { token_usage, .. } = &event {
-                timing.record_generation_token_usage(token_usage.as_ref());
-            }
+        let _model_stream_processing_timing_guard = timing.begin_model_stream_processing(&event);
+        // Ignored compactor messages are not user-visible or actionable.
+        if matches!(
+            &event,
+            ResponseEvent::OutputItemDone(ResponseItem::Compaction { .. })
+                | ResponseEvent::Completed { .. }
+        ) {
+            timing.record_response_event_milestones(&event);
+        }
+        if let ResponseEvent::Completed { token_usage, .. } = &event {
+            timing.record_generation_token_usage(token_usage.as_ref());
         }
         match event {
             ResponseEvent::OutputItemDone(item) => {
@@ -241,15 +229,13 @@ pub(super) async fn collect_compaction_output(
                 };
                 // Consumption belongs to the physical response, even when its
                 // checkpoint is invalid and must never be installed.
-                if let Some((sess, turn)) = accounting_context {
-                    sess.record_compaction_token_usage(
-                        turn,
-                        token_usage.as_ref(),
-                        attempt_identity.as_ref(),
-                    )
-                    .await
-                    .map_err(terminal_error)?;
-                }
+                sess.record_compaction_token_usage(
+                    turn,
+                    token_usage.as_ref(),
+                    attempt_identity.as_ref(),
+                )
+                .await
+                .map_err(terminal_error)?;
                 if let Some(model) = model_mismatch {
                     tracing::warn!(target: "codex_core::compact",
                         branch = "rejected_wrong_model", %requested_model, reported_model = %model,
@@ -278,11 +264,7 @@ pub(super) async fn collect_compaction_output(
                 return Ok(RemoteCompactionV2Output { compaction_output, token_usage });
             }
             ResponseEvent::RateLimits(snapshot, source) => {
-                if let Some((sess, turn)) = accounting_context {
-                    sess.update_rate_limits(turn, snapshot, source, quota).await;
-                } else if let Some(timing) = timing_state {
-                    timing.record_provider_quota_windows(&snapshot, source, quota);
-                }
+                sess.update_rate_limits(turn, snapshot, source, quota).await;
             }
             _ => {}
         }

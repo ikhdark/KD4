@@ -4,7 +4,6 @@ use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::compact::ahead::START_HEADROOM_TOKENS;
 use crate::context_manager::ContextManager;
 use crate::session::context_window;
 use crate::session::session::Session;
@@ -26,53 +25,6 @@ use super::relief_ledger::ReliefPrediction;
 use super::retirement_pricing::project_retirement_checkpoint;
 use super::retirement_pricing::retirement_target;
 use super::retirement_pricing::rewritten_history_reclaim;
-
-/// Whether this window will soon need a summary: little room is left, and the
-/// trim that this history allows would lose to one at the limit as well.
-pub(in crate::session) async fn summary_is_coming(
-    sess: &Session,
-    turn_context: &TurnContext,
-    status: &context_window::ContextWindowTokenStatus,
-) -> bool {
-    let Some(limit) = status.auto_compact_scope_limit.filter(|limit| *limit > 0) else {
-        return false;
-    };
-    let scope_room = limit.saturating_sub(status.auto_compact_scope_tokens);
-    let room = status.full_context_window_limit.map_or(scope_room, |full| {
-        scope_room.min(full.saturating_sub(status.active_context_tokens))
-    });
-    if room > START_HEADROOM_TOKENS {
-        return false;
-    }
-    let history = {
-        let state = sess.state.lock().await;
-        if state.ahead_attempted() {
-            return false;
-        }
-        state.clone_history()
-    };
-    let (call_ids, _) = history.pressure_retirement_selection(CONTEXT_PRESSURE_KEPT_GENERATIONS, u64::MAX);
-    if call_ids.is_empty() {
-        return true;
-    }
-    let ledger = ReliefLedger::of(sess);
-    let window = full_window(sess, turn_context, status, limit, status.active_context_tokens).await;
-    let planner = TrimPlanner {
-        sess,
-        turn_context,
-        before: FormattedEstimate::new(&history, turn_context),
-        returned_share: history.returned_output_share(),
-        history: &history,
-        prefix_credit: ledger.prefix_credit(),
-        window,
-    };
-    let checkpoint = planner.checkpoint(&call_ids, serde_json::Value::Null);
-    let Some(plan) = planner.plan(call_ids, checkpoint).await else {
-        return false;
-    };
-    let prospect = SummaryProspect::Possible { started: false };
-    !window.compare(&plan.forecast, prospect).trim_is_worth_it
-}
 
 async fn full_window(
     sess: &Session,

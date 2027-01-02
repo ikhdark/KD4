@@ -10,8 +10,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::client::ModelClientSession;
-use crate::compact::ahead::AheadCompaction;
-use crate::compact::inline::InlineCompaction;
 use crate::context::world_state::WorldState;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -28,7 +26,6 @@ use crate::turn_timing::ContinuationCause;
 
 use super::ConsumedOutputRetirement;
 use super::ContextPressureRelief;
-use super::EarlyCheckpoint;
 use super::run_auto_compact;
 
 pub(in crate::session::turn) fn refused_request_can_be_relieved(
@@ -62,8 +59,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     world_state: &Arc<WorldState>,
     client_session: &mut ModelClientSession,
     logical_generation_budget: &mut LogicalGenerationBudget,
-    compaction: &Option<Arc<InlineCompaction>>,
-    ahead: &mut AheadCompaction,
     admission_refusal: &Option<Arc<AdmissionRefusedProjection>>,
     generation_budget_admission: LogicalGenerationAdmission,
     generation_request: GenerationRequestDisposition,
@@ -108,18 +103,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     {
         return Ok(RefusedRequestRelief::EndTurn);
     }
-    // After the provider's own refusal only a checkpoint of everything
-    // is sure to fit, and a manual request asks for one of now.
-    let early = if admission_refusal.is_none()
-        || compaction.as_ref().is_some_and(|queue| queue.pending())
-    {
-        ahead.abandon();
-        EarlyCheckpoint::None
-    } else {
-        EarlyCheckpoint::of(
-            &mut *ahead, sess, turn_context, /*limit_reached*/ true,
-        ).await
-    };
     let relief = match run_auto_compact(
         sess,
         Arc::clone(step_context),
@@ -128,7 +111,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
         retire_consumed_outputs,
-        early,
         cancellation_token,
     )
     .await
@@ -198,7 +180,6 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
         ConsumedOutputRetirement::Unavailable,
-        EarlyCheckpoint::None,
         cancellation_token,
     )
     .await

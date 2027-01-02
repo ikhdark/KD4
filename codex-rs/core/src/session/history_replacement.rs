@@ -4,7 +4,6 @@ use super::*;
 use crate::rollout::instruction_turns::turns_to_roll_back;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
-use std::sync::atomic::AtomicBool;
 use super::conversation_history::DURABLE_HISTORY_GATE_CLOSED;
 
 /// What a replacement history was made from.
@@ -145,8 +144,6 @@ impl Session {
     ) -> CodexResult<()> {
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
-        let write_started = Arc::new(AtomicBool::new(false));
-        let writing = Arc::clone(&write_started);
         let in_flight = DurableHistoryCommitInFlight::begin(&session);
         // Like ordinary ordered history commits, compaction owns its append and
         // publication even if the requesting future is dropped.
@@ -173,8 +170,8 @@ impl Session {
             // Decided under the commit gate, so nothing can be recorded between
             // this answer and the replacement.
             let newer = basis.newer_items(&expected_source_history, &source_history);
-            // A finished checkpoint still describes its source when something settled was recorded
-            // after it. Keep both, exactly as a checkpoint that was prepared ahead.
+            // A foreground checkpoint can still cover a settled prefix if new
+            // items arrived during the request. Preserve the compatible suffix.
             let (basis, newer) = match (basis, newer) {
                 (ReplacementBasis::WholeHistory, None) => (
                     ReplacementBasis::SettledPrefix,
@@ -269,7 +266,6 @@ impl Session {
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
             }
-            writing.store(true, Ordering::Relaxed);
             session
                 .live_thread()
                 .append_compaction_checkpoint_durable(&[
@@ -292,7 +288,7 @@ impl Session {
                         compact::ahead::installed(&session, source_history, state.clone_history());
                     }
                     ReplacementBasis::WholeHistory | ReplacementBasis::BeforeUnconfirmed => {
-                        compact::ahead::replaced(&session);
+                        compact::ahead::clear_unconfirmed(&session);
                     }
                 }
                 state.restore_auto_compact_window(window_number, window_ids);
@@ -338,12 +334,5 @@ impl Session {
         .map_err(|error| {
             CodexErr::Fatal(format!("compacted history commit task failed: {error}"))
         })?
-        .map_err(|error| match basis {
-            // Nothing was written yet, so a prepared checkpoint is only dropped.
-            ReplacementBasis::SettledPrefix if !write_started.load(Ordering::Relaxed) => {
-                compact::ahead::dropped(error)
-            }
-            _ => error,
-        })
     }
 }

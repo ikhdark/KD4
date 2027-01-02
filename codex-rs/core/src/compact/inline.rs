@@ -91,7 +91,6 @@ pub(crate) async fn compact_at_boundary(
         &world,
         CompactionReason::UserRequested,
         CompactionPhase::MidTurn,
-        super::remote::CheckpointSource::Provider,
         cancel,
     )
     .await;

@@ -10,8 +10,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::trace;
 
 use crate::client::ModelClientSession;
-use crate::compact::ahead::AheadCompaction;
-use crate::compact::inline::InlineCompaction;
 use crate::context::world_state::WorldState;
 use crate::session::context_window::ContextWindowTokenStatus;
 use crate::session::context_window::context_window_token_status;
@@ -19,7 +17,6 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::LOG_TARGET;
 use crate::session::turn::continuation::record_convergence_decision;
-use crate::session::turn::held_delivery::BlockedNativeDelivery;
 use crate::session::turn::loop_state::TurnLoopState;
 use crate::session::turn::prepared_prompt::ProviderReadOffers;
 use crate::session::turn_context::TurnContext;
@@ -30,8 +27,6 @@ use crate::tools::context::SharedTurnDiffTracker;
 use crate::turn_timing::ContinuationCause;
 
 use super::ConsumedOutputRetirement;
-use super::ContextPressureRelief;
-use super::EarlyCheckpoint;
 use super::PressureTrim;
 use super::SummaryProspect;
 use super::can_defer_compaction_once;
@@ -42,12 +37,7 @@ use super::run_auto_compact;
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
 pub(in crate::session::turn) enum PostSamplingRelief {
-    /// The continuation stands. The rest is what decided it, for whoever prepares ahead of the next one.
-    Proceed {
-        token_status: Option<ContextWindowTokenStatus>,
-        next_request_is_tool_free: bool,
-        final_answer_next: bool,
-    },
+    Proceed,
     /// A summary replaced the history the settled continuation was built on.
     NextRequest,
     EndTurn,
@@ -66,9 +56,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     provider_read_offers: &ProviderReadOffers,
     request_signals: &SamplingRequestSignalCollector,
     authored_receipt_sealed: impl Fn() -> bool,
-    compaction: &Option<Arc<InlineCompaction>>,
-    ahead: &mut AheadCompaction,
-    next_delivery_proof: &Option<BlockedNativeDelivery>,
     convergence_decision: &mut Option<SamplingConvergenceDecision>,
     mut token_status: Option<ContextWindowTokenStatus>,
     sampling_request_last_agent_message: Option<String>,
@@ -105,9 +92,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     };
     if needs_follow_up
         && !next_request_is_tool_free
-        // A prepared summary gets the first opportunity below. Don't
-        // proactively rewrite its snapshot while waiting for it.
-        && !ahead.is_running()
         && token_status.as_ref().is_some_and(|status| !status.token_limit_reached)
         && retire_consumed_tool_outputs_before_limit(
             sess.as_ref(),
@@ -144,7 +128,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             sess, turn_context, None, SummaryProspect::Impossible, cancellation_token,
         ).await == PressureTrim::Relieved
     {
-        ahead.abandon();
         let status = context_window_token_status(sess.as_ref(), turn_context.as_ref()).await;
         pressure = status.token_limit_reached;
         check_prepared_delivery &= pressure;
@@ -215,22 +198,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         );
     }
     // Automatic compaction verifies that the replacement fits before continuing.
-    // A checkpoint that was prepared beside the turn goes in at the first
-    // boundary after it arrived, before the limit is reached.
-    let compact_now = !defer_compaction && needs_follow_up && token_limit_reached;
-    if compaction.as_ref().is_some_and(|queue| queue.pending()) {
-        ahead.abandon();
-    }
-    // It never costs a held answer its delivery, or the final answer its
-    // context: a later boundary does as well.
-    let early = if needs_follow_up
-        && (compact_now || (next_delivery_proof.is_none() && !final_answer_next))
-    {
-        EarlyCheckpoint::of(&mut *ahead, sess, turn_context, compact_now).await
-    } else {
-        EarlyCheckpoint::None
-    };
-    if compact_now || early.is_ready() {
+    if !defer_compaction && needs_follow_up && token_limit_reached {
         record_convergence_decision(
             sess.as_ref(),
             turn_context.as_ref(),
@@ -248,7 +216,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             ConsumedOutputRetirement::Eligible {
                 projected_pressure: None,
             },
-            early,
             cancellation_token,
         )
         .await
@@ -275,14 +242,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             state.pending_continuation_cause = Some(ContinuationCause::Compaction);
             return Ok(PostSamplingRelief::NextRequest);
         }
-        if relief == ContextPressureRelief::RoutineRetirement {
-            // Measured before the rewrite, so no longer the window's size.
-            token_status = None;
-        }
     }
-    Ok(PostSamplingRelief::Proceed {
-        token_status,
-        next_request_is_tool_free,
-        final_answer_next,
-    })
+    Ok(PostSamplingRelief::Proceed)
 }

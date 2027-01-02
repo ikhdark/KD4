@@ -71,7 +71,7 @@ impl Session {
 
         // Settle request counts before abort/lifecycle observers can close the
         // actor's metric scope. No persistence or extension callback is awaited.
-        let usage_changed = self.settle_terminal_task_usage(&turn_context).await;
+        let usage_changed = self.settle_request_usage(&turn_context).await;
         let task_abort_reason = finalization
             .abort_reason
             .as_ref()
@@ -349,22 +349,10 @@ impl Session {
             .await;
     }
 
-    async fn settle_terminal_task_usage(&self, turn_context: &TurnContext) -> bool {
-        let timings = turn_context.request_timings();
-        // A request beside the turn may have settled after the last publication.
-        let mut unpublished = timings.len() > 1;
-        for timing in timings {
-            unpublished |= self.settle_request_usage(turn_context, &timing).await;
-        }
-        unpublished
-    }
-
     async fn record_settled_task_usage(&self, turn_context: &TurnContext) {
-        for timing in turn_context.request_timings() {
-            self.persist_unpublished_sampling_receipts(&timing).await;
-            self.record_unreported_model_usage(turn_context, &timing).await;
-        }
-        self.record_requests_beside_turn(turn_context).await;
+        let timing = &turn_context.turn_timing_state;
+        self.persist_unpublished_sampling_receipts(timing).await;
+        self.record_unreported_model_usage(turn_context, timing).await;
     }
 
     async fn settle_paired_lifecycle(&self, finalization: &mut TerminalFinalization) {
@@ -395,7 +383,7 @@ impl Session {
         finalization.task.cancellation_token.cancel();
         abort_worker_and_wait(&finalization.task).await;
         self.settle_paired_lifecycle(finalization).await;
-        self.settle_terminal_task_usage(&turn_context).await;
+        self.settle_request_usage(&turn_context).await;
         self.record_settled_task_usage(&turn_context).await;
         self.services
             .command_execution

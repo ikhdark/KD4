@@ -55,10 +55,7 @@ pub(super) fn expected_miss(body: f64, shared: f64, credit: f64) -> i64 {
 /// What stands against a trim.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SummaryProspect {
-    Possible {
-        /// It is being written already, so its request is paid for.
-        started: bool,
-    },
+    Possible,
     /// The provider could not write one, or a worker would hand its task back with
     /// nothing to show. Any trim that fits is better than that.
     Impossible,
@@ -110,7 +107,7 @@ impl FullWindow {
         self.price(start, trim.uncached_tokens as f64 * (1.0 - self.cached_price) + returned)
     }
 
-    fn summary_price(&self, started: bool) -> WindowPrice {
+    fn summary_price(&self) -> WindowPrice {
         let summary = self.after_summary_tokens.unwrap_or_else(|| {
             self.uncounted_tokens().saturating_add((self.scope_limit as f64 * DEFAULT_SUMMARY_SHARE) as i64)
         });
@@ -119,11 +116,7 @@ impl FullWindow {
         let reread_requests = SUMMARY_REREAD_REQUESTS
             * (self.cached_price * (prompt + SUMMARY_REREAD_TOKENS)
                 + OUTPUT_PRICE * REREAD_REQUEST_OUTPUT_TOKENS);
-        let writing = if started {
-            0.0
-        } else {
-            self.cached_price * self.total_tokens as f64 + OUTPUT_PRICE * SUMMARY_OUTPUT_TOKENS
-        };
+        let writing = self.cached_price * self.total_tokens as f64 + OUTPUT_PRICE * SUMMARY_OUTPUT_TOKENS;
         self.price(
             body + SUMMARY_REREAD_TOKENS,
             self.rewritten_tokens(summary) as f64 * (1.0 - self.cached_price)
@@ -134,7 +127,7 @@ impl FullWindow {
     pub(super) fn compare(&self, trim: &TrimForecast, prospect: SummaryProspect) -> ReliefPrices {
         let trim = self.trim_price(trim);
         let summary = match prospect {
-            SummaryProspect::Possible { started } => Some(self.summary_price(started)),
+            SummaryProspect::Possible => Some(self.summary_price()),
             SummaryProspect::Impossible => None,
         };
         let trim_is_worth_it = summary.is_none_or(|summary| trim.per_request <= summary.per_request);

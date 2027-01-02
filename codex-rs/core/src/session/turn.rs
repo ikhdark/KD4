@@ -76,7 +76,6 @@ use tracing::info;
 
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
-use crate::compact::ahead::AheadCompaction;
 use crate::hook_runtime::emit_hook_stop_reason;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
@@ -115,7 +114,6 @@ use context_maintenance::overflow_relief::relieve_refused_request;
 use context_maintenance::post_sampling_relief::PostSamplingRelief;
 use context_maintenance::post_sampling_relief::relieve_before_continuation;
 pub(crate) use context_maintenance::ReliefLedger;
-use context_maintenance::summary_is_coming;
 use continuation::SettledFollowUp;
 use continuation::choose_generation_request;
 use continuation::decide_follow_up;
@@ -303,8 +301,6 @@ pub(crate) fn run_turn<'a>(
         );
         let compaction = turn_context.extension_data
             .get::<crate::compact::inline::InlineCompaction>();
-        // Every way out of this turn drops it, which stops its request.
-        let mut ahead = AheadCompaction::default();
         'sampling_loop: loop {
             // Metadata belongs to this attempt, while underlying evidence stays in
             // the turn execution owner across repairs and pending-input continuations.
@@ -318,11 +314,7 @@ pub(crate) fn run_turn<'a>(
             // Dispatch explicit maintenance before draining steering or preparing
             // another request. The prior response and all its tool outputs have
             // settled; no generation, new user input or turn restart is required.
-            // It asks for a checkpoint of now, not of an earlier snapshot.
             let explicit_compaction = compaction.as_ref().is_some_and(|queue| queue.pending());
-            if explicit_compaction {
-                ahead.abandon();
-            }
             if explicit_compaction
                 && Box::pin(crate::compact::inline::compact_at_boundary(
                     &sess,
@@ -516,7 +508,7 @@ pub(crate) fn run_turn<'a>(
                     } = sampling_request_output;
                     if provider_context_observed {
                         // A local steer neither confirms the checkpoint nor opens a new overflow episode.
-                        crate::compact::ahead::confirm(&sess);
+                        crate::compact::ahead::clear_unconfirmed(&sess);
                         state.provider_overflow_recovery_attempted = false;
                     }
                     let (progress_kinds, progressed) = Box::pin(settle_request_evidence(
@@ -637,8 +629,7 @@ pub(crate) fn run_turn<'a>(
                         progressed,
                     )
                     .await;
-                    let (token_status, next_request_is_tool_free, final_answer_next) =
-                        match Box::pin(relieve_before_continuation(
+                    match Box::pin(relieve_before_continuation(
                         &mut state,
                         &sess,
                         &turn_context,
@@ -650,9 +641,6 @@ pub(crate) fn run_turn<'a>(
                         &provider_read_offers,
                         &request_signals,
                         authored_receipt_sealed,
-                        &compaction,
-                        &mut ahead,
-                        &next_delivery_proof,
                         &mut convergence_decision,
                         token_status,
                         sampling_request_last_agent_message,
@@ -664,14 +652,10 @@ pub(crate) fn run_turn<'a>(
                     ))
                     .await?
                     {
-                        PostSamplingRelief::Proceed {
-                            token_status,
-                            next_request_is_tool_free,
-                            final_answer_next,
-                        } => (token_status, next_request_is_tool_free, final_answer_next),
+                        PostSamplingRelief::Proceed => {}
                         PostSamplingRelief::NextRequest => continue 'sampling_loop,
                         PostSamplingRelief::EndTurn => break 'sampling_loop,
-                    };
+                    }
 
                     if !needs_follow_up {
                         let _answer_check = answer_check::begin(&sess, &turn_context, &state.output_state);
@@ -789,19 +773,6 @@ pub(crate) fn run_turn<'a>(
                     )
                     .await?;
                     debug_assert!(state.pending_continuation_cause.is_some());
-                    // The turn goes on and everything this generation did is
-                    // recorded. If the window will soon need a summary, let the
-                    // provider write it while the turn works.
-                    if ordinary_root
-                        && !next_request_is_tool_free
-                        && !final_answer_next
-                        && let Some(status) = token_status.as_ref()
-                        && let Some(tool_router) = state.first_router.as_ref()
-                        && ahead.can_start(&sess)
-                        && summary_is_coming(&sess, &turn_context, status).await
-                    {
-                        ahead.start(&sess, &step_context, &client_session, tool_router).await;
-                    }
                     continue;
                 }
                 Err(err @ CodexErr::TurnAborted) => {
@@ -823,8 +794,6 @@ pub(crate) fn run_turn<'a>(
                         &world_state,
                         &mut client_session,
                         logical_generation_budget,
-                        &compaction,
-                        &mut ahead,
                         &admission_refusal,
                         generation_budget_admission,
                         generation_request,

@@ -211,10 +211,6 @@ impl Session {
         )
     }
 
-    pub(crate) async fn claim_ahead_snapshot(&self) -> Option<crate::context_manager::ContextManager> {
-        self.state.lock().await.claim_ahead_snapshot()
-    }
-
     pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
         let state = self.state.lock().await;
         state.auto_compact_window_snapshot()

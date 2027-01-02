@@ -15,7 +15,6 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use super::ConsumedOutputRetirement;
-use super::EarlyCheckpoint;
 use super::ProjectedPromptPressure;
 use super::run_auto_compact;
 use super::soft_limit_deferral::FINAL_ANSWER_TOKEN_RESERVE;
@@ -160,8 +159,6 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
         ConsumedOutputRetirement::Eligible {
             projected_pressure: Some(projected_prompt_pressure),
         },
-        // An early checkpoint only runs inside a turn.
-        EarlyCheckpoint::None,
         cancellation_token,
     )
     .await?;
