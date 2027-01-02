@@ -26,6 +26,7 @@ pub use rate_limits::RateLimitReachedType;
 pub use rate_limits::RateLimitSnapshot;
 pub use rate_limits::RateLimitWindow;
 pub use rate_limits::SpendControlLimitSnapshot;
+pub use rate_limits::{WeeklyHistory, WeeklyUsagePeriod};
 pub use reset_credits::ConsumeAccountRateLimitResetCreditOutcome;
 pub use reset_credits::ConsumeAccountRateLimitResetCreditParams;
 pub use reset_credits::ConsumeAccountRateLimitResetCreditResponse;

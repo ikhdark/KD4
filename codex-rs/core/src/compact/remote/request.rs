@@ -86,7 +86,7 @@ pub(super) async fn run_remote_compaction_request_v2(
         sess.bind_rate_limit_account(turn_context, client_session.dispatched_account().cloned())
             .await;
         if let Err(CodexErr::UsageLimitReached(error)) = &stream_result {
-            sess.record_refusal_quota(turn_context, error).await;
+            sess.record_refusal_quota(turn_context, error, client_session.quota_context()).await;
         }
         let result = match stream_result {
             Ok(stream) => {
@@ -94,6 +94,7 @@ pub(super) async fn run_remote_compaction_request_v2(
                     stream,
                     Some(&turn_context.turn_timing_state),
                     Some((sess, turn_context)),
+                    client_session.quota_context(),
                     &turn_context.model_info.slug,
                     cancellation_token,
                 )
@@ -144,6 +145,7 @@ pub(super) async fn collect_compaction_output(
     mut stream: ResponseStream,
     timing_state: Option<&Arc<TurnTimingState>>,
     accounting_context: Option<(&Session, &TurnContext)>,
+    quota: &crate::client_common::QuotaContext,
     requested_model: &str,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RemoteCompactionV2Output> {
@@ -186,10 +188,12 @@ pub(super) async fn collect_compaction_output(
                     CodexErr::TerminalResponse { source, .. } => source.as_ref(),
                     other => other,
                 };
-                if let (Some((sess, turn)), CodexErr::UsageLimitReached(limit)) =
-                    (accounting_context, provider_error)
-                {
-                    sess.record_refusal_quota(turn, limit).await;
+                if let CodexErr::UsageLimitReached(limit) = provider_error {
+                    if let Some((sess, turn)) = accounting_context {
+                        sess.record_refusal_quota(turn, limit, quota).await;
+                    } else if let (Some(timing), Some(snapshot)) = (timing_state, limit.rate_limits.as_deref()) {
+                        timing.record_provider_quota_windows(snapshot, crate::client_common::QuotaSource::Refusal, quota);
+                    }
                 }
                 let error = if error.is_overload_refusal() { error.into_response_error() } else { error };
                 return Err(if response_started && matches!(error, CodexErr::UsageLimitReached(_)) {
@@ -273,9 +277,11 @@ pub(super) async fn collect_compaction_output(
                 }
                 return Ok(RemoteCompactionV2Output { compaction_output, token_usage });
             }
-            ResponseEvent::RateLimits(snapshot) => {
+            ResponseEvent::RateLimits(snapshot, source) => {
                 if let Some((sess, turn)) = accounting_context {
-                    sess.update_rate_limits(turn, snapshot).await;
+                    sess.update_rate_limits(turn, snapshot, source, quota).await;
+                } else if let Some(timing) = timing_state {
+                    timing.record_provider_quota_windows(&snapshot, source, quota);
                 }
             }
             _ => {}

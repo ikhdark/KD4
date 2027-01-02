@@ -2,6 +2,7 @@ mod client;
 pub(crate) mod types;
 
 pub use client::AccountEntry;
+pub use client::{PlanHistory, PlanPeriod};
 pub use http::StatusCode;
 pub use client::Client;
 pub use client::RequestError;

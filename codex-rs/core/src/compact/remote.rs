@@ -485,10 +485,18 @@ async fn request_checkpoint_beside_turn(
         ) => result,
     };
     drop(request_wait);
+    if let Err(CodexErr::UsageLimitReached(limit)) = &stream
+        && let Some(snapshot) = limit.rate_limits.as_deref()
+    {
+        timing.record_provider_quota_windows(
+            snapshot, crate::client_common::QuotaSource::Refusal, client_session.quota_context(),
+        );
+    }
     collect_compaction_output(
         stream?,
         Some(timing),
         /*accounting_context*/ None,
+        client_session.quota_context(),
         &turn_context.model_info.slug,
         cancellation_token,
     )

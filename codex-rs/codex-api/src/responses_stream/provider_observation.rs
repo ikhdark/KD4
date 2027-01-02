@@ -10,6 +10,25 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 
+/// Keep distinct units distinct. Do not retain arbitrary provider strings or
+/// turn a missing, malformed or negative measure into a zero-cost receipt.
+pub(super) fn billing_fields(usage: &Value) -> Option<Value> {
+    let object = usage.as_object()?;
+    let mut fields = serde_json::Map::new();
+    for key in [
+        "usage_units", "debit_units", "credits_used", "estimated_usage_credits_micros",
+        "native_usage_usd_micros", "estimated_usage_usd_micros", "weekly_basis_points",
+    ] {
+        if let Some(value) = object.get(key)
+            && value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+            && (!key.ends_with("_micros") || value.is_u64())
+        {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
 // Wire labels cross the public string/JSON telemetry boundary. Keep decoding,
 // serialization, and the bounded set admitted into per-attempt evidence together.
 macro_rules! observation_labels {
@@ -355,6 +374,7 @@ impl ResponsesStreamEvent<'_> {
             prompt_cache_diagnostics_invalid: raw_diagnostics.is_some()
                 && prompt_cache_diagnostics.is_none(),
             prompt_cache_diagnostics,
+            billing: None,
             reasoning_input: response
                 .filter(|_| phase == ProviderPhase::Completed && response_id.is_some())
                 .map(reasoning_input_observation),

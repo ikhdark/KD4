@@ -521,9 +521,9 @@ pub(super) fn try_run_sampling_request<'a>(
                     .await;
                 }
                 ResponseEvent::ServerReasoningIncluded(_) => {}
-                ResponseEvent::RateLimits(snapshot) => {
+                ResponseEvent::RateLimits(snapshot, source) => {
                     // Publish each keyed family before another update selects a different bucket.
-                    publish_provider_notices(&sess, &turn_context, snapshot).await;
+                    publish_provider_notices(&sess, &turn_context, snapshot, source, client_session.quota_context()).await;
                 }
                 ResponseEvent::Completed {
                     response_id,

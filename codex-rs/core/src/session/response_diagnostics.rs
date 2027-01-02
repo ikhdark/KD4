@@ -121,8 +121,10 @@ pub(super) async fn publish_provider_notices(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     snapshot: codex_protocol::protocol::RateLimitSnapshot,
+    source: crate::client_common::QuotaSource,
+    context: &crate::client_common::QuotaContext,
 ) {
-    sess.update_rate_limits(turn_context, snapshot).await;
+    sess.update_rate_limits(turn_context, snapshot, source, context).await;
 }
 
 /// Warns at most once per turn about a server model that differs from the requested one.

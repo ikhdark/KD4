@@ -1,6 +1,7 @@
 pub(crate) mod api_bridge;
 mod attempt_identity;
 pub use attempt_identity::ResponseAttemptIdentity;
+pub use attempt_identity::{QuotaContext, QuotaSource};
 pub(crate) mod auth;
 pub(crate) mod endpoint;
 pub(crate) mod error;

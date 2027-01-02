@@ -23,6 +23,8 @@ pub struct ProviderObservation {
     pub prompt_cache_diagnostics_invalid: bool,
     /// Bounded input eligibility observation from an admitted terminal response.
     pub reasoning_input: Option<serde_json::Value>,
+    /// Allowlisted numeric usage fields, never a computed subscription charge.
+    pub billing: Option<serde_json::Value>,
     /// Bounded server-reported timing (`server_timing` phase only); never client-measured.
     pub server_timing: Option<serde_json::Value>,
     pub server_timing_invalid: bool,

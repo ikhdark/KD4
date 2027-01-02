@@ -211,7 +211,9 @@ impl ResponsesEventInterpreter {
         if is_rate_limit {
             let event: RateLimitStreamEvent = serde_json::from_str(payload)?;
             self.events.extend(
-                rate_limit_snapshot_from_event(event.rate_limit).map(ResponseEvent::RateLimits),
+                rate_limit_snapshot_from_event(event.rate_limit).map(|snapshot| {
+                    ResponseEvent::RateLimits(snapshot, crate::QuotaSource::Stream)
+                }),
             );
             return Ok(self.events.drain(..));
         }
@@ -293,6 +295,12 @@ impl ResponsesEventInterpreter {
             self.events.push(ResponseEvent::SafetyBuffering(buffering));
         }
         let terminal_completion = event.kind == FrameKind::Completed;
+        let billing = if observe.is_some() && (terminal_completion || terminal_failure) {
+            event.response.as_ref().and_then(|r| r.usage.as_ref())
+                .and_then(provider_observation::billing_fields)
+        } else {
+            None
+        };
         let completion_usage = if terminal_completion {
             parse_usage(event.response.as_mut().and_then(|response| response.usage.take()))
         } else {
@@ -334,6 +342,7 @@ impl ResponsesEventInterpreter {
                 self.events.iter().any(|event| matches!(event, ResponseEvent::SafetyBuffering(_))),
                 token_receipts,
             )?;
+            observation.billing = billing;
             observation.reported_output_tokens = completion_usage.as_ref().and_then(|usage| {
                 let coverage = usage.coverage.as_ref()?;
                 (coverage.output_tokens == 1 && coverage.reasoning_output_tokens == 1

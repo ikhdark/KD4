@@ -86,7 +86,7 @@ impl ResponsesStreamMetadata {
                 self.rate_limit_snapshots
                     .iter()
                     .cloned()
-                    .map(ResponseEvent::RateLimits),
+                    .map(|snapshot| ResponseEvent::RateLimits(snapshot, crate::QuotaSource::Upgrade)),
             );
         }
         if self.reasoning_included {

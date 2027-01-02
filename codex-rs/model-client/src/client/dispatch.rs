@@ -139,6 +139,11 @@ impl ModelClientSession {
             );
             self.dispatched_account = client_setup.auth.as_ref()
                 .and_then(crate::account_identity::AccountChangeIdentity::from_auth);
+            self.quota_context = codex_api::QuotaContext {
+                attempt: Some(attempt_identity.clone()),
+                account_scope: self.dispatched_account.as_ref().zip(client_setup.auth.as_ref())
+                    .and_then(|(account, auth)| account.quota_scope(auth)),
+            };
             self.websocket_ancestry_auth_mode =
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode);
             let request_session_telemetry = session_telemetry_for_request(session_telemetry, &request);

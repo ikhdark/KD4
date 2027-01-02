@@ -4,6 +4,7 @@ use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TokenCountEvent;
 
+use crate::client_common::{QuotaContext, QuotaSource};
 use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 
@@ -29,9 +30,10 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         refusal: &UsageLimitReachedError,
+        context: &QuotaContext,
     ) {
         if let Some(rate_limits) = refusal.rate_limits.as_deref() {
-            self.update_rate_limits(turn_context, rate_limits.clone()).await;
+            self.update_rate_limits(turn_context, rate_limits.clone(), QuotaSource::Refusal, context).await;
         }
     }
 
@@ -39,13 +41,15 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         new_rate_limits: RateLimitSnapshot,
+        source: QuotaSource,
+        context: &QuotaContext,
     ) {
         turn_context
             .turn_timing_state
             .observe_credits(new_rate_limits.credits.as_ref());
         turn_context
             .turn_timing_state
-            .record_provider_quota_windows(&new_rate_limits);
+            .record_provider_quota_windows(&new_rate_limits, source, context);
         // Quota changes are not model usage receipts. In particular, quota at
         // the start of a request must not publish the previous request's usage.
         let rate_limits = {

@@ -155,6 +155,16 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "usedPercentExact": {
+          "description": "Provider percentage before integer display rounding, if fractional.",
+          "format": "double",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "windowDurationMins": {
           "format": "int64",
           "maximum": 9223372036854775807,

@@ -6,6 +6,7 @@ mod response_stream;
 
 pub use calibration::{PromptCalibrationBasis, RequestOutputSchema};
 pub use codex_api::ResponseEvent;
+pub use codex_api::{QuotaContext, QuotaSource};
 pub use repeated_bodies::LayoutChoices;
 pub(crate) use repeated_bodies::standalone_projection_matches;
 

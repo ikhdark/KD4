@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 
 mod accounts;
+mod plan_history;
 mod rate_limit_resets;
 mod rate_limits;
 mod request_error;
@@ -23,6 +24,7 @@ mod settings;
 mod signed_in_read;
 
 pub use accounts::AccountEntry;
+pub use plan_history::{PlanHistory, PlanPeriod};
 pub use signed_in_read::get_json_with_recovery;
 pub use request_error::RequestError;
 pub use routes::backend_request_url;

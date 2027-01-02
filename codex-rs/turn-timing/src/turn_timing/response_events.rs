@@ -55,7 +55,7 @@ pub fn response_event_records_actionable_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::ServerReasoningIncluded(_)
         | ResponseEvent::Completed { .. }
         | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_) => false,
+        | ResponseEvent::RateLimits(..) => false,
     }
 }
 
@@ -77,7 +77,7 @@ pub fn response_event_records_visible_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::Completed { .. }
         | ResponseEvent::ReasoningSummaryDone { .. }
         | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_) => false,
+        | ResponseEvent::RateLimits(..) => false,
     }
 }
 

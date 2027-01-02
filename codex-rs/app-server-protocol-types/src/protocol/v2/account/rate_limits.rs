@@ -25,8 +25,37 @@ pub struct GetAccountRateLimitsResponse {
     /// Multi-bucket view keyed by metered `limit_id` (for example, `codex`).
     pub rate_limits_by_limit_id: Option<HashMap<String, RateLimitSnapshot>>,
     pub rate_limit_reset_credits: Option<RateLimitResetCreditsSummary>,
+    /// Historical account observations, never a balance or a per-thread charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub weekly_history: Option<WeeklyHistory>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct WeeklyHistory {
+    pub data_as_of: Option<String>,
+    pub coverage_start: Option<String>,
+    pub coverage_complete: bool,
+    pub approximate: bool,
+    pub boundary_tolerance_seconds: Option<u32>,
+    pub periods: Vec<WeeklyUsagePeriod>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct WeeklyUsagePeriod {
+    pub plan_type: String,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub accounting_complete: bool,
+    /// Hundredths of one percentage point of this period's allowance.
+    pub used_basis_points: Option<f64>,
+    /// GPT-6.3 Astra subtotal, across all efforts and service tiers.
+    pub astra_basis_points: Option<f64>,
+}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -91,6 +120,11 @@ v2_enum_from_core! {
 pub struct RateLimitWindow {
     #[schemars(range(min = 0, max = 100))]
     pub used_percent: i32,
+    /// Provider percentage before integer display rounding, if fractional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(range(min = 0, max = 100))]
+    pub used_percent_exact: Option<f64>,
     #[schemars(range(min = 0))]
     #[ts(type = "number | null")]
     pub window_duration_mins: Option<i64>,
@@ -108,6 +142,8 @@ impl From<CoreRateLimitWindow> for RateLimitWindow {
             } else {
                 100
             },
+            used_percent_exact: ((0.0..=100.0).contains(&value.used_percent)
+                && value.used_percent.fract() != 0.0).then_some(value.used_percent),
             window_duration_mins: value.window_minutes.filter(|minutes| *minutes >= 0),
             resets_at: value.resets_at,
         }

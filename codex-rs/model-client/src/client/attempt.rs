@@ -202,6 +202,12 @@ impl ModelAttemptClock {
         });
         evidence.invalid |= observation.invalid_source_fields || now_us == u64::MAX;
         evidence.record_service_tier(phase, &mut observation, now_us);
+        if observation.billing.is_some() && !evidence.invalid
+            && observation.response_id.as_ref().is_some_and(|id|
+                evidence.response_id.as_ref().is_none_or(|previous| previous == id))
+        {
+            evidence.billing = observation.billing.take();
+        }
         // A locally rejected completion can still carry owned diagnostic data,
         // but only an accepted completion can qualify the attempt's output receipts.
         if matches!(phase, ProviderPhase::Completed | ProviderPhase::CompletedRejected) {

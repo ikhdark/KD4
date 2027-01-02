@@ -61,7 +61,7 @@ pub enum ResponseEvent {
     ReasoningSummaryPartAdded {
         summary_index: i64,
     },
-    RateLimits(RateLimitSnapshot),
+    RateLimits(RateLimitSnapshot, crate::QuotaSource),
 }
 
 impl ResponseEvent {

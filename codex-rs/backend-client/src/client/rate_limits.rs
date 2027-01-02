@@ -139,7 +139,7 @@ impl Client {
     ) -> Option<RateLimitWindow> {
         let snapshot = window.flatten().map(|details| *details)?;
 
-        let used_percent = f64::from(snapshot.used_percent);
+        let used_percent = snapshot.used_percent;
         let window_minutes = Self::window_minutes_from_seconds(snapshot.limit_window_seconds);
         let resets_at = Some(snapshot.reset_at);
         Some(RateLimitWindow {

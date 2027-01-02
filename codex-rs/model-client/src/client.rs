@@ -209,6 +209,7 @@ pub struct ModelClientSession {
     preconnect_failure_setup: Option<Arc<StdMutex<Option<WebsocketSetupFingerprint>>>>,
     failed_websocket_setup: Option<WebsocketSetupFingerprint>,
     dispatched_account: Option<crate::account_identity::AccountChangeIdentity>,
+    quota_context: codex_api::QuotaContext,
     // This stream-open result only; never search older turn entries for a source.
     stream_retry_source: Option<ResponseAttemptIdentity>,
     preconnect_failure_credit: bool,

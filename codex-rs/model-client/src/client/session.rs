@@ -147,6 +147,7 @@ impl ModelClient {
             preconnect_failure_setup: None,
             failed_websocket_setup: None,
             dispatched_account: None,
+            quota_context: Default::default(),
             stream_retry_source: None,
             preconnect_failure_credit: false,
             request_entered_transport: false,
@@ -290,6 +291,10 @@ impl ModelClientSession {
 
     pub fn dispatched_account(&self) -> Option<&crate::account_identity::AccountChangeIdentity> {
         self.dispatched_account.as_ref()
+    }
+
+    pub fn quota_context(&self) -> &codex_api::QuotaContext {
+        &self.quota_context
     }
 
     /// Consume the identity associated with the immediately returned stream open.

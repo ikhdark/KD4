@@ -13,7 +13,7 @@ use serde::Serialize;
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitWindowSnapshot {
     #[serde(rename = "used_percent")]
-    pub used_percent: i32,
+    pub used_percent: f64,
     #[serde(rename = "limit_window_seconds")]
     pub limit_window_seconds: i32,
     #[serde(rename = "reset_after_seconds")]

@@ -247,6 +247,16 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "usedPercentExact": {
+          "description": "Provider percentage before integer display rounding, if fractional.",
+          "format": "double",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "windowDurationMins": {
           "format": "int64",
           "maximum": 9223372036854775807,
@@ -291,6 +301,88 @@
         "used"
       ],
       "type": "object"
+    },
+    "WeeklyHistory": {
+      "properties": {
+        "approximate": {
+          "type": "boolean"
+        },
+        "boundaryToleranceSeconds": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coverageComplete": {
+          "type": "boolean"
+        },
+        "coverageStart": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dataAsOf": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "periods": {
+          "items": {
+            "$ref": "#/definitions/WeeklyUsagePeriod"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "approximate",
+        "coverageComplete",
+        "periods"
+      ],
+      "type": "object"
+    },
+    "WeeklyUsagePeriod": {
+      "properties": {
+        "accountingComplete": {
+          "type": "boolean"
+        },
+        "astraBasisPoints": {
+          "description": "GPT-6.3 Astra subtotal, across all efforts and service tiers.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "endsAt": {
+          "type": "string"
+        },
+        "planType": {
+          "type": "string"
+        },
+        "startsAt": {
+          "type": "string"
+        },
+        "usedBasisPoints": {
+          "description": "Hundredths of one percentage point of this period's allowance.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accountingComplete",
+        "endsAt",
+        "planType",
+        "startsAt"
+      ],
+      "type": "object"
     }
   },
   "properties": {
@@ -321,6 +413,17 @@
         "object",
         "null"
       ]
+    },
+    "weeklyHistory": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/WeeklyHistory"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Historical account observations, never a balance or a per-thread charge."
     }
   },
   "required": [

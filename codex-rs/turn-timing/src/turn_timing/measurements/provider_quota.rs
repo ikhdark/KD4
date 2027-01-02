@@ -30,7 +30,7 @@ pub(super) struct QuotaReading {
 
 impl QuotaReadingPriority {
     fn compare(previous: &Value, current: &Value) -> Self {
-        if previous["planType"] != current["planType"] {
+        if previous["planType"] != current["planType"] || previous["accountScope"] != current["accountScope"] {
             return Self::Context;
         }
         let mut priority = Self::Repeat;
@@ -62,6 +62,8 @@ impl Capture {
         &mut self,
         elapsed_ms: u64,
         snapshot: &codex_protocol::protocol::RateLimitSnapshot,
+        source: codex_api::QuotaSource,
+        context: &codex_api::QuotaContext,
     ) {
         if snapshot.primary.is_none() && snapshot.secondary.is_none() {
             return;
@@ -69,7 +71,19 @@ impl Capture {
         self.enabled = true;
         self.actual_quota_updates = self.actual_quota_updates.saturating_add(1);
         let limit_id = snapshot.limit_id.as_deref().filter(|id| !id.is_empty() && id.len() <= 128);
+        let attempt = context.attempt.as_ref();
         let value = Arc::new(json!({
+            "source": source,
+            "samplingRequestId": attempt.map(|id| &id.sampling_request_id),
+            "physicalAttemptId": attempt.map(|id| &id.physical_attempt_id),
+            "accountScope": context.account_scope,
+            "credits": snapshot.credits.as_ref().map(|credits| json!({
+                "hasCredits": credits.has_credits,
+                "unlimited": credits.unlimited,
+                "balance": credits.balance.as_deref().filter(|s| s.len() <= 64)
+                    .and_then(|s| s.parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0),
+            })),
+            "limitReachedType": snapshot.rate_limit_reached_type,
             "atMs": elapsed_ms,
             "limitId": limit_id,
             "primary": snapshot.primary,
@@ -117,6 +131,8 @@ impl TurnTimingState {
     pub fn record_provider_quota_windows(
         &self,
         snapshot: &codex_protocol::protocol::RateLimitSnapshot,
+        source: codex_api::QuotaSource,
+        context: &codex_api::QuotaContext,
     ) {
         let sample = self.clock.sample();
         let mut state = self.state();
@@ -124,7 +140,7 @@ impl TurnTimingState {
             && let Some(elapsed_ns) = state.elapsed_since_start(sample.time.monotonic_ns)
             && let Ok(elapsed_ms) = u64::try_from(elapsed_ns / NANOS_PER_MILLISECOND)
         {
-            state.measurements.provider_quota_windows(elapsed_ms, snapshot);
+            state.measurements.provider_quota_windows(elapsed_ms, snapshot, source, context);
         }
     }
 }

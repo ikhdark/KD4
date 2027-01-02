@@ -30,6 +30,8 @@ pub(super) struct ProviderObservations {
     pub(super) prompt_cache_diagnostics_invalid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reasoning_input: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) billing: Option<serde_json::Value>,
     /// First server-reported timing report for this attempt (`responsesapi.websocket_timing`).
     /// Present only when the provider sent one (runtime metrics requested); never client-derived.
     #[serde(skip_serializing_if = "Option::is_none")]

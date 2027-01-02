@@ -141,6 +141,7 @@ impl ModelClientSession {
             // A receipt is valid only for this immediate ordinary dispatch.
             self.preconnect_failure_credit = false;
             self.dispatched_account = None;
+            self.quota_context = Default::default();
             self.stream_retry_source = None;
             self.last_logical_request_counted = false;
             // Adopt a same-transport preconnect only if it is still usable. A failed

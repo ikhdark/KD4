@@ -499,5 +499,7 @@ export type { TurnsPage } from "./TurnsPage";
 export type { UserInput } from "./UserInput";
 export type { WarningNotification } from "./WarningNotification";
 export type { WebSearchAction } from "./WebSearchAction";
+export type { WeeklyHistory } from "./WeeklyHistory";
+export type { WeeklyUsagePeriod } from "./WeeklyUsagePeriod";
 export type { WorkspaceRouting } from "./WorkspaceRouting";
 export type { WriteStatus } from "./WriteStatus";

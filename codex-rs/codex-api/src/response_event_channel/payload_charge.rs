@@ -60,7 +60,7 @@ impl ResponseEvent {
             } => response_id.len().saturating_add(encoded_bytes(token_usage)),
             Self::ModelVerifications(value) => encoded_bytes(value),
             Self::TurnModerationMetadata(value) => encoded_bytes(value),
-            Self::RateLimits(value) => encoded_bytes(value),
+            Self::RateLimits(value, _) => encoded_bytes(value),
             Self::SafetyBuffering(value) => value
                 .use_cases
                 .iter()
